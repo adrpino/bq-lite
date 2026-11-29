@@ -194,6 +194,29 @@ fn try_parse_special_keyword_expr(p: &mut Parser, upper: &str) -> BqResult<Optio
 fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
     p.advance();
     p.expect(&TokenKind::LParen, "'('")?;
+    if let Some((signed_raw, advance_count)) = peek_cast_raw_numeric_literal(p) {
+        let saved = p.save_pos();
+        for _ in 0..advance_count {
+            p.advance();
+        }
+        p.expect_kw("AS")?;
+        let ty = parse_data_type(p)?;
+        let is_exact_num = matches!(
+            ty,
+            DataTypeAst::Numeric { .. } | DataTypeAst::BigNumeric { .. }
+        );
+        if is_exact_num && !p.is_kw("FORMAT") {
+            p.expect(&TokenKind::RParen, "')'")?;
+            return Ok(Expr::Cast {
+                expr: Box::new(Expr::Literal(Literal::String(signed_raw))),
+                ty,
+                safe,
+                format: None,
+                time_zone: None,
+            });
+        }
+        p.restore_pos(saved);
+    }
     let expr = parse_expr(p)?;
     p.expect_kw("AS")?;
     let ty = parse_data_type(p)?;
@@ -218,6 +241,38 @@ fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
         format,
         time_zone,
     })
+}
+
+fn peek_raw_numeric_before(
+    p: &Parser,
+    pred: impl Fn(&super::token::Token) -> bool,
+) -> Option<(String, usize)> {
+    let is_decimal_raw = |s: &str| !s.starts_with("0x") && !s.starts_with("0X");
+    if let TokenKind::Number(s) = &p.peek().kind {
+        if is_decimal_raw(s) && pred(p.peek_n(1)) {
+            return Some((s.clone(), 1));
+        }
+    } else if matches!(p.peek().kind, TokenKind::Minus) {
+        if let TokenKind::Number(s) = &p.peek_n(1).kind {
+            if is_decimal_raw(s) && pred(p.peek_n(2)) {
+                return Some((format!("-{s}"), 2));
+            }
+        }
+    } else if matches!(p.peek().kind, TokenKind::Plus) {
+        if let TokenKind::Number(s) = &p.peek_n(1).kind {
+            if is_decimal_raw(s) && pred(p.peek_n(2)) {
+                return Some((s.clone(), 2));
+            }
+        }
+    }
+    None
+}
+
+fn peek_cast_raw_numeric_literal(p: &Parser) -> Option<(String, usize)> {
+    peek_raw_numeric_before(
+        p,
+        |tok| matches!(&tok.kind, TokenKind::Ident(w) if w.eq_ignore_ascii_case("AS")),
+    )
 }
 
 fn parse_case(p: &mut Parser) -> BqResult<Expr> {
@@ -325,15 +380,42 @@ pub(super) fn parse_array_literal(
     elem_type: Option<DataTypeAst>,
 ) -> BqResult<Expr> {
     p.expect(&TokenKind::LBracket, "'['")?;
+    let exact_kind = match elem_type.as_ref() {
+        Some(DataTypeAst::Numeric { .. }) => Some(false),
+        Some(DataTypeAst::BigNumeric { .. }) => Some(true),
+        _ => None,
+    };
     let elements = if p.check(&TokenKind::RBracket) {
         Vec::new()
     } else {
-        p.parse_comma_list(parse_expr)?
+        p.parse_comma_list(|p| parse_array_element_expr(p, exact_kind))?
     };
     p.expect(&TokenKind::RBracket, "']'")?;
     Ok(Expr::ArrayLiteral {
         elem_type,
         elements,
+    })
+}
+
+fn parse_array_element_expr(p: &mut Parser, exact_bignum: Option<bool>) -> BqResult<Expr> {
+    if let Some(is_big) = exact_bignum {
+        if let Some((raw, advance_count)) = peek_delimited_raw_numeric_literal(p) {
+            for _ in 0..advance_count {
+                p.advance();
+            }
+            return Ok(Expr::Literal(if is_big {
+                Literal::BigNumeric(raw)
+            } else {
+                Literal::Numeric(raw)
+            }));
+        }
+    }
+    parse_expr(p)
+}
+
+fn peek_delimited_raw_numeric_literal(p: &Parser) -> Option<(String, usize)> {
+    peek_raw_numeric_before(p, |tok| {
+        matches!(tok.kind, TokenKind::Comma | TokenKind::RBracket)
     })
 }
 

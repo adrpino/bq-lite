@@ -267,12 +267,26 @@ fn parse_routine_params(p: &mut Parser) -> BqResult<Vec<RoutineParam>> {
         };
         let name = p.parse_ident()?;
         let ty = if p.eat_kw("ANY") {
-            p.expect_kw("TABLE")?;
-            DataTypeAst::Table(Vec::new())
+            if p.eat_kw("TABLE") {
+                DataTypeAst::Table(Vec::new())
+            } else {
+                p.expect_kw("TYPE")?;
+                DataTypeAst::AnyType
+            }
         } else {
             parse_data_type(p)?
         };
-        Ok(RoutineParam { mode, name, ty })
+        let default = if p.eat_kw("DEFAULT") {
+            Some(Box::new(parse_expr(p)?))
+        } else {
+            None
+        };
+        Ok(RoutineParam {
+            mode,
+            name,
+            ty,
+            default,
+        })
     })?;
     p.expect(&TokenKind::RParen, "')'")?;
     Ok(params)

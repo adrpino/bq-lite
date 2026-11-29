@@ -1,11 +1,13 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, Datelike as _, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
 use crate::ast::DataTypeAst;
 use crate::error::{BqError, BqResult};
 use crate::types::coercion::cast_value;
-use crate::types::{validate_bq_date, validate_bq_datetime, BqTimezone, BqType, BqValue};
+use crate::types::{
+    current_default_tz, validate_bq_date, validate_bq_datetime, BqTimezone, BqType, BqValue,
+};
 
 /// Evaluates `CAST(val AS ty [FORMAT fmt [AT TIME ZONE tz]])` with type parameter validation.
 pub(super) fn eval_cast_with_format(
@@ -47,8 +49,7 @@ pub(super) fn eval_cast_with_format(
     } else {
         cast_value(val, &target)?
     };
-    super::literals::validate_type_params(&result, ast_ty)?;
-    Ok(result)
+    super::literals::apply_type_params(result, ast_ty)
 }
 
 fn cast_with_format_impl(
@@ -63,25 +64,31 @@ fn cast_with_format_impl(
         (BqValue::Date(d), BqType::String) => Ok(BqValue::String(format_bq_temporal(
             fmt,
             d.and_hms_opt(0, 0, 0).unwrap_or_default(),
+            TemporalFmtKind::Date,
             None,
         )?)),
-        (BqValue::Datetime(dt), BqType::String) => {
-            Ok(BqValue::String(format_bq_temporal(fmt, *dt, None)?))
-        }
+        (BqValue::Datetime(dt), BqType::String) => Ok(BqValue::String(format_bq_temporal(
+            fmt,
+            *dt,
+            TemporalFmtKind::Datetime,
+            None,
+        )?)),
         (BqValue::Time(t), BqType::String) => {
             let d = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or_default();
             Ok(BqValue::String(format_bq_temporal(
                 fmt,
                 NaiveDateTime::new(d, *t),
+                TemporalFmtKind::Time,
                 None,
             )?))
         }
         (BqValue::Timestamp(ts), BqType::String) => {
-            let zone = tz.unwrap_or(BqTimezone::Utc);
+            let zone = tz.unwrap_or_else(current_default_tz);
             let local = zone.utc_to_local(*ts);
             Ok(BqValue::String(format_bq_temporal(
                 fmt,
                 local,
+                TemporalFmtKind::Timestamp,
                 Some((*ts, zone)),
             )?))
         }
@@ -334,41 +341,115 @@ fn decode_base32(s: &str) -> BqResult<Vec<u8>> {
     Ok(out)
 }
 
-fn translate_bq_format_to_chrono(fmt: &str) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemporalFmtKind {
+    Date,
+    Datetime,
+    Time,
+    Timestamp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FmtPartKind {
+    Date,
+    Time,
+    Tz,
+}
+
+impl TemporalFmtKind {
+    const fn supports(self, part: FmtPartKind) -> bool {
+        match (self, part) {
+            (Self::Date, FmtPartKind::Date)
+            | (Self::Time, FmtPartKind::Time)
+            | (Self::Datetime, FmtPartKind::Date | FmtPartKind::Time)
+            | (Self::Timestamp, FmtPartKind::Date | FmtPartKind::Time | FmtPartKind::Tz) => true,
+            (Self::Date, FmtPartKind::Time | FmtPartKind::Tz)
+            | (Self::Time, FmtPartKind::Date | FmtPartKind::Tz)
+            | (Self::Datetime, FmtPartKind::Tz) => false,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Date => "DATE",
+            Self::Datetime => "DATETIME",
+            Self::Time => "TIME",
+            Self::Timestamp => "TIMESTAMP",
+        }
+    }
+}
+
+fn translate_bq_format_to_chrono(fmt: &str, kind: TemporalFmtKind) -> BqResult<String> {
     let mut out = String::with_capacity(fmt.len() * 2);
     let upper = fmt.to_ascii_uppercase();
     let bytes = fmt.as_bytes();
     let mut i = 0_usize;
-    let tokens: &[(&str, &str)] = &[
-        ("YYYY", "%Y"),
-        ("YY", "%y"),
-        ("MONTH", "%B"),
-        ("MON", "%b"),
-        ("MM", "%m"),
-        ("DDD", "%j"),
-        ("DD", "%d"),
-        ("DAY", "%A"),
-        ("DY", "%a"),
-        ("HH24", "%H"),
-        ("HH12", "%I"),
-        ("HH", "%I"),
-        ("MI", "%M"),
-        ("SS", "%S"),
-        ("FF6", "%6f"),
-        ("FF3", "%3f"),
-        ("FF", "%.f"),
-        ("TZH:TZM", "%:z"),
-        ("TZH", "%z"),
-        ("AM", "%p"),
-        ("PM", "%p"),
+    let tokens: &[(&str, &str, FmtPartKind)] = &[
+        ("YYYY", "%Y", FmtPartKind::Date),
+        ("RRRR", "%Y", FmtPartKind::Date),
+        ("YY", "%y", FmtPartKind::Date),
+        ("RR", "%y", FmtPartKind::Date),
+        ("MONTH", "%B", FmtPartKind::Date),
+        ("MON", "%b", FmtPartKind::Date),
+        ("MM", "%m", FmtPartKind::Date),
+        ("DDD", "%j", FmtPartKind::Date),
+        ("DD", "%d", FmtPartKind::Date),
+        ("DAY", "%A", FmtPartKind::Date),
+        ("DY", "%a", FmtPartKind::Date),
+        ("HH24", "%H", FmtPartKind::Time),
+        ("HH12", "%I", FmtPartKind::Time),
+        ("HH", "%I", FmtPartKind::Time),
+        ("MI", "%M", FmtPartKind::Time),
+        ("SS", "%S", FmtPartKind::Time),
+        ("FF6", "%6f", FmtPartKind::Time),
+        ("FF3", "%3f", FmtPartKind::Time),
+        ("FF", "%.f", FmtPartKind::Time),
+        ("TZH:TZM", "%:z", FmtPartKind::Tz),
+        ("TZH", "%z", FmtPartKind::Tz),
+        ("TZM", "%z", FmtPartKind::Tz),
+        ("TZN", "%Z", FmtPartKind::Tz),
+        ("AM", "%p", FmtPartKind::Time),
+        ("PM", "%p", FmtPartKind::Time),
+        ("A.M.", "%p", FmtPartKind::Time),
+        ("P.M.", "%p", FmtPartKind::Time),
     ];
     while i < bytes.len() {
         let rest_upper = upper.get(i..).unwrap_or("");
-        if let Some(&(bq_tok, ch_tok)) = tokens.iter().find(|&&(t, _)| rest_upper.starts_with(t)) {
+        if bytes.get(i) == Some(&b'"') {
+            i += 1;
+            while let Some(&b) = bytes.get(i) {
+                if b == b'"' {
+                    i += 1;
+                    break;
+                }
+                let ch = fmt.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+                if ch == '%' {
+                    out.push_str("%%");
+                } else {
+                    out.push(ch);
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if let Some(&(bq_tok, ch_tok, part_kind)) =
+            tokens.iter().find(|&&(t, _, _)| rest_upper.starts_with(t))
+        {
+            if !kind.supports(part_kind) {
+                return Err(BqError::semantic(format!(
+                    "{} does not support '{bq_tok}'",
+                    kind.label()
+                )));
+            }
             out.push_str(ch_tok);
             i += bq_tok.len();
         } else {
             let ch = fmt.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+            if ch.is_ascii_alphabetic() {
+                return Err(BqError::semantic(format!(
+                    "Cannot find matched format element at {i}"
+                )));
+            }
             if ch == '%' {
                 out.push_str("%%");
             } else {
@@ -377,16 +458,17 @@ fn translate_bq_format_to_chrono(fmt: &str) -> String {
             i += ch.len_utf8();
         }
     }
-    out
+    Ok(out)
 }
 
 fn format_bq_temporal(
     fmt: &str,
     local: NaiveDateTime,
+    kind: TemporalFmtKind,
     ts_tz: Option<(DateTime<Utc>, BqTimezone)>,
 ) -> BqResult<String> {
     use std::fmt::Write as _;
-    let chrono_fmt = translate_bq_format_to_chrono(fmt);
+    let chrono_fmt = translate_bq_format_to_chrono(fmt, kind)?;
     if let Some((ts, zone)) = ts_tz {
         return Ok(zone.format_timestamp(ts, &chrono_fmt));
     }
@@ -396,11 +478,16 @@ fn format_bq_temporal(
     Ok(out)
 }
 
+fn default_current_month_first_day() -> NaiveDate {
+    let today = Utc::now().date_naive();
+    today.with_day(1).unwrap_or(today)
+}
+
 fn parse_bq_date_fmt(s: &str, fmt: &str) -> BqResult<NaiveDate> {
     if fmt.is_empty() && s.is_empty() {
-        return Ok(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or_default());
+        return Ok(default_current_month_first_day());
     }
-    let chrono_fmt = translate_bq_format_to_chrono(fmt);
+    let chrono_fmt = translate_bq_format_to_chrono(fmt, TemporalFmtKind::Date)?;
     NaiveDate::parse_from_str(s.trim(), &chrono_fmt)
         .map_err(|e| BqError::semantic(format!("Failed to cast '{s}' to DATE: {e}")))
         .and_then(validate_bq_date)
@@ -408,11 +495,11 @@ fn parse_bq_date_fmt(s: &str, fmt: &str) -> BqResult<NaiveDate> {
 
 fn parse_bq_datetime_fmt(s: &str, fmt: &str) -> BqResult<NaiveDateTime> {
     if fmt.is_empty() && s.is_empty() {
-        return Ok(NaiveDate::from_ymd_opt(1970, 1, 1)
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
+        return Ok(default_current_month_first_day()
+            .and_hms_opt(0, 0, 0)
             .unwrap_or_default());
     }
-    let chrono_fmt = translate_bq_format_to_chrono(fmt);
+    let chrono_fmt = translate_bq_format_to_chrono(fmt, TemporalFmtKind::Datetime)?;
     NaiveDateTime::parse_from_str(s.trim(), &chrono_fmt)
         .or_else(|_| {
             NaiveDate::parse_from_str(s.trim(), &chrono_fmt)
@@ -426,22 +513,22 @@ fn parse_bq_time_fmt(s: &str, fmt: &str) -> BqResult<NaiveTime> {
     if fmt.is_empty() && s.is_empty() {
         return Ok(NaiveTime::from_hms_opt(0, 0, 0).unwrap_or_default());
     }
-    let chrono_fmt = translate_bq_format_to_chrono(fmt);
+    let chrono_fmt = translate_bq_format_to_chrono(fmt, TemporalFmtKind::Time)?;
     NaiveTime::parse_from_str(s.trim(), &chrono_fmt)
         .map_err(|e| BqError::semantic(format!("Failed to cast '{s}' to TIME: {e}")))
 }
 
 fn parse_bq_timestamp_fmt(s: &str, fmt: &str, tz: Option<BqTimezone>) -> BqResult<DateTime<Utc>> {
     if fmt.is_empty() && s.is_empty() {
-        let base = NaiveDate::from_ymd_opt(1970, 1, 1)
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
+        let base = default_current_month_first_day()
+            .and_hms_opt(0, 0, 0)
             .unwrap_or_default();
-        return tz.unwrap_or(BqTimezone::Utc).local_to_utc(base);
+        return tz.unwrap_or_else(current_default_tz).local_to_utc(base);
     }
-    let chrono_fmt = translate_bq_format_to_chrono(fmt);
+    let chrono_fmt = translate_bq_format_to_chrono(fmt, TemporalFmtKind::Timestamp)?;
     if let Ok(dt) = DateTime::parse_from_str(s.trim(), &chrono_fmt) {
         return Ok(dt.with_timezone(&Utc));
     }
     let ndt = parse_bq_datetime_fmt(s, fmt)?;
-    tz.unwrap_or(BqTimezone::Utc).local_to_utc(ndt)
+    tz.unwrap_or_else(current_default_tz).local_to_utc(ndt)
 }

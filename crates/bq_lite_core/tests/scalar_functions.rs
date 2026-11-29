@@ -163,7 +163,8 @@ fn instr_like_escape_and_format_specifiers() {
              'a_b' LIKE 'a\\\\_b', \
              'axb' LIKE r'a\\_b', \
              'a\\\\b' LIKE 'a\\\\\\\\b', \
-             FORMAT('%t|%T|%T|%T|%.2f|%04d|%s', 'hi', 'hi', NUMERIC '1.25', JSON '{\"k\":1}', 3.14159, 7, CAST(NULL AS INT64))",
+             FORMAT('%t|%T|%T|%T|%.2f|%04d|%t', 'hi', 'hi', NUMERIC '1.25', JSON '{\"k\":1}', 3.14159, 7, CAST(NULL AS INT64)), \
+             FORMAT('%d', CAST(NULL AS INT64))",
         )
         .unwrap();
     assert_eq!(
@@ -186,6 +187,7 @@ fn instr_like_escape_and_format_specifiers() {
             BqValue::String(
                 "hi|\"hi\"|NUMERIC \"1.25\"|JSON '{\"k\":1}'|3.14|0007|NULL".to_owned()
             ),
+            BqValue::Null,
         ]
     );
 

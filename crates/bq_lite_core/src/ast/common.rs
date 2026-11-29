@@ -86,6 +86,7 @@ pub enum DataTypeAst {
     Array(Box<Self>),
     Struct(Vec<StructFieldAst>),
     Table(Vec<StructFieldAst>),
+    AnyType,
 }
 
 impl DataTypeAst {
@@ -121,6 +122,7 @@ impl DataTypeAst {
             Self::Table(_) => Err(crate::error::BqError::query(
                 "TABLE<...> type is only valid as a table-valued function parameter",
             )),
+            Self::AnyType => Ok(BqType::UntypedNull),
         }
     }
 }

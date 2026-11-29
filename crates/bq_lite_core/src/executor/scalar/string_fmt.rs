@@ -19,6 +19,7 @@ pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
     let mut out = String::new();
     let mut chars = fmt_str.chars().peekable();
     let mut arg_idx = 0_usize;
+    let mut saw_null = false;
     while let Some(ch) = chars.next() {
         if ch != '%' {
             out.push(ch);
@@ -29,94 +30,186 @@ pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
             out.push('%');
             continue;
         }
-        let spec = parse_format_spec(&mut chars)?;
+        let Some(spec) = parse_format_spec(&mut chars, &rest, &mut arg_idx)? else {
+            // Dynamic width/precision was NULL; still validate remaining value arg count.
+            let _val = rest
+                .get(arg_idx)
+                .ok_or_else(|| BqError::query("Not enough arguments for FORMAT string"))?;
+            arg_idx += 1;
+            saw_null = true;
+            continue;
+        };
         let val = rest
             .get(arg_idx)
             .ok_or_else(|| BqError::query("Not enough arguments for FORMAT string"))?;
         arg_idx += 1;
-        out.push_str(&format_value_with_spec(val, spec)?);
+        if let Some(piece) = format_value_with_spec(val, spec)? {
+            out.push_str(&piece);
+        } else {
+            saw_null = true;
+        }
     }
-    Ok(BqValue::String(out))
+    if arg_idx != rest.len() {
+        return Err(BqError::semantic(format!(
+            "Too many arguments to FORMAT for pattern \"{fmt_str}\"; Expected {}; Got {}",
+            arg_idx + 1,
+            rest.len() + 1
+        )));
+    }
+    Ok(if saw_null {
+        BqValue::Null
+    } else {
+        BqValue::String(out)
+    })
 }
+
+const FLAG_ZERO_PAD: u8 = 1 << 0;
+const FLAG_LEFT_ALIGN: u8 = 1 << 1;
+const FLAG_PLUS_SIGN: u8 = 1 << 2;
+const FLAG_ALT_FORM: u8 = 1 << 3;
 
 #[derive(Clone, Copy)]
 struct FormatSpec {
-    zero_pad: bool,
-    left_align: bool,
-    plus_sign: bool,
+    flags: u8,
     width: Option<usize>,
     precision: Option<usize>,
     kind: char,
 }
 
-fn parse_format_spec(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> BqResult<FormatSpec> {
-    let mut zero_pad = false;
-    let mut left_align = false;
-    let mut plus_sign = false;
+impl FormatSpec {
+    const fn zero_pad(self) -> bool {
+        (self.flags & FLAG_ZERO_PAD) != 0
+    }
+    const fn left_align(self) -> bool {
+        (self.flags & FLAG_LEFT_ALIGN) != 0
+    }
+    const fn plus_sign(self) -> bool {
+        (self.flags & FLAG_PLUS_SIGN) != 0
+    }
+    const fn alt_form(self) -> bool {
+        (self.flags & FLAG_ALT_FORM) != 0
+    }
+}
+
+fn consume_dynamic_i64(args: &[BqValue], arg_idx: &mut usize) -> BqResult<Option<i64>> {
+    let val = args
+        .get(*arg_idx)
+        .ok_or_else(|| BqError::query("Not enough arguments for FORMAT string"))?;
+    *arg_idx += 1;
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let BqValue::Int64(n) = val {
+        return Ok(Some(*n));
+    }
+    Err(BqError::query(format!(
+        "FORMAT dynamic width/precision expects INT64, got {}",
+        val.infer_type()?
+    )))
+}
+
+fn parse_format_spec(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    args: &[BqValue],
+    arg_idx: &mut usize,
+) -> BqResult<Option<FormatSpec>> {
+    let mut flags = 0_u8;
+    let mut null_dyn = false;
     while let Some(&c) = chars.peek() {
         match c {
-            '0' => zero_pad = true,
-            '-' => left_align = true,
-            '+' => plus_sign = true,
-            ' ' | '#' | '\'' => {}
+            '0' => flags |= FLAG_ZERO_PAD,
+            '-' => flags |= FLAG_LEFT_ALIGN,
+            '+' => flags |= FLAG_PLUS_SIGN,
+            '#' => flags |= FLAG_ALT_FORM,
+            ' ' | '\'' => {}
             _ => break,
         }
         chars.next();
     }
-    let mut width_str = String::new();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            width_str.push(c);
-            chars.next();
-        } else {
-            break;
+    let width = if chars.peek() == Some(&'*') {
+        chars.next();
+        match consume_dynamic_i64(args, arg_idx)? {
+            Some(n) if n < 0 => {
+                flags |= FLAG_LEFT_ALIGN;
+                Some(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX))
+            }
+            Some(n) => Some(usize::try_from(n).unwrap_or(0)),
+            None => {
+                null_dyn = true;
+                None
+            }
         }
-    }
-    let width = if width_str.is_empty() {
-        None
     } else {
-        Some(
-            width_str
-                .parse::<usize>()
-                .map_err(|_| BqError::semantic("Invalid FORMAT width"))?,
-        )
+        parse_digits_opt(chars, "Invalid FORMAT width")?
     };
     let precision = if chars.peek() == Some(&'.') {
         chars.next();
-        let mut prec_str = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_digit() {
-                prec_str.push(c);
-                chars.next();
-            } else {
-                break;
+        if chars.peek() == Some(&'*') {
+            chars.next();
+            match consume_dynamic_i64(args, arg_idx)? {
+                Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(0)),
+                Some(_) => None,
+                None => {
+                    null_dyn = true;
+                    None
+                }
             }
-        }
-        Some(if prec_str.is_empty() {
-            0
         } else {
-            prec_str
-                .parse::<usize>()
-                .map_err(|_| BqError::semantic("Invalid FORMAT precision"))?
-        })
+            Some(parse_digits_opt(chars, "Invalid FORMAT precision")?.unwrap_or(0))
+        }
     } else {
         None
     };
     let kind = chars
         .next()
         .ok_or_else(|| BqError::semantic("Trailing '%' in FORMAT string"))?;
-    Ok(FormatSpec {
-        zero_pad,
-        left_align,
-        plus_sign,
+    if null_dyn {
+        return Ok(None);
+    }
+    Ok(Some(FormatSpec {
+        flags,
         width,
         precision,
         kind,
-    })
+    }))
 }
 
-fn format_value_with_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
-    let raw = match spec.kind {
+fn parse_digits_opt(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    err_msg: &str,
+) -> BqResult<Option<usize>> {
+    let mut s = String::new();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            s.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        s.parse::<usize>()
+            .map(Some)
+            .map_err(|_| BqError::semantic(err_msg))
+    }
+}
+
+fn format_value_with_spec(val: &BqValue, spec: FormatSpec) -> BqResult<Option<String>> {
+    if val.is_null() && !matches!(spec.kind, 't' | 'T' | 'p') {
+        if !matches!(
+            spec.kind,
+            's' | 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G'
+        ) {
+            return Err(BqError::semantic(format!(
+                "Unsupported FORMAT specifier '%{}'",
+                spec.kind
+            )));
+        }
+        return Ok(None);
+    }
+    let mut raw = match spec.kind {
         's' | 'p' => val.to_string(),
         't' => format_t_human(val),
         'T' => format_t_literal(val),
@@ -128,26 +221,31 @@ fn format_value_with_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
             )))
         }
     };
+    if matches!(spec.kind, 's' | 't' | 'T') {
+        if let Some(prec) = spec.precision {
+            raw = raw.chars().take(prec).collect();
+        }
+    }
     if let Some(w) = spec.width {
         if raw.chars().count() < w {
             let pad_len = w - raw.chars().count();
-            let pad_ch = if spec.zero_pad && !spec.left_align {
+            let pad_ch = if spec.zero_pad() && !spec.left_align() && spec.precision.is_none() {
                 '0'
             } else {
                 ' '
             };
             let pad: String = std::iter::repeat_n(pad_ch, pad_len).collect();
-            return Ok(if spec.left_align {
+            return Ok(Some(if spec.left_align() {
                 format!("{raw}{pad}")
             } else if pad_ch == '0' && (raw.starts_with('-') || raw.starts_with('+')) {
                 let (sign, rest) = raw.split_at(1);
                 format!("{sign}{pad}{rest}")
             } else {
                 format!("{pad}{raw}")
-            });
+            }));
         }
     }
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 #[expect(
@@ -272,17 +370,33 @@ fn format_int_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
     match val {
         BqValue::Null => Ok("NULL".to_owned()),
         BqValue::Int64(n) => {
-            let s = match spec.kind {
-                'o' => format!("{n:o}"),
-                'x' => format!("{n:x}"),
-                'X' => format!("{n:X}"),
-                _ => n.to_string(),
+            let (sign, digits) = match spec.kind {
+                'o' => ("", format!("{n:o}")),
+                'x' => ("", format!("{n:x}")),
+                'X' => ("", format!("{n:X}")),
+                _ if *n < 0 => ("-", n.unsigned_abs().to_string()),
+                _ if spec.plus_sign() => ("+", n.to_string()),
+                _ => ("", n.to_string()),
             };
-            if spec.plus_sign && *n >= 0 && matches!(spec.kind, 'd' | 'i') {
-                Ok(format!("+{s}"))
+            let padded_digits = match spec.precision {
+                Some(0) if *n == 0 => String::new(),
+                Some(p) if digits.len() < p => {
+                    let zeros: String = std::iter::repeat_n('0', p - digits.len()).collect();
+                    format!("{zeros}{digits}")
+                }
+                _ => digits,
+            };
+            let prefix = if spec.alt_form() && *n != 0 {
+                match spec.kind {
+                    'x' => "0x",
+                    'X' => "0X",
+                    'o' if !padded_digits.starts_with('0') => "0",
+                    _ => "",
+                }
             } else {
-                Ok(s)
-            }
+                ""
+            };
+            Ok(format!("{sign}{prefix}{padded_digits}"))
         }
         other => Err(BqError::query(format!(
             "FORMAT '%{}' expects INT64, got {}",
@@ -328,7 +442,7 @@ fn format_float_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
             }
         }
     };
-    if spec.plus_sign && f.is_sign_positive() && f.is_finite() {
+    if spec.plus_sign() && f.is_sign_positive() && f.is_finite() {
         s.insert(0, '+');
     }
     Ok(s)

@@ -48,7 +48,11 @@ impl BqNumeric {
                 "Cannot convert non-finite FLOAT64 ({v}) to NUMERIC"
             )));
         }
-        v.to_string().parse()
+        if v.abs() >= 1e15 {
+            format!("{v:.0}").parse()
+        } else {
+            v.to_string().parse()
+        }
     }
 
     pub fn sum_slice(vals: &[Self]) -> BqResult<Self> {
@@ -191,7 +195,11 @@ impl BqBigNumeric {
                 "Cannot convert non-finite FLOAT64 ({v}) to BIGNUMERIC"
             )));
         }
-        v.to_string().parse()
+        if v.abs() >= 1e15 {
+            format!("{v:.0}").parse()
+        } else {
+            v.to_string().parse()
+        }
     }
 
     pub fn sum_slice(vals: &[&Self]) -> BqResult<Self> {

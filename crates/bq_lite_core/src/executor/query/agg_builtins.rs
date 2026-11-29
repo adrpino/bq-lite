@@ -9,7 +9,8 @@ use crate::types::BqValue;
 
 use super::agg_approx::{
     eval_any_value, eval_approx_count_distinct, eval_approx_quantiles, eval_array_concat_agg,
-    eval_avg, eval_bitwise_bytes_agg, eval_stat_agg, sum_collected_values, try_stream_sum,
+    eval_avg, eval_bitwise_bytes_agg, eval_bivariate_stat_agg, eval_stat_agg, sum_collected_values,
+    try_stream_sum, BivariateStatKind,
 };
 use super::exec_util::{hash_single_value, RowSlice};
 use super::sort::sort_with_order_keys;
@@ -24,8 +25,11 @@ const AGGREGATE_FUNCTIONS: &[&str] = &[
     "BIT_AND",
     "BIT_OR",
     "BIT_XOR",
+    "CORR",
     "COUNT",
     "COUNTIF",
+    "COVAR_POP",
+    "COVAR_SAMP",
     "LOGICAL_AND",
     "LOGICAL_OR",
     "MAX",
@@ -101,6 +105,9 @@ pub(super) fn eval_aggregate_call(
         "STDDEV_POP" => eval_stat_agg(call, rows, ctx, true, true),
         "VARIANCE" | "VAR_SAMP" => eval_stat_agg(call, rows, ctx, false, false),
         "VAR_POP" => eval_stat_agg(call, rows, ctx, false, true),
+        "COVAR_POP" => eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::CovarPop),
+        "COVAR_SAMP" => eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::CovarSamp),
+        "CORR" => eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::Corr),
         _ => Err(BqError::unimplemented(format!(
             "Aggregate function '{upper}' is not implemented"
         ))),
@@ -394,7 +401,14 @@ fn eval_string_agg(
         .ok_or_else(|| BqError::query("STRING_AGG requires 1 or 2 arguments"))?;
     let delim = match call.args.get(1) {
         Some(d) => match eval_expr(&d.expr, &EvalRow::default(), ctx)? {
-            BqValue::Null => return Ok(BqValue::Null),
+            BqValue::Null => {
+                if call.safe_prefix {
+                    return Ok(BqValue::Null);
+                }
+                return Err(BqError::semantic(
+                    "Argument 2 to STRING_AGG must be non-NULL",
+                ));
+            }
             v @ (BqValue::String(_) | BqValue::Bytes(_)) => Some(v),
             _ => {
                 return Err(BqError::query(

@@ -11,9 +11,7 @@ use crate::wire_json::{bq_error_response, encode_rows, encode_schema};
 
 use super::datasets::PaginationParams;
 use super::gcs::{execute_extract_job, execute_uri_load_job};
-use super::jobs_copy::{
-    apply_query_destination, dry_run_sql, execute_copy_job, run_sql_on_engine_ref,
-};
+use super::jobs_copy::{dry_run_sql_async, execute_copy_job, execute_query_parallel};
 use super::params::parse_query_params;
 
 #[derive(Debug, Deserialize)]
@@ -60,7 +58,9 @@ pub(super) async fn sync_query(
     };
 
     if dry_run {
-        return match dry_run_sql(&state, sql, default_ds, &named_params, &pos_params) {
+        return match dry_run_sql_async(&state, sql.to_owned(), default_ds, named_params, pos_params)
+            .await
+        {
             Ok(qr) => {
                 let job_id = format!("job_{}", uuid::Uuid::new_v4());
                 Json(json!({
@@ -77,14 +77,22 @@ pub(super) async fn sync_query(
         };
     }
 
-    let qr = {
-        let mut eng = state.engine.write();
-        match run_sql_on_engine_ref(&mut eng, sql, default_ds, &named_params, &pos_params) {
-            Ok(r) => r,
-            Err(err) => return bq_error_response(&err),
-        }
+    let (qr, mutated) = match execute_query_parallel(
+        &state,
+        sql.to_owned(),
+        default_ds,
+        named_params,
+        pos_params,
+        None,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return bq_error_response(&err),
     };
-    state.persist_if_enabled();
+    if mutated {
+        state.persist_if_enabled();
+    }
     build_sync_query_response(&state, &project_id, sql, qr, max_results)
 }
 
@@ -245,10 +253,10 @@ pub(super) async fn insert_job(
         return Json(resp).into_response();
     };
 
-    run_insert_query_job(&state, project_id, job_id, location, &body, query_cfg)
+    run_insert_query_job(&state, project_id, job_id, location, &body, query_cfg).await
 }
 
-fn run_insert_query_job(
+async fn run_insert_query_job(
     state: &ServerState,
     project_id: String,
     job_id: String,
@@ -275,28 +283,31 @@ fn run_insert_query_job(
         Err(err) => return bq_error_response(&err),
     };
 
-    let (result, error) = if dry_run {
-        match dry_run_sql(state, sql, default_ds, &named_params, &pos_params) {
-            Ok(qr) => (Some(std::sync::Arc::new(qr)), None),
-            Err(err) => (None, Some(*err)),
+    let (result, error, mutated) = if dry_run {
+        match dry_run_sql_async(state, sql.to_owned(), default_ds, named_params, pos_params).await {
+            Ok(qr) => (Some(std::sync::Arc::new(qr)), None, false),
+            Err(err) => (None, Some(*err), false),
         }
     } else {
-        let mut eng = state.engine.write();
-        let mut fork = eng.fork_isolated();
-        match run_sql_on_engine_ref(&mut fork, sql, default_ds, &named_params, &pos_params) {
-            Ok(qr) => match apply_query_destination(&mut fork, &project_id, query_cfg, &qr) {
-                Ok(()) => {
-                    *eng = fork;
-                    drop(eng);
-                    (Some(std::sync::Arc::new(qr)), None)
-                }
-                Err(err) => (None, Some(*err)),
-            },
-            Err(err) => (None, Some(*err)),
+        let dest = query_cfg
+            .get("destinationTable")
+            .map(|_| (project_id.clone(), query_cfg.clone()));
+        match execute_query_parallel(
+            state,
+            sql.to_owned(),
+            default_ds,
+            named_params,
+            pos_params,
+            dest,
+        )
+        .await
+        {
+            Ok((qr, did_mutate)) => (Some(std::sync::Arc::new(qr)), None, did_mutate),
+            Err(err) => (None, Some(*err), false),
         }
     };
 
-    if !dry_run && error.is_none() {
+    if mutated && error.is_none() {
         state.persist_if_enabled();
     }
     let rec = JobRecord {

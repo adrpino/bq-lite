@@ -18,9 +18,15 @@ pub(super) const ARRAY_EXTRA_FUNCTIONS: &[&str] = &[
     "ARRAY_IS_DISTINCT",
     "ARRAY_LAST_N",
     "ARRAY_OFFSET",
+    "COT",
+    "COTH",
+    "CSC",
+    "CSCH",
     "DEGREES",
     "GENERATE_TIMESTAMP_ARRAY",
     "RADIANS",
+    "SEC",
+    "SECH",
 ];
 
 pub(super) fn eval_array_extra_fn(name: &str, args: Vec<BqValue>) -> BqResult<Option<BqValue>> {
@@ -35,11 +41,59 @@ pub(super) fn eval_array_extra_fn(name: &str, args: Vec<BqValue>) -> BqResult<Op
         "ARRAY_FIND" => eval_array_find_or_offset(args, false).map(Some),
         "ARRAY_OFFSET" => eval_array_find_or_offset(args, true).map(Some),
         "ARRAY_AVG" => eval_array_avg(args).map(Some),
+        "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" => eval_recip_trig(name, args).map(Some),
         "DEGREES" => eval_angle_conv(args, true).map(Some),
         "RADIANS" => eval_angle_conv(args, false).map(Some),
         "GENERATE_TIMESTAMP_ARRAY" => eval_generate_timestamp_array(args).map(Some),
         _ => Ok(None),
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::wildcard_enum_match_arm,
+    reason = "Reciprocal trig functions convert numeric inputs to IEEE-754 FLOAT64"
+)]
+fn eval_recip_trig(name: &str, args: Vec<BqValue>) -> BqResult<BqValue> {
+    let [arg]: [BqValue; 1] = args
+        .try_into()
+        .map_err(|_| BqError::query(format!("{name} expects 1 argument")))?;
+    if arg.is_null() {
+        return Ok(BqValue::Null);
+    }
+    let f = match arg {
+        BqValue::Int64(n) => n as f64,
+        BqValue::Float64(x) => x,
+        BqValue::Numeric(n) => n.to_f64(),
+        BqValue::BigNumeric(bn) => bn.to_f64(),
+        other => {
+            return Err(BqError::query(format!(
+                "{name} expects numeric input, got {}",
+                other.infer_type()?
+            )))
+        }
+    };
+    if f.is_nan() {
+        return Ok(BqValue::Float64(f64::NAN));
+    }
+    let denom = match name {
+        "COT" => f.tan(),
+        "COTH" => f.tanh(),
+        "CSC" => f.sin(),
+        "CSCH" => f.sinh(),
+        "SEC" => f.cos(),
+        _ => f.cosh(),
+    };
+    if denom == 0.0_f64 {
+        return Err(BqError::semantic(format!(
+            "{name}({f}) domain/overflow error"
+        )));
+    }
+    let out = 1.0_f64 / denom;
+    if out.is_infinite() && f.is_finite() {
+        return Err(BqError::semantic(format!("{name}({f}) overflow")));
+    }
+    Ok(BqValue::Float64(out))
 }
 
 #[expect(

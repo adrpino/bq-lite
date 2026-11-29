@@ -207,6 +207,39 @@ pub(super) fn eval_range_literal(
     )?)))
 }
 
+/// Applies parameterized type rounding (e.g. `NUMERIC(P, S)`) and validates type constraints.
+pub(super) fn apply_type_params(
+    val: BqValue,
+    ast_ty: &crate::ast::DataTypeAst,
+) -> BqResult<BqValue> {
+    use crate::ast::DataTypeAst;
+    let rounded = match (val, ast_ty) {
+        (
+            BqValue::Numeric(n),
+            DataTypeAst::Numeric {
+                precision: Some(_),
+                scale,
+            },
+        ) => {
+            let s = i32::try_from(scale.unwrap_or(0)).unwrap_or(0);
+            BqValue::Numeric(n.round_or_trunc(s, false, false)?)
+        }
+        (
+            BqValue::BigNumeric(bn),
+            DataTypeAst::BigNumeric {
+                precision: Some(_),
+                scale,
+            },
+        ) => {
+            let s = i32::try_from(scale.unwrap_or(0)).unwrap_or(0);
+            BqValue::BigNumeric(Box::new(bn.round_or_trunc(s, false, false)?))
+        }
+        (other, _) => other,
+    };
+    validate_type_params(&rounded, ast_ty)?;
+    Ok(rounded)
+}
+
 pub(super) fn validate_type_params(
     val: &BqValue,
     ast_ty: &crate::ast::DataTypeAst,

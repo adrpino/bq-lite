@@ -66,6 +66,82 @@ pub(super) fn eval_json_fn(name: &str, args: Vec<BqValue>) -> BqResult<Option<Bq
     }
 }
 
+fn parse_json_first_key_wins(s: &str) -> BqResult<JsonValue> {
+    struct FirstKeyVal(JsonValue);
+
+    impl<'de> serde::Deserialize<'de> for FirstKeyVal {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ValVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for ValVisitor {
+                type Value = FirstKeyVal;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any valid JSON value")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(FirstKeyVal(JsonValue::Bool(v)))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(FirstKeyVal(JsonValue::from(v)))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(FirstKeyVal(JsonValue::from(v)))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    Ok(FirstKeyVal(
+                        serde_json::Number::from_f64(v).map_or(JsonValue::Null, JsonValue::Number),
+                    ))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(FirstKeyVal(JsonValue::String(v.to_owned())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(FirstKeyVal(JsonValue::String(v)))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(FirstKeyVal(JsonValue::Null))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(FirstKeyVal(v)) = seq.next_element()? {
+                        out.push(v);
+                    }
+                    Ok(FirstKeyVal(JsonValue::Array(out)))
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut out = Map::new();
+                    while let Some((k, FirstKeyVal(v))) = map.next_entry::<String, FirstKeyVal>()? {
+                        out.entry(k).or_insert(v);
+                    }
+                    Ok(FirstKeyVal(JsonValue::Object(out)))
+                }
+            }
+
+            deserializer.deserialize_any(ValVisitor)
+        }
+    }
+
+    serde_json::from_str::<FirstKeyVal>(s)
+        .map(|v| v.0)
+        .map_err(|e| BqError::semantic(format!("Invalid JSON: {e}")))
+}
+
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "PARSE_JSON expects STRING or NULL"
@@ -76,9 +152,7 @@ fn eval_parse_json(args: &[BqValue]) -> BqResult<BqValue> {
     };
     match first {
         BqValue::Null => Ok(BqValue::Null),
-        BqValue::String(s) => serde_json::from_str::<JsonValue>(s)
-            .map(|v| BqValue::Json(Box::new(v)))
-            .map_err(|e| BqError::semantic(format!("Invalid JSON: {e}"))),
+        BqValue::String(s) => parse_json_first_key_wins(s).map(|v| BqValue::Json(Box::new(v))),
         _ => Err(BqError::query("PARSE_JSON expects STRING")),
     }
 }
@@ -112,9 +186,7 @@ fn extract_json_input(val: &BqValue) -> BqResult<Option<Cow<'_, JsonValue>>> {
     match val {
         BqValue::Null => Ok(None),
         BqValue::Json(j) => Ok(Some(Cow::Borrowed(j.as_ref()))),
-        BqValue::String(s) => serde_json::from_str::<JsonValue>(s)
-            .map(|v| Some(Cow::Owned(v)))
-            .map_err(|e| BqError::semantic(format!("Invalid JSON: {e}"))),
+        BqValue::String(s) => parse_json_first_key_wins(s).map(|v| Some(Cow::Owned(v))),
         _ => Err(BqError::query("JSON function expects JSON or STRING input")),
     }
 }
@@ -461,12 +533,11 @@ fn try_eval_string_temporal(args: &[BqValue]) -> BqResult<Option<BqValue>> {
         ))),
         (BqValue::Time(t), None) => Ok(Some(BqValue::String(t.format("%H:%M:%S%.f").to_string()))),
         (BqValue::Timestamp(ts), None) => Ok(Some(BqValue::String(
-            ts.format("%Y-%m-%d %H:%M:%S%.f+00").to_string(),
+            crate::types::current_default_tz().format_bq_timestamp_string(*ts),
         ))),
         (BqValue::Timestamp(ts), Some(BqValue::String(tz_s))) => {
             let tz = crate::types::BqTimezone::parse(tz_s)?;
-            let formatted = tz.format_timestamp(*ts, "%Y-%m-%d %H:%M:%S%.f%:z");
-            Ok(Some(BqValue::String(formatted)))
+            Ok(Some(BqValue::String(tz.format_bq_timestamp_string(*ts))))
         }
         _ => Ok(None),
     }

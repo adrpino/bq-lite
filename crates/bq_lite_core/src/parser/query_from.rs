@@ -20,16 +20,44 @@ pub(super) fn parse_from_list(p: &mut Parser) -> BqResult<Vec<TableWithJoins>> {
 pub(super) fn parse_table_with_joins(p: &mut Parser) -> BqResult<TableWithJoins> {
     let relation = parse_table_factor(p)?;
     let mut joins = Vec::new();
-    while let Some(kind) = try_eat_join_kind(p)? {
-        let right = parse_table_factor(p)?;
-        let constraint = parse_join_constraint(p, kind)?;
-        joins.push(Join {
-            kind,
-            relation: right,
-            constraint,
-        });
+    loop {
+        if let Some(kind) = try_eat_join_kind(p)? {
+            let right = parse_table_factor(p)?;
+            let constraint = parse_join_constraint(p, kind)?;
+            joins.push(Join {
+                kind,
+                relation: right,
+                constraint,
+            });
+            continue;
+        }
+        if (p.is_kw("ON") || p.is_kw("USING")) && fold_consecutive_join_constraint(p, &mut joins)? {
+            continue;
+        }
+        break;
     }
     Ok(TableWithJoins { relation, joins })
+}
+
+fn fold_consecutive_join_constraint(p: &mut Parser, joins: &mut Vec<Join>) -> BqResult<bool> {
+    let Some(open_idx) = joins
+        .iter()
+        .rposition(|j| j.kind != JoinKind::Cross && matches!(j.constraint, JoinConstraint::None))
+    else {
+        return Ok(false);
+    };
+    let tail: Vec<Join> = joins.drain((open_idx + 1)..).collect();
+    let mut open_join = joins.remove(open_idx);
+    let constraint = parse_join_constraint(p, open_join.kind)?;
+    if !tail.is_empty() {
+        open_join.relation = TableFactor::NestedJoin(Box::new(TableWithJoins {
+            relation: open_join.relation,
+            joins: tail,
+        }));
+    }
+    open_join.constraint = constraint;
+    joins.push(open_join);
+    Ok(true)
 }
 
 pub(super) fn try_eat_join_kind(p: &mut Parser) -> BqResult<Option<JoinKind>> {
@@ -223,6 +251,26 @@ fn parse_tvf_arg(p: &mut Parser) -> BqResult<FunctionArg> {
     };
     if p.eat_kw("TABLE") {
         let tbl_name = p.parse_table_object_name()?;
+        let relation = if p.eat(&TokenKind::LParen) {
+            let tvf_args = if p.check(&TokenKind::RParen) {
+                Vec::new()
+            } else {
+                p.parse_comma_list(parse_tvf_arg)?
+            };
+            p.expect(&TokenKind::RParen, "')'")?;
+            TableFactor::TableFunction {
+                name: tbl_name,
+                args: tvf_args,
+                alias: None,
+            }
+        } else {
+            TableFactor::Table {
+                name: tbl_name,
+                alias: None,
+                system_time: None,
+                tablesample_percent: None,
+            }
+        };
         let query = Query {
             with: None,
             body: SetExpr::Select(Box::new(Select {
@@ -234,12 +282,7 @@ fn parse_tvf_arg(p: &mut Parser) -> BqResult<FunctionArg> {
                     replace: Vec::new(),
                 }],
                 from: vec![TableWithJoins {
-                    relation: TableFactor::Table {
-                        name: tbl_name,
-                        alias: None,
-                        system_time: None,
-                        tablesample_percent: None,
-                    },
+                    relation,
                     joins: Vec::new(),
                 }],
                 where_clause: None,

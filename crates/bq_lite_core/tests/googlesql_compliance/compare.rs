@@ -80,6 +80,9 @@ fn val_matches(ev: &ExpectedVal, av: &BqValue, col_ty: Option<&BqType>) -> bool 
             float_eq(*ei as f64, *af)
         }
         (ExpectedVal::Float(ef), BqValue::Float64(af)) => float_eq(*ef, *af),
+        (ExpectedVal::Raw(er), BqValue::Float64(af)) => {
+            er.parse::<f64>().is_ok_and(|ef| float_eq(ef, *af))
+        }
         (ExpectedVal::Int(ei), BqValue::Numeric(an)) => {
             decimal_eq(&ei.to_string(), &an.to_string())
         }

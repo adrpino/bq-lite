@@ -2,7 +2,9 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::error::{BqError, BqResult};
 use crate::executor::context::ExecContext;
-use crate::types::{parse_timestamp_str, validate_bq_date, BqTimezone, BqValue};
+use crate::types::{
+    current_default_tz, parse_timestamp_str, validate_bq_date, BqTimezone, BqValue,
+};
 
 use super::datetime_calc::{
     eval_date_add_sub, eval_date_diff, eval_date_trunc, eval_datetime_add_sub, eval_datetime_diff,
@@ -103,7 +105,9 @@ pub(super) fn eval_datetime_fn(
 
 fn eval_current_date(args: &[BqValue], ctx: &ExecContext<'_>) -> BqResult<BqValue> {
     match args.first() {
-        None => Ok(BqValue::Date(ctx.now.date_naive())),
+        None => Ok(BqValue::Date(
+            current_default_tz().utc_to_local(ctx.now).date(),
+        )),
         Some(BqValue::Null) => Ok(BqValue::Null),
         Some(BqValue::String(tz_name)) => {
             let tz = BqTimezone::parse(tz_name)?;
@@ -115,7 +119,9 @@ fn eval_current_date(args: &[BqValue], ctx: &ExecContext<'_>) -> BqResult<BqValu
 
 fn eval_current_datetime(args: &[BqValue], ctx: &ExecContext<'_>) -> BqResult<BqValue> {
     match args.first() {
-        None => Ok(BqValue::Datetime(ctx.now.naive_utc())),
+        None => Ok(BqValue::Datetime(
+            current_default_tz().utc_to_local(ctx.now),
+        )),
         Some(BqValue::Null) => Ok(BqValue::Null),
         Some(BqValue::String(tz_name)) => {
             let tz = BqTimezone::parse(tz_name)?;
@@ -127,7 +133,9 @@ fn eval_current_datetime(args: &[BqValue], ctx: &ExecContext<'_>) -> BqResult<Bq
 
 fn eval_current_time(args: &[BqValue], ctx: &ExecContext<'_>) -> BqResult<BqValue> {
     match args.first() {
-        None => Ok(BqValue::Time(ctx.now.time())),
+        None => Ok(BqValue::Time(
+            current_default_tz().utc_to_local(ctx.now).time(),
+        )),
         Some(BqValue::Null) => Ok(BqValue::Null),
         Some(BqValue::String(tz_name)) => {
             let tz = BqTimezone::parse(tz_name)?;
@@ -174,7 +182,7 @@ fn eval_date_ctor(args: Vec<BqValue>) -> BqResult<BqValue> {
                 let tz = BqTimezone::parse(tz_s)?;
                 Ok(BqValue::Date(tz.utc_to_local(*ts).date()))
             } else {
-                Ok(BqValue::Date(ts.date_naive()))
+                Ok(BqValue::Date(current_default_tz().utc_to_local(*ts).date()))
             }
         }
         BqValue::String(s) => {
@@ -188,7 +196,7 @@ fn eval_date_ctor(args: Vec<BqValue>) -> BqResult<BqValue> {
                 let tz = BqTimezone::parse(tz_s)?;
                 Ok(BqValue::Date(tz.utc_to_local(ts).date()))
             } else {
-                Ok(BqValue::Date(ts.date_naive()))
+                Ok(BqValue::Date(current_default_tz().utc_to_local(ts).date()))
             }
         }
         _ => crate::types::coercion::cast_value(first.clone(), &crate::types::BqType::Date),
@@ -237,7 +245,7 @@ fn eval_datetime_ctor(args: &[BqValue]) -> BqResult<BqValue> {
             let tz = BqTimezone::parse(tz_s)?;
             return Ok(BqValue::Datetime(tz.utc_to_local(*ts)));
         }
-        return Ok(BqValue::Datetime(ts.naive_utc()));
+        return Ok(BqValue::Datetime(current_default_tz().utc_to_local(*ts)));
     }
     crate::types::coercion::cast_value(first.clone(), &crate::types::BqType::Datetime)
 }
@@ -269,7 +277,7 @@ fn eval_time_ctor(args: Vec<BqValue>) -> BqResult<BqValue> {
             let tz = BqTimezone::parse(tz_s)?;
             return Ok(BqValue::Time(tz.utc_to_local(*ts).time()));
         }
-        return Ok(BqValue::Time(ts.time()));
+        return Ok(BqValue::Time(current_default_tz().utc_to_local(*ts).time()));
     }
     if let BqValue::String(s) = first {
         if let Ok(v) =
@@ -282,7 +290,7 @@ fn eval_time_ctor(args: Vec<BqValue>) -> BqResult<BqValue> {
             let tz = BqTimezone::parse(tz_s)?;
             return Ok(BqValue::Time(tz.utc_to_local(ts).time()));
         }
-        return Ok(BqValue::Time(ts.time()));
+        return Ok(BqValue::Time(current_default_tz().utc_to_local(ts).time()));
     }
     crate::types::coercion::cast_value(first.clone(), &crate::types::BqType::Time)
 }

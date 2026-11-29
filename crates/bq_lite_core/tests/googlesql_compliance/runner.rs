@@ -42,11 +42,12 @@ const OUT_OF_SCOPE_FEATURES: &[&str] = &[
     "DISALLOW_NULL_PRIMARY_KEYS",
     "DISALLOW_PRIMARY_KEY_UPDATES",
     "REPLACE_FIELDS",
+    "ARRAY_OF_ARRAY",
+    "JSON_STRICT_NUMBER_PARSING",
     "PROTO",
     "ENUM",
     "VALUE_TABLES",
     "NAMED_ARGUMENTS",
-    "TEMPLATE_FUNCTIONS",
 ];
 
 pub(super) fn run_test_content(file_name: &str, content: &str) -> FileReport {
@@ -73,6 +74,7 @@ pub(super) fn run_test_content(file_name: &str, content: &str) -> FileReport {
 
 fn new_compliance_engine() -> Engine {
     let mut eng = Engine::new();
+    let _ = eng.set_default_time_zone("America/Los_Angeles");
     let _ = eng
         .catalog_mut()
         .create_dataset("local", DatasetMeta::new("compliance", "US"), true);
@@ -82,7 +84,7 @@ fn new_compliance_engine() -> Engine {
 }
 
 fn should_skip_section(sec: &TestSection) -> bool {
-    if sec.has_parameters || sec.default_time_zone.is_some() {
+    if sec.has_parameters {
         return true;
     }
     if sec.required_features.iter().any(|f| {
@@ -107,7 +109,7 @@ fn should_skip_section(sec: &TestSection) -> bool {
         if raw.contains("PROTO<")
             || raw.contains("ENUM<")
             || raw.contains("googlesql_test.")
-            || has_non_bq_zetasql_type(&raw.to_ascii_uppercase())
+            || has_non_bq_zetasql_expected_type(&raw.to_ascii_uppercase())
         {
             return true;
         }
@@ -118,6 +120,14 @@ fn should_skip_section(sec: &TestSection) -> bool {
 fn has_non_bq_zetasql_type(upper: &str) -> bool {
     const ZETASQL_ONLY_TYPES: &[&str] = &["INT32", "UINT32", "UINT64", "FLOAT", "DOUBLE"];
     ZETASQL_ONLY_TYPES.iter().any(|ty| contains_word(upper, ty))
+}
+
+fn has_non_bq_zetasql_expected_type(upper: &str) -> bool {
+    // GoogleSQL compliance output prints BigQuery FLOAT64 as DOUBLE.
+    const ZETASQL_ONLY_EXPECTED: &[&str] = &["INT32", "UINT32", "UINT64", "FLOAT"];
+    ZETASQL_ONLY_EXPECTED
+        .iter()
+        .any(|ty| contains_word(upper, ty))
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
@@ -222,6 +232,9 @@ fn extract_create_table_name(sql: &str) -> Option<String> {
 
 fn fork_for_section(base_engine: &Engine, sec: &TestSection) -> Engine {
     let mut fork = base_engine.fork_isolated();
+    if let Some(ref tz) = sec.default_time_zone {
+        let _ = fork.set_default_time_zone(tz);
+    }
     if sec.primary_key_mode.as_deref() == Some("first_column_is_primary_key") {
         let tbl_names: Vec<String> = fork
             .catalog()

@@ -211,7 +211,7 @@ pub(super) fn eval_extract_value(
         BqValue::Time(t) => extract_time_part(&upper, part, t),
         BqValue::Timestamp(ts) => {
             let local_dt = match tz_val {
-                None => ts.naive_utc(),
+                None => crate::types::current_default_tz().utc_to_local(ts),
                 Some(BqValue::String(tz_s)) => {
                     crate::executor::scalar::timestamp_to_tz_naive(ts, tz_s)?
                 }

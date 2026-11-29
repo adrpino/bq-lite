@@ -133,8 +133,10 @@ impl<'de> Visitor<'de> for StepVisitor<'_> {
             PathSeg::Idx(_) => None,
         };
         let mut found = None;
+        let mut matched = false;
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-            if target_key == Some(key.as_ref()) {
+            if !matched && target_key == Some(key.as_ref()) {
+                matched = true;
                 found = map.next_value_seed(PathSeed { segs: self.rest })?;
             } else {
                 let _ = map.next_value::<IgnoredAny>()?;

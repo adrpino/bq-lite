@@ -3,7 +3,8 @@ use chrono::{Datelike, Duration, Months, NaiveDate, NaiveDateTime, NaiveTime, Ti
 use crate::error::{BqError, BqResult};
 use crate::types::coercion::cast_value;
 use crate::types::{
-    validate_bq_date, validate_bq_datetime, BqInterval, BqTimezone, BqType, BqValue,
+    current_default_tz, validate_bq_date, validate_bq_datetime, BqInterval, BqTimezone, BqType,
+    BqValue,
 };
 
 pub(super) fn coerce_date_arg(val: BqValue) -> BqResult<BqValue> {
@@ -324,7 +325,7 @@ pub(super) fn eval_timestamp_trunc(args: Vec<BqValue>) -> BqResult<BqValue> {
     let tz = match zone_val {
         Some(BqValue::String(tz_s)) => BqTimezone::parse(&tz_s)?,
         Some(_) => return Err(BqError::query("TIMESTAMP_TRUNC timezone must be STRING")),
-        None => BqTimezone::Utc,
+        None => current_default_tz(),
     };
     let local_dt = tz.utc_to_local(ts);
     let trunc_local = trunc_naive_datetime(local_dt, &p)?;

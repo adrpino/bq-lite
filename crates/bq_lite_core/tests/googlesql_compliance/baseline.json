@@ -1,13 +1,13 @@
 {
   "additional_date_time_functions.test": {
-    "passed": 16,
+    "passed": 20,
     "failed": 0,
-    "skipped": 4
+    "skipped": 0
   },
   "aggregation_distinct_queries.test": {
-    "passed": 81,
-    "failed": 6,
-    "skipped": 71
+    "passed": 103,
+    "failed": 0,
+    "skipped": 55
   },
   "aggregation_having_modifier_queries.test": {
     "passed": 34,
@@ -20,13 +20,13 @@
     "skipped": 34
   },
   "aggregation_queries.test": {
-    "passed": 125,
-    "failed": 10,
-    "skipped": 132
+    "passed": 163,
+    "failed": 0,
+    "skipped": 104
   },
   "analytic_any_value.test": {
-    "passed": 9,
-    "failed": 3,
+    "passed": 12,
+    "failed": 0,
     "skipped": 10
   },
   "analytic_array_aggregation.test": {
@@ -35,9 +35,9 @@
     "skipped": 38
   },
   "analytic_avg.test": {
-    "passed": 2,
+    "passed": 19,
     "failed": 0,
-    "skipped": 58
+    "skipped": 41
   },
   "analytic_bit_and.test": {
     "passed": 0,
@@ -55,9 +55,9 @@
     "skipped": 4
   },
   "analytic_count.test": {
-    "passed": 38,
-    "failed": 10,
-    "skipped": 57
+    "passed": 58,
+    "failed": 0,
+    "skipped": 47
   },
   "analytic_count_if.test": {
     "passed": 18,
@@ -65,9 +65,9 @@
     "skipped": 0
   },
   "analytic_cume_dist.test": {
-    "passed": 0,
-    "failed": 0,
-    "skipped": 12
+    "passed": 5,
+    "failed": 1,
+    "skipped": 6
   },
   "analytic_dense_rank.test": {
     "passed": 5,
@@ -80,8 +80,8 @@
     "skipped": 10
   },
   "analytic_lag.test": {
-    "passed": 26,
-    "failed": 5,
+    "passed": 31,
+    "failed": 0,
     "skipped": 15
   },
   "analytic_last_value.test": {
@@ -90,8 +90,8 @@
     "skipped": 10
   },
   "analytic_lead.test": {
-    "passed": 26,
-    "failed": 5,
+    "passed": 31,
+    "failed": 0,
     "skipped": 15
   },
   "analytic_logical_and.test": {
@@ -105,9 +105,9 @@
     "skipped": 0
   },
   "analytic_min_max.test": {
-    "passed": 21,
+    "passed": 25,
     "failed": 0,
-    "skipped": 33
+    "skipped": 29
   },
   "analytic_nth_value.test": {
     "passed": 7,
@@ -125,14 +125,14 @@
     "skipped": 6
   },
   "analytic_partitionby_orderby.test": {
-    "passed": 11,
+    "passed": 13,
     "failed": 2,
-    "skipped": 23
+    "skipped": 21
   },
   "analytic_percent_rank.test": {
-    "passed": 0,
-    "failed": 0,
-    "skipped": 14
+    "passed": 7,
+    "failed": 1,
+    "skipped": 6
   },
   "analytic_rank.test": {
     "passed": 5,
@@ -150,24 +150,24 @@
     "skipped": 0
   },
   "analytic_sum.test": {
-    "passed": 24,
+    "passed": 36,
     "failed": 0,
-    "skipped": 100
+    "skipped": 88
   },
   "analytic_window_frames.test": {
-    "passed": 85,
+    "passed": 91,
     "failed": 0,
-    "skipped": 64
+    "skipped": 58
   },
   "any_value_aggregation.test": {
-    "passed": 11,
+    "passed": 12,
     "failed": 0,
-    "skipped": 4
+    "skipped": 3
   },
   "arithmetic_functions.test": {
-    "passed": 9,
-    "failed": 2,
-    "skipped": 14
+    "passed": 22,
+    "failed": 1,
+    "skipped": 2
   },
   "array_aggregation.test": {
     "passed": 28,
@@ -175,19 +175,19 @@
     "skipped": 126
   },
   "array_constructors.test": {
-    "passed": 16,
-    "failed": 2,
+    "passed": 18,
+    "failed": 0,
     "skipped": 114
   },
   "array_functions.test": {
-    "passed": 89,
-    "failed": 4,
-    "skipped": 86
+    "passed": 91,
+    "failed": 3,
+    "skipped": 85
   },
   "array_functions_with_lambda.test": {
     "passed": 4,
-    "failed": 1,
-    "skipped": 30
+    "failed": 0,
+    "skipped": 31
   },
   "array_joins.test": {
     "passed": 27,
@@ -195,38 +195,38 @@
     "skipped": 0
   },
   "array_of_arrays.test": {
-    "passed": 1,
-    "failed": 5,
-    "skipped": 9
+    "passed": 0,
+    "failed": 0,
+    "skipped": 15
   },
   "array_queries.test": {
     "passed": 4,
-    "failed": 15,
-    "skipped": 45
+    "failed": 16,
+    "skipped": 44
   },
   "bytes.test": {
-    "passed": 54,
-    "failed": 2,
+    "passed": 56,
+    "failed": 0,
     "skipped": 6
   },
   "call_sql_tvf.test": {
-    "passed": 0,
+    "passed": 9,
     "failed": 0,
-    "skipped": 9
+    "skipped": 0
   },
   "call_sql_udf.test": {
-    "passed": 17,
-    "failed": 10,
-    "skipped": 14
+    "passed": 27,
+    "failed": 2,
+    "skipped": 12
   },
   "case_statement_queries.test": {
-    "passed": 46,
+    "passed": 47,
     "failed": 0,
-    "skipped": 19
+    "skipped": 18
   },
   "cast_function.test": {
-    "passed": 105,
-    "failed": 11,
+    "passed": 115,
+    "failed": 1,
     "skipped": 75
   },
   "cast_function_to_json.test": {
@@ -235,33 +235,33 @@
     "skipped": 24
   },
   "civil_time.test": {
-    "passed": 47,
-    "failed": 9,
+    "passed": 56,
+    "failed": 0,
     "skipped": 16
   },
   "comparison_functions.test": {
-    "passed": 81,
-    "failed": 2,
+    "passed": 82,
+    "failed": 1,
     "skipped": 33
   },
   "concat_function.test": {
-    "passed": 9,
-    "failed": 2,
+    "passed": 11,
+    "failed": 0,
     "skipped": 5
   },
   "conditional_evaluation.test": {
-    "passed": 0,
-    "failed": 0,
-    "skipped": 17
+    "passed": 12,
+    "failed": 2,
+    "skipped": 3
   },
   "constant_queries.test": {
-    "passed": 10,
+    "passed": 11,
     "failed": 0,
-    "skipped": 2
+    "skipped": 1
   },
   "date.test": {
-    "passed": 27,
-    "failed": 1,
+    "passed": 28,
+    "failed": 0,
     "skipped": 1
   },
   "dml_delete.test": {
@@ -290,9 +290,9 @@
     "skipped": 6
   },
   "except_intersect_queries.test": {
-    "passed": 78,
+    "passed": 82,
     "failed": 8,
-    "skipped": 58
+    "skipped": 54
   },
   "generate_uuid.test": {
     "passed": 5,
@@ -305,23 +305,23 @@
     "skipped": 5
   },
   "groupby_queries.test": {
-    "passed": 36,
-    "failed": 3,
-    "skipped": 46
+    "passed": 44,
+    "failed": 0,
+    "skipped": 41
   },
   "groupby_queries_2.test": {
-    "passed": 35,
+    "passed": 43,
     "failed": 0,
-    "skipped": 32
+    "skipped": 24
   },
   "grouping_sets_queries.test": {
-    "passed": 89,
+    "passed": 106,
     "failed": 0,
-    "skipped": 18
+    "skipped": 1
   },
   "hash.test": {
-    "passed": 1,
-    "failed": 2,
+    "passed": 3,
+    "failed": 0,
     "skipped": 0
   },
   "having_queries.test": {
@@ -330,13 +330,13 @@
     "skipped": 0
   },
   "in_queries.test": {
-    "passed": 105,
-    "failed": 7,
+    "passed": 106,
+    "failed": 6,
     "skipped": 5
   },
   "interval.test": {
-    "passed": 51,
-    "failed": 4,
+    "passed": 53,
+    "failed": 2,
     "skipped": 17
   },
   "is_unknown.test": {
@@ -345,19 +345,19 @@
     "skipped": 0
   },
   "join_queries.test": {
-    "passed": 47,
-    "failed": 4,
-    "skipped": 10
+    "passed": 53,
+    "failed": 0,
+    "skipped": 8
   },
   "json_queries.test": {
-    "passed": 76,
-    "failed": 3,
-    "skipped": 63
+    "passed": 82,
+    "failed": 1,
+    "skipped": 59
   },
   "limit_queries.test": {
-    "passed": 32,
+    "passed": 39,
     "failed": 2,
-    "skipped": 50
+    "skipped": 43
   },
   "logical_functions.test": {
     "passed": 57,
@@ -365,9 +365,9 @@
     "skipped": 0
   },
   "math_functions.test": {
-    "passed": 4,
+    "passed": 17,
     "failed": 0,
-    "skipped": 25
+    "skipped": 12
   },
   "numeric.test": {
     "passed": 8,
@@ -385,14 +385,14 @@
     "skipped": 0
   },
   "orderby_queries.test": {
-    "passed": 53,
-    "failed": 0,
-    "skipped": 86
-  },
-  "pipe_operators.test": {
     "passed": 63,
     "failed": 0,
-    "skipped": 2
+    "skipped": 76
+  },
+  "pipe_operators.test": {
+    "passed": 64,
+    "failed": 0,
+    "skipped": 1
   },
   "pipe_syntax.test": {
     "passed": 14,
@@ -400,9 +400,9 @@
     "skipped": 0
   },
   "pivot.test": {
-    "passed": 28,
-    "failed": 1,
-    "skipped": 10
+    "passed": 32,
+    "failed": 0,
+    "skipped": 7
   },
   "qualify.test": {
     "passed": 12,
@@ -410,9 +410,9 @@
     "skipped": 0
   },
   "rand.test": {
-    "passed": 8,
+    "passed": 9,
     "failed": 0,
-    "skipped": 1
+    "skipped": 0
   },
   "range.test": {
     "passed": 8,
@@ -440,9 +440,9 @@
     "skipped": 0
   },
   "safe_function.test": {
-    "passed": 37,
+    "passed": 49,
     "failed": 0,
-    "skipped": 21
+    "skipped": 9
   },
   "select_distinct.test": {
     "passed": 46,
@@ -455,19 +455,19 @@
     "skipped": 0
   },
   "strings.test": {
-    "passed": 132,
-    "failed": 9,
-    "skipped": 24
+    "passed": 144,
+    "failed": 0,
+    "skipped": 21
   },
   "struct_positional_accessor.test": {
-    "passed": 2,
+    "passed": 12,
     "failed": 0,
-    "skipped": 12
+    "skipped": 2
   },
   "struct_queries.test": {
-    "passed": 23,
+    "passed": 24,
     "failed": 0,
-    "skipped": 11
+    "skipped": 10
   },
   "subquery_expression_queries.test": {
     "passed": 15,
@@ -476,33 +476,33 @@
   },
   "tablesample.test": {
     "passed": 9,
-    "failed": 1,
-    "skipped": 26
+    "failed": 17,
+    "skipped": 10
   },
   "timezones.test": {
-    "passed": 1,
-    "failed": 7,
+    "passed": 8,
+    "failed": 0,
     "skipped": 0
   },
   "union_distinct_queries.test": {
     "passed": 6,
-    "failed": 1,
-    "skipped": 15
+    "failed": 2,
+    "skipped": 14
   },
   "unionall_queries.test": {
-    "passed": 16,
-    "failed": 1,
-    "skipped": 17
+    "passed": 24,
+    "failed": 0,
+    "skipped": 10
   },
   "unnest_queries.test": {
-    "passed": 19,
-    "failed": 1,
+    "passed": 20,
+    "failed": 0,
     "skipped": 1
   },
   "unpivot.test": {
-    "passed": 11,
+    "passed": 12,
     "failed": 0,
-    "skipped": 3
+    "skipped": 2
   },
   "with_queries.test": {
     "passed": 21,
@@ -510,8 +510,8 @@
     "skipped": 0
   },
   "with_recursive.test": {
-    "passed": 34,
+    "passed": 36,
     "failed": 1,
-    "skipped": 8
+    "skipped": 6
   }
 }

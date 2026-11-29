@@ -337,6 +337,11 @@ fn eval_grouped_fn(
         return eval_aggregate_call(call, bucket, ctx);
     }
     let upper = name.to_ascii_uppercase();
+    let empty_row = EvalRow::default();
+    let sample = bucket.first().unwrap_or(&empty_row);
+    if matches!(upper.as_str(), "IF" | "COALESCE" | "IFNULL") {
+        return eval_grouped_short_circuit_fn(&upper, call, bucket, keys, sample, ctx);
+    }
     let mut args = Vec::with_capacity(call.args.len());
     for (idx, a) in call.args.iter().enumerate() {
         if crate::executor::evaluator::is_date_part_arg_pos(&upper, idx) {
@@ -347,16 +352,10 @@ fn eval_grouped_fn(
         }
         args.push(eval_grouped_expr(&a.expr, bucket, keys, ctx)?);
     }
-    let empty_row = EvalRow::default();
-    let sample = bucket.first().unwrap_or(&empty_row);
     match crate::executor::scalar::eval_scalar_builtin(&name, args, ctx) {
         Ok(Some(val)) => {
-            if matches!(upper.as_str(), "IF" | "COALESCE" | "IFNULL" | "NULLIF") {
-                let branch_exprs: Vec<&Expr> = if upper == "IF" {
-                    call.args.iter().skip(1).map(|a| &a.expr).collect()
-                } else {
-                    call.args.iter().map(|a| &a.expr).collect()
-                };
+            if upper == "NULLIF" {
+                let branch_exprs: Vec<&Expr> = call.args.iter().map(|a| &a.expr).collect();
                 return crate::executor::evaluator::coerce_to_expr_supertype(
                     val,
                     &branch_exprs,
@@ -373,6 +372,59 @@ fn eval_grouped_fn(
     Err(BqError::unimplemented(format!(
         "Function '{name}' is not implemented"
     )))
+}
+
+fn eval_grouped_short_circuit_fn(
+    upper: &str,
+    call: &crate::ast::FunctionCall,
+    bucket: RowSlice<'_>,
+    keys: &GroupedKeys<'_>,
+    sample: &EvalRow,
+    ctx: &ExecContext<'_>,
+) -> BqResult<BqValue> {
+    let val = match upper {
+        "IF" => {
+            let [cond_a, then_a, else_a] = call.args.as_slice() else {
+                return Err(BqError::query("IF expects 3 arguments"));
+            };
+            let cond = eval_grouped_expr(&cond_a.expr, bucket, keys, ctx)?;
+            if matches!(cond, BqValue::Bool(true)) {
+                eval_grouped_expr(&then_a.expr, bucket, keys, ctx)?
+            } else if matches!(cond, BqValue::Bool(false) | BqValue::Null) {
+                eval_grouped_expr(&else_a.expr, bucket, keys, ctx)?
+            } else {
+                return Err(BqError::query("IF condition must be BOOL"));
+            }
+        }
+        "IFNULL" => {
+            let [first_a, second_a] = call.args.as_slice() else {
+                return Err(BqError::query("IFNULL expects 2 arguments"));
+            };
+            let first = eval_grouped_expr(&first_a.expr, bucket, keys, ctx)?;
+            if first.is_null() {
+                eval_grouped_expr(&second_a.expr, bucket, keys, ctx)?
+            } else {
+                first
+            }
+        }
+        _ => {
+            let mut found = BqValue::Null;
+            for a in &call.args {
+                let v = eval_grouped_expr(&a.expr, bucket, keys, ctx)?;
+                if !v.is_null() {
+                    found = v;
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let branch_exprs: Vec<&Expr> = if upper == "IF" {
+        call.args.iter().skip(1).map(|a| &a.expr).collect()
+    } else {
+        call.args.iter().map(|a| &a.expr).collect()
+    };
+    crate::executor::evaluator::coerce_to_expr_supertype(val, &branch_exprs, sample, ctx)
 }
 
 fn eval_grouping_fn(call: &crate::ast::FunctionCall, keys: &GroupedKeys<'_>) -> BqResult<BqValue> {

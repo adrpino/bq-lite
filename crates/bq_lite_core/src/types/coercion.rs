@@ -1,8 +1,10 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::NaiveDate;
 
 use crate::error::{BqError, BqResult};
 
-use super::datetime_parse::{parse_naive_datetime, parse_time_str, parse_timestamp_str};
+use super::datetime_parse::{
+    current_default_tz, parse_naive_datetime, parse_time_str, parse_timestamp_str,
+};
 use super::{BqBigNumeric, BqNumeric, BqStructFieldValue, BqType, BqValue, StructField};
 
 /// Returns `true` if `from` can implicitly coerce to `to` under `GoogleSQL` rules.
@@ -140,6 +142,12 @@ fn cast_to_string(val: BqValue) -> BqResult<BqValue> {
         return String::from_utf8(b)
             .map(BqValue::String)
             .map_err(|_| BqError::semantic("Invalid cast of BYTES to UTF-8 STRING"));
+    }
+    if let BqValue::Timestamp(ts) = val {
+        let tz = current_default_tz();
+        if !matches!(tz, super::BqTimezone::Utc) {
+            return Ok(BqValue::String(tz.format_bq_timestamp_string(ts)));
+        }
     }
     Ok(BqValue::String(val.to_string()))
 }
@@ -313,7 +321,7 @@ fn cast_to_date(val: BqValue) -> BqResult<BqValue> {
     match val {
         BqValue::Date(d) => Ok(BqValue::Date(d)),
         BqValue::Datetime(dt) => Ok(BqValue::Date(dt.date())),
-        BqValue::Timestamp(ts) => Ok(BqValue::Date(ts.date_naive())),
+        BqValue::Timestamp(ts) => Ok(BqValue::Date(current_default_tz().utc_to_local(ts).date())),
         BqValue::String(s) => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
             .map(BqValue::Date)
             .map_err(|_| BqError::semantic(format!("Invalid DATE string: '{s}'"))),
@@ -331,7 +339,7 @@ fn cast_to_datetime(val: BqValue) -> BqResult<BqValue> {
         BqValue::Date(d) => Ok(BqValue::Datetime(
             d.and_hms_opt(0, 0, 0).unwrap_or_default(),
         )),
-        BqValue::Timestamp(ts) => Ok(BqValue::Datetime(ts.naive_utc())),
+        BqValue::Timestamp(ts) => Ok(BqValue::Datetime(current_default_tz().utc_to_local(ts))),
         BqValue::String(s) => parse_naive_datetime(&s).map(BqValue::Datetime),
         other => unsupported_cast(&other, "DATETIME"),
     }
@@ -345,7 +353,7 @@ fn cast_to_time(val: BqValue) -> BqResult<BqValue> {
     match val {
         BqValue::Time(t) => Ok(BqValue::Time(t)),
         BqValue::Datetime(dt) => Ok(BqValue::Time(dt.time())),
-        BqValue::Timestamp(ts) => Ok(BqValue::Time(ts.time())),
+        BqValue::Timestamp(ts) => Ok(BqValue::Time(current_default_tz().utc_to_local(ts).time())),
         BqValue::String(s) => parse_time_str(&s).map(BqValue::Time),
         other => unsupported_cast(&other, "TIME"),
     }
@@ -358,15 +366,12 @@ fn cast_to_time(val: BqValue) -> BqResult<BqValue> {
 fn cast_to_timestamp(val: BqValue) -> BqResult<BqValue> {
     match val {
         BqValue::Timestamp(ts) => Ok(BqValue::Timestamp(ts)),
-        BqValue::Date(d) => Ok(BqValue::Timestamp(
-            DateTime::<Utc>::from_naive_utc_and_offset(
-                d.and_hms_opt(0, 0, 0).unwrap_or_default(),
-                Utc,
-            ),
-        )),
-        BqValue::Datetime(dt) => Ok(BqValue::Timestamp(
-            DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc),
-        )),
+        BqValue::Date(d) => current_default_tz()
+            .local_to_utc(d.and_hms_opt(0, 0, 0).unwrap_or_default())
+            .map(BqValue::Timestamp),
+        BqValue::Datetime(dt) => current_default_tz()
+            .local_to_utc(dt)
+            .map(BqValue::Timestamp),
         BqValue::String(s) => parse_timestamp_str(&s).map(BqValue::Timestamp),
         other => unsupported_cast(&other, "TIMESTAMP"),
     }

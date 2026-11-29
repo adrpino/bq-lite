@@ -11,8 +11,9 @@ pub use bq_value::{BqInterval, BqRange, BqStructFieldValue, BqValue};
 pub use numeric::{BqBigNumeric, BqNumeric, BIGNUMERIC_SCALE, NUMERIC_SCALE};
 
 pub(crate) use datetime_parse::{
-    check_max_6_frac_digits, parse_naive_datetime, parse_time_str, parse_timestamp_str,
-    validate_bq_date, validate_bq_datetime, BqTimezone,
+    check_max_6_frac_digits, current_default_tz, parse_naive_datetime, parse_time_str,
+    parse_timestamp_str, set_current_default_tz, validate_bq_date, validate_bq_datetime,
+    BqTimezone, DefaultTzGuard,
 };
 pub(crate) use interval_parse::{parse_compound_interval, single_unit_interval, validate_interval};
 pub(crate) use json_conv::bq_value_to_json;

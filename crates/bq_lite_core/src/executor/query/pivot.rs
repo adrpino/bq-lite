@@ -123,14 +123,19 @@ fn build_pivot_row(
         .map(|r| eval_expr(&params.spec.for_expr, r, ctx))
         .collect::<BqResult<Vec<_>>>()?;
 
+    // Pre-evaluate aggregate function arguments once per row so non-deterministic expressions
+    // (e.g. SUM(RAND())) yield identical results for duplicate FOR IN values.
+    let (pre_bucket, rewritten_aggs) =
+        pre_eval_pivot_agg_args(bucket, &params.spec.aggregates, ctx)?;
+
     for (pval, plabel, has_val_alias) in params.pivot_vals {
-        let matching: Vec<EvalRow> = bucket
+        let matching: Vec<EvalRow> = pre_bucket
             .iter()
             .zip(row_for_vals.iter())
             .filter(|(_, fv)| values_distinct_eq(fv, pval).unwrap_or(false))
             .map(|(r, _)| r.clone())
             .collect();
-        for (agg_expr, agg_alias) in &params.spec.aggregates {
+        for (agg_expr, agg_alias) in &rewritten_aggs {
             let val = if matching.is_empty() {
                 eval_empty_pivot_agg(agg_expr)
             } else {
@@ -160,6 +165,58 @@ fn build_pivot_row(
         }
     }
     Ok(EvalRow::new(bindings))
+}
+
+type PivotAggItem = (Expr, Option<crate::ast::Ident>);
+
+fn pre_eval_pivot_agg_args(
+    bucket: &[EvalRow],
+    aggs: &[PivotAggItem],
+    ctx: &ExecContext<'_>,
+) -> BqResult<(Vec<EvalRow>, Vec<PivotAggItem>)> {
+    if bucket.is_empty() {
+        return Ok((Vec::new(), aggs.to_vec()));
+    }
+    let mut synth_cols: Vec<(String, Vec<BqValue>)> = Vec::new();
+    let mut rewritten = Vec::with_capacity(aggs.len());
+    for (agg_idx, (agg_expr, agg_alias)) in aggs.iter().enumerate() {
+        if let Expr::Function(call) = agg_expr {
+            let mut new_call = call.as_ref().clone();
+            for (arg_idx, arg) in new_call.args.iter_mut().enumerate() {
+                if matches!(arg.expr, Expr::Star | Expr::Literal(_)) {
+                    continue;
+                }
+                let vals: Vec<BqValue> = bucket
+                    .iter()
+                    .map(|r| eval_expr(&arg.expr, r, ctx))
+                    .collect::<BqResult<Vec<_>>>()?;
+                let col_name = format!("__pivot_arg_{agg_idx}_{arg_idx}");
+                arg.expr = Expr::Ident(crate::ast::Ident::unquoted(col_name.clone()));
+                synth_cols.push((col_name, vals));
+            }
+            rewritten.push((Expr::Function(Box::new(new_call)), agg_alias.clone()));
+        } else {
+            rewritten.push((agg_expr.clone(), agg_alias.clone()));
+        }
+    }
+    if synth_cols.is_empty() {
+        return Ok((bucket.to_vec(), rewritten));
+    }
+    let mut out_rows = Vec::with_capacity(bucket.len());
+    for (row_idx, row) in bucket.iter().enumerate() {
+        let mut row_bindings = row.to_bindings();
+        for (col_name, vals) in &synth_cols {
+            let val = vals.get(row_idx).cloned().unwrap_or(BqValue::Null);
+            row_bindings.push(RowBinding {
+                qualifier: None,
+                name: std::sync::Arc::from(col_name.as_str()),
+                ty: val.infer_type().unwrap_or(BqType::UntypedNull),
+                value: val,
+            });
+        }
+        out_rows.push(EvalRow::new(row_bindings));
+    }
+    Ok((out_rows, rewritten))
 }
 
 fn eval_empty_pivot_agg(expr: &Expr) -> BqValue {

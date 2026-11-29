@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
 use crate::error::{BqError, BqResult};
-use crate::types::{validate_bq_date, BqInterval, BqTimezone, BqValue};
+use crate::types::{current_default_tz, validate_bq_date, BqInterval, BqTimezone, BqValue};
 
 use super::datetime_calc::{add_interval_to_date, coerce_date_arg};
 
@@ -28,9 +28,9 @@ pub(super) fn eval_format_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue
         ("FORMAT_DATE", BqValue::Date(d)) => d.format(&fmt).to_string(),
         ("FORMAT_DATE" | "FORMAT_DATETIME", BqValue::Datetime(dt)) => dt.format(&fmt).to_string(),
         ("FORMAT_TIME", BqValue::Time(t)) => t.format(&fmt).to_string(),
-        ("FORMAT_DATETIME" | "FORMAT_TIMESTAMP", BqValue::Timestamp(ts)) => {
-            tz.unwrap_or(BqTimezone::Utc).format_timestamp(ts, &fmt)
-        }
+        ("FORMAT_DATETIME" | "FORMAT_TIMESTAMP", BqValue::Timestamp(ts)) => tz
+            .unwrap_or_else(current_default_tz)
+            .format_timestamp(ts, &fmt),
         _ => return Err(BqError::query(format!("Invalid argument type for {name}"))),
     };
     Ok(BqValue::String(formatted))
@@ -71,6 +71,18 @@ pub(super) fn eval_parse_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue>
 }
 
 fn parse_date_fmt(s: &str, fmt: &str) -> BqResult<NaiveDate> {
+    if !fmt.chars().any(char::is_whitespace)
+        && !fmt.contains("%c")
+        && !fmt.contains("%x")
+        && !fmt.contains("%r")
+        && !fmt.contains("%b")
+        && !fmt.contains("%B")
+        && s.chars().any(char::is_whitespace)
+    {
+        return Err(BqError::semantic(format!(
+            "Failed to parse DATE '{s}' with format '{fmt}'"
+        )));
+    }
     if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
         return Ok(d);
     }
@@ -95,11 +107,32 @@ fn parse_timestamp_fmt(s: &str, fmt: &str, tz: Option<BqTimezone>) -> BqResult<D
         return Ok(dt.with_timezone(&Utc));
     }
     if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-        return tz.unwrap_or(BqTimezone::Utc).local_to_utc(ndt);
+        return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
     }
     if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
         let ndt = d.and_hms_opt(0, 0, 0).unwrap_or_default();
-        return tz.unwrap_or(BqTimezone::Utc).local_to_utc(ndt);
+        return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
+    }
+    if fmt == "%y" {
+        if let Ok(y2) = s.trim().parse::<i32>() {
+            if (0..=99).contains(&y2) {
+                let year = if y2 <= 68 { 2000 + y2 } else { 1900 + y2 };
+                if let Some(ndt) =
+                    NaiveDate::from_ymd_opt(year, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0))
+                {
+                    return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
+                }
+            }
+        }
+    }
+    if fmt == "%Y" {
+        if let Ok(year) = s.trim().parse::<i32>() {
+            if let Some(ndt) =
+                NaiveDate::from_ymd_opt(year, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0))
+            {
+                return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
+            }
+        }
     }
     Err(BqError::semantic(format!(
         "Failed to parse TIMESTAMP '{s}' with format '{fmt}'"

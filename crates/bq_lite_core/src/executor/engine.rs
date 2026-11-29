@@ -70,6 +70,20 @@ impl Engine {
         self.governance.job_provider = Some(provider);
     }
 
+    /// Sets the session default time zone (`@@time_zone`, default `"UTC"`).
+    pub fn set_default_time_zone(&mut self, tz: &str) -> BqResult<()> {
+        let parsed = crate::types::BqTimezone::parse(tz)?;
+        tz.trim().clone_into(&mut self.governance.default_time_zone);
+        self.governance.default_tz = parsed;
+        Ok(())
+    }
+
+    /// Returns the current session default time zone (`@@time_zone`).
+    #[must_use]
+    pub fn default_time_zone(&self) -> &str {
+        &self.governance.default_time_zone
+    }
+
     /// Creates an O(1) copy-on-write isolated fork for parallel tests or ephemeral branching.
     #[must_use]
     pub fn fork_isolated(&self) -> Self {
@@ -165,7 +179,9 @@ impl Engine {
         selected_fields: &[String],
         row_restriction: &str,
     ) -> BqResult<QueryResult> {
+        let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
         let mut ctx = ExecContext::new(&self.catalog, &self.storage);
+        ctx.governance = self.governance.clone();
         ctx.ctes.insert("__src".to_owned(), Arc::new(qr.clone()));
         let cols_sql = if selected_fields.is_empty() {
             "*".to_owned()
@@ -198,6 +214,7 @@ impl Engine {
         params: &BTreeMap<String, BqValue>,
         positional: &[BqValue],
     ) -> BqResult<QueryResult> {
+        let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
         let q = parse_query(sql)?;
         let mut ctx = ExecContext::new(&self.catalog, &self.storage);
         ctx.params = params.clone();
@@ -208,6 +225,7 @@ impl Engine {
 
     /// Executes a single `GoogleSQL` statement.
     pub fn exec(&mut self, sql: &str) -> BqResult<QueryResult> {
+        let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
         let stmt = parse_statement(sql)?;
         if let Statement::Query(q) = stmt {
             let mut ctx = ExecContext::new(&self.catalog, &self.storage);
@@ -219,6 +237,28 @@ impl Engine {
         }
         if let Some(res) = execute_dml(&stmt, &self.catalog, &mut self.storage)? {
             return Ok(res);
+        }
+        if let Statement::Set(ref set_stmt) = stmt {
+            if !set_stmt.parenthesized
+                && set_stmt.targets.len() == 1
+                && set_stmt
+                    .targets
+                    .first()
+                    .is_some_and(|t| t.value.eq_ignore_ascii_case("@@time_zone"))
+            {
+                let mut ctx = ExecContext::new(&self.catalog, &self.storage);
+                ctx.governance = self.governance.clone();
+                let val = super::evaluator::eval_expr(
+                    &set_stmt.value,
+                    &super::context::EvalRow::default(),
+                    &ctx,
+                )?;
+                let BqValue::String(tz_s) = val else {
+                    return Err(crate::error::BqError::query("@@time_zone must be a STRING"));
+                };
+                self.set_default_time_zone(&tz_s)?;
+                return Ok(QueryResult::empty());
+            }
         }
         execute_script_stmts(&[stmt], &mut self.catalog, &mut self.storage)
     }
@@ -244,6 +284,7 @@ impl Engine {
         params: &BTreeMap<String, BqValue>,
         positional: &[BqValue],
     ) -> BqResult<QueryResult> {
+        let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
         let stmts = parse_script(sql)?;
         let res = execute_script_stmts_with_governance(
             &stmts,

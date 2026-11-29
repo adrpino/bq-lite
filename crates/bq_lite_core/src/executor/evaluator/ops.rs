@@ -201,12 +201,18 @@ fn eval_arith(op: BinaryOp, left: BqValue, right: BqValue) -> BqResult<BqValue> 
 fn eval_numeric_arith(op: BinaryOp, l: BqValue, r: BqValue) -> BqResult<BqValue> {
     match (l, r) {
         (BqValue::Int64(a), BqValue::Int64(b)) => int64_arith(op, a, b),
-        (BqValue::Float64(a), BqValue::Float64(b)) => Ok(BqValue::Float64(match op {
-            BinaryOp::Add => a + b,
-            BinaryOp::Sub => a - b,
-            BinaryOp::Mul => a * b,
-            _ => a / b,
-        })),
+        (BqValue::Float64(a), BqValue::Float64(b)) => {
+            let res = match op {
+                BinaryOp::Add => a + b,
+                BinaryOp::Sub => a - b,
+                BinaryOp::Mul => a * b,
+                _ => a / b,
+            };
+            if res.is_infinite() && a.is_finite() && b.is_finite() {
+                return Err(BqError::semantic("FLOAT64 overflow"));
+            }
+            Ok(BqValue::Float64(res))
+        }
         (BqValue::Numeric(a), BqValue::Numeric(b)) => match op {
             BinaryOp::Add => a.checked_add(b).map(BqValue::Numeric),
             BinaryOp::Sub => a.checked_sub(b).map(BqValue::Numeric),
@@ -265,7 +271,12 @@ fn eval_div(left: BqValue, right: BqValue) -> BqResult<BqValue> {
             if b == 0.0_f64 {
                 Err(BqError::semantic("division by zero"))
             } else {
-                Ok(BqValue::Float64(a / b))
+                let res = a / b;
+                if res.is_infinite() && a.is_finite() && b.is_finite() {
+                    Err(BqError::semantic("double overflow in division"))
+                } else {
+                    Ok(BqValue::Float64(res))
+                }
             }
         }
         (BqValue::Numeric(a), BqValue::Numeric(b)) => a.checked_div(b).map(BqValue::Numeric),

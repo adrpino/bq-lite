@@ -19,7 +19,7 @@ use super::joins::eval_join_with_schema;
 use super::pipe::{strip_synthetic_win_cols, PipeState};
 use super::pivot::{apply_pivot, apply_unpivot};
 use super::schema::null_out_eval_row;
-use super::set_ops::execute_set_op;
+use super::set_ops::{execute_set_op, string_literal_columns};
 use super::sort::apply_order_by;
 use super::window::{apply_windows_to_exprs, expr_has_window};
 
@@ -259,7 +259,8 @@ pub(super) fn pipe_set_op(
     let mut acc = state.into_result();
     for q in queries {
         let right = execute_query(q, ctx)?;
-        acc = execute_set_op(op, quantifier, correspondence, acc, right)?;
+        let r_lits = string_literal_columns(&q.body);
+        acc = execute_set_op(op, quantifier, correspondence, acc, right, (&[], &r_lits))?;
     }
     Ok(PipeState::from_result(&acc))
 }

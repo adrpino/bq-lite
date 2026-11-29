@@ -202,8 +202,8 @@ ARRAY<STRUCT<INT64>>[{42}]
             "self_test failures: {:?}",
             report.sample_failures
         );
-        assert_eq!(report.passed, 7);
-        assert_eq!(report.skipped, 1);
+        assert_eq!(report.passed, 8);
+        assert_eq!(report.skipped, 0);
     }
 
     #[test]

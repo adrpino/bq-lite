@@ -41,6 +41,10 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `CODE_POINTS_TO_BYTES` | `implemented` | Converts `ARRAY<INT64>` byte code points to `BYTES` |
 | `CODE_POINTS_TO_STRING` | `implemented` | Converts `ARRAY<INT64>` Unicode code points to `STRING` |
 | `CONCAT` | `implemented` | `STRING` or `BYTES` concatenation |
+| `COT` | `implemented` | Cotangent (`1 / TAN(x)`) |
+| `COTH` | `implemented` | Hyperbolic cotangent (`1 / TANH(x)`) |
+| `CSC` | `implemented` | Cosecant (`1 / SIN(x)`) |
+| `CSCH` | `implemented` | Hyperbolic cosecant (`1 / SINH(x)`) |
 | `CURRENT_DATE` | `implemented` | Current date (optional timezone) |
 | `CURRENT_DATETIME` | `implemented` | Current UTC datetime |
 | `CURRENT_TIME` | `implemented` | Current UTC time |
@@ -171,6 +175,8 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `SAFE_NEGATE` | `implemented` | Overflow-safe negation |
 | `SAFE_SUBTRACT` | `implemented` | Overflow-safe subtraction |
 | `SEARCH` | `implemented` | Tokenized search over `STRING`/`ARRAY`/`STRUCT`/`JSON` |
+| `SEC` | `implemented` | Secant (`1 / COS(x)`) |
+| `SECH` | `implemented` | Hyperbolic secant (`1 / COSH(x)`) |
 | `SESSION_USER` | `implemented` | Current session principal email |
 | `SHA1` | `implemented` | SHA-1 digest (`BYTES`) |
 | `SHA256` | `implemented` | SHA-256 digest (`BYTES`) |
@@ -236,8 +242,11 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `BIT_AND` | `implemented` | Bitwise AND aggregate (`INT64` and `BYTES`) |
 | `BIT_OR` | `implemented` | Bitwise OR aggregate (`INT64` and `BYTES`) |
 | `BIT_XOR` | `implemented` | Bitwise XOR aggregate (`INT64` and `BYTES`) |
+| `CORR` | `implemented` | Pearson correlation coefficient |
 | `COUNT` | `implemented` | Supports `*` and `DISTINCT` |
 | `COUNTIF` | `implemented` | Conditional count |
+| `COVAR_POP` | `implemented` | Population covariance |
+| `COVAR_SAMP` | `implemented` | Sample covariance |
 | `LOGICAL_AND` | `implemented` | Boolean AND aggregate |
 | `LOGICAL_OR` | `implemented` | Boolean OR aggregate |
 | `MAX` | `implemented` | Maximum non-`NULL` value |

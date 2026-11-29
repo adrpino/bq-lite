@@ -49,11 +49,11 @@ pub(super) fn parse_declare(p: &mut Parser) -> BqResult<DeclareStmt> {
 pub(super) fn parse_set(p: &mut Parser) -> BqResult<SetStmt> {
     p.expect_kw("SET")?;
     let (targets, parenthesized) = if p.eat(&TokenKind::LParen) {
-        let vars = p.parse_comma_list(Parser::parse_ident)?;
+        let vars = p.parse_comma_list(parse_set_target_ident)?;
         p.expect(&TokenKind::RParen, "')'")?;
         (vars, true)
     } else {
-        (vec![p.parse_ident()?], false)
+        (vec![parse_set_target_ident(p)?], false)
     };
     p.expect(&TokenKind::Eq, "'='")?;
     let value = parse_expr(p)?;
@@ -62,6 +62,15 @@ pub(super) fn parse_set(p: &mut Parser) -> BqResult<SetStmt> {
         parenthesized,
         value,
     })
+}
+
+fn parse_set_target_ident(p: &mut Parser) -> BqResult<crate::ast::Ident> {
+    if let TokenKind::SystemVar(name) = &p.peek().kind {
+        let full = format!("@@{name}");
+        p.advance();
+        return Ok(crate::ast::Ident::unquoted(full));
+    }
+    p.parse_ident()
 }
 
 pub(super) fn parse_if(p: &mut Parser) -> BqResult<IfStmt> {

@@ -8,6 +8,68 @@ use serde_json::Value as JsonValue;
 
 use crate::state::{JobRecord, JobStatus, ServerState};
 
+/// Executes SQL against `ServerState`. Pure read-only queries (`SELECT`/`WITH`/`FROM` without a
+/// `destinationTable`) execute lock-free on an O(1) `CoW` snapshot via `spawn_blocking` so
+/// concurrent readers parallelize across CPU cores without blocking each other or writers.
+/// Returns `(QueryResult, mutated)` so callers skip persistence on read-only queries.
+pub(super) async fn execute_query_parallel(
+    state: &ServerState,
+    sql: String,
+    default_ds: Option<String>,
+    named: BTreeMap<String, BqValue>,
+    pos: Vec<BqValue>,
+    dest: Option<(String, JsonValue)>,
+) -> BqResult<(QueryResult, bool)> {
+    let stmts = parse_script(&sql)?;
+    let is_read_only = dest.is_none()
+        && stmts.len() == 1
+        && matches!(stmts.first(), Some(bq_lite_core::ast::Statement::Query(_)));
+
+    if is_read_only {
+        let mut snapshot = state.engine.read().fork_isolated();
+        let qr = tokio::task::spawn_blocking(move || {
+            if default_ds.is_some() {
+                snapshot.catalog_mut().set_default_dataset(default_ds);
+            }
+            snapshot.query_with_params(&sql, &named, &pos)
+        })
+        .await
+        .map_err(|e| BqError::internal(format!("Query worker join error: {e}")))??;
+        return Ok((qr, false));
+    }
+
+    let state_clone = state.clone();
+    let qr = tokio::task::spawn_blocking(move || {
+        let mut eng = state_clone.engine.write();
+        let mut fork = eng.fork_isolated();
+        let qr = run_sql_on_engine_ref(&mut fork, &sql, default_ds, &named, &pos)?;
+        if let Some((project_id, query_cfg)) = dest {
+            apply_query_destination(&mut fork, &project_id, &query_cfg, &qr)?;
+        }
+        *eng = fork;
+        drop(eng);
+        BqResult::Ok(qr)
+    })
+    .await
+    .map_err(|e| BqError::internal(format!("Query worker join error: {e}")))??;
+    Ok((qr, true))
+}
+
+pub(super) async fn dry_run_sql_async(
+    state: &ServerState,
+    sql: String,
+    default_ds: Option<String>,
+    named: BTreeMap<String, BqValue>,
+    pos: Vec<BqValue>,
+) -> BqResult<QueryResult> {
+    let mut fork = state.engine.read().fork_isolated();
+    tokio::task::spawn_blocking(move || {
+        run_sql_on_engine_ref(&mut fork, &sql, default_ds, &named, &pos)
+    })
+    .await
+    .map_err(|e| BqError::internal(format!("Dry-run worker join error: {e}")))?
+}
+
 pub(super) fn run_sql_on_engine_ref(
     eng: &mut Engine,
     sql: &str,
@@ -41,17 +103,6 @@ pub(super) fn run_sql_on_engine_ref(
         }
         Err(err) => Err(err),
     }
-}
-
-pub(super) fn dry_run_sql(
-    state: &ServerState,
-    sql: &str,
-    default_ds: Option<String>,
-    named: &BTreeMap<String, BqValue>,
-    pos: &[BqValue],
-) -> BqResult<QueryResult> {
-    let mut fork = state.engine.read().fork_isolated();
-    run_sql_on_engine_ref(&mut fork, sql, default_ds, named, pos)
 }
 
 pub(super) fn execute_copy_job(

@@ -6,8 +6,8 @@ Zero C/C++, zero SQLite, zero ZetaSQL/Bazel, zero Docker dependency.
 
 ## Highlights
 
-- **Pure-Rust GoogleSQL Engine (`bq-lite-core`):** Hand-rolled lexer, recursive-descent parser, CoW `Engine::fork_isolated()` snapshots, 165+ scalar functions (incl. exact `FARM_FINGERPRINT`, JSON, regex, timezones, `RANGE`, `NET.*`, `ST_*` geography, `SEARCH`), 20 aggregates, 11 window functions, `QUALIFY`, `PIVOT`/`UNPIVOT`, pipe syntax (`|>`), `MERGE`, scripting (`DECLARE`/`IF`/`LOOP`/`BEGIN..EXCEPTION`/`EXECUTE IMMEDIATE`), Row Access Policies, column masking, and live `INFORMATION_SCHEMA` (incl. `JOBS`, `VIEWS`, `PARTITIONS`, `ROW_ACCESS_POLICIES`).
-- **BigQuery REST v2 + gRPC Storage API (`bq-lite-server`):** Axum HTTP REST v2 (`/bigquery/v2/...`, multipart & resumable CSV/NDJSON/Parquet uploads, `insertAll` dedup, `dryRun`, typed query parameters, `STORAGE_EMULATOR_HOST` `gs://` bridge) plus `tonic` gRPC `BigQueryRead` (`ARROW` IPC + `AVRO`, multi-stream & `SplitReadStream`, `row_restriction`) and `BigQueryWrite` (`_default`, `COMMITTED`, `PENDING`, `BUFFERED`, `proto_rows`, `arrow_rows`).
+- **Pure-Rust GoogleSQL Engine (`bq-lite-core`):** Hand-rolled lexer, recursive-descent parser, CoW `Engine::fork_isolated()` snapshots, 190+ scalar functions (incl. exact `FARM_FINGERPRINT`, JSON with first-key-wins, raw `BYTES` regex, `FORMAT` dynamic width/precision, timezones + `SET @@time_zone`, `RANGE`, `NET.*`, `ST_*` geography, `SEARCH`), 25 aggregates (incl. `CORR`/`COVAR_POP`/`COVAR_SAMP`, `APPROX_*`), 11 window functions, `QUALIFY`, `PIVOT`/`UNPIVOT`, pipe syntax (`|>`), `MERGE`, `ANY TYPE` / `DEFAULT` UDFs, nested `TABLE tvf()` TVFs, scripting (`DECLARE`/`IF`/`LOOP`/`BEGIN..EXCEPTION`/`EXECUTE IMMEDIATE`), Row Access Policies, column masking, and live `INFORMATION_SCHEMA` (incl. `JOBS`, `VIEWS`, `PARTITIONS`, `ROW_ACCESS_POLICIES`). **3,260/3,343 (97.5%)** on Google's official GoogleSQL Bucket A compliance suite.
+- **BigQuery REST v2 + gRPC Storage API (`bq-lite-server`):** Axum HTTP REST v2 (`/bigquery/v2/...`, lock-free CoW parallel read execution across CPU cores, multipart & resumable CSV/NDJSON/Parquet uploads, `insertAll` dedup, `dryRun`, typed query parameters, `STORAGE_EMULATOR_HOST` `gs://` bridge) plus `tonic` gRPC `BigQueryRead` (`ARROW` IPC + `AVRO`, multi-stream & `SplitReadStream`, `row_restriction`) and `BigQueryWrite` (`_default`, `COMMITTED`, `PENDING`, `BUFFERED`, `proto_rows`, `arrow_rows`).
 - **Optional `js-udf` Feature (`boa_engine`):** Sandboxed pure-Rust JavaScript engine supporting `CREATE FUNCTION ... LANGUAGE js` with ES features (`RegExp`, `Date`, `JSON`, loops, arrow functions, `Uint8Array`), loop/recursion limits, and BigQuery type mapping (`STRUCT`, `ARRAY`, `TIMESTAMP`, `BYTES`, `NUMERIC`).
 - **Incremental `redb` Persistence:** Optional (`default = ["persistence"]`) multi-key durable storage across server restarts.
 
@@ -141,7 +141,7 @@ my_profile:
       token: "local-token"
       project: local
       dataset: analytics
-      threads: 1
+      threads: 4
       api_endpoint: "http://127.0.0.1:9050"
 ```
 
@@ -151,11 +151,46 @@ my_profile:
 bq --api http://127.0.0.1:9050 --project_id=local --use_gce_service_account=false query --use_legacy_sql=false "SELECT 1"
 ```
 
+## Benchmarks
+
+End-to-end BigQuery REST v2 (`POST /bigquery/v2/projects/{project}/queries`) median (`p50`) latency across 19 workloads (up to 100k rows), measured with all three emulators running in identical `--platform linux/amd64` in-memory Docker containers (`bq-lite:0.2.32` vs `vantaboard/bigquery-emulator:latest` vs `goccy/bigquery-emulator:0.8.1`):
+
+| Case | Category | Rows | bq-lite p50 | vantaboard p50 | goccy p50 | vs vantaboard | vs goccy |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `select_literal` | overhead | 1 | 0.33 ms | 12.73 ms | 9.31 ms | **38.7x faster** | **28.3x faster** |
+| `create_view_100k` | ddl | 0 | 0.39 ms | 11.67 ms | 22.87 ms | **29.9x faster** | **58.6x faster** |
+| `view_agg_100k` | ddl | 100 | 18.12 ms | 43.23 ms | 419.43 ms | **2.4x faster** | **23.1x faster** |
+| `ctas_agg_100k` | ddl | 0 | 17.70 ms | 39.06 ms | 435.37 ms | **2.2x faster** | **24.6x faster** |
+| `scan_100k` | scan | 1 | 7.20 ms | 32.75 ms | 255.15 ms | **4.6x faster** | **35.5x faster** |
+| `filter_100k` | scan | 10 | 5.46 ms | 34.23 ms | 265.89 ms | **6.3x faster** | **48.7x faster** |
+| `case_when_100k` | expr | 5 | 27.37 ms | 34.69 ms | 520.55 ms | **1.3x faster** | **19.0x faster** |
+| `string_funcs_50k` | expr | 1 | 30.83 ms | 35.41 ms | 302.47 ms | **1.1x faster** | **9.8x faster** |
+| `regex_50k` | expr | 1 | 16.14 ms | 37.72 ms | 293.39 ms | **2.3x faster** | **18.2x faster** |
+| `json_extract_25k` | expr | 1 | 13.19 ms | 779.52 ms | 216.83 ms | **59.1x faster** | **16.4x faster** |
+| `date_funcs_50k` | expr | 12 | 8.39 ms | 440.37 ms | 205.53 ms | **52.5x faster** | **24.5x faster** |
+| `unnest_array_50k` | array | 1 | 44.43 ms | 145.94 ms | 505.50 ms | **3.3x faster** | **11.4x faster** |
+| `agg_group_by_100k` | agg | 100 | 19.51 ms | 43.54 ms | 444.63 ms | **2.2x faster** | **22.8x faster** |
+| `multi_agg_100k` | agg | 50 | 33.55 ms | 44.21 ms | 933.50 ms | **1.3x faster** | **27.8x faster** |
+| `distinct_count_100k` | agg | 1 | 13.72 ms | 33.48 ms | 327.97 ms | **2.4x faster** | **23.9x faster** |
+| `join_hash_100k` | join | 1 | 30.45 ms | 36.10 ms | ERR | **1.2x faster** | — |
+| `subquery_in_50k` | subquery | 1 | 4.57 ms | 33.75 ms | 74.98 ms | **7.4x faster** | **16.4x faster** |
+| `order_by_100k` | sort | 1000 | 23.90 ms | 93.41 ms | 96.03 ms | **3.9x faster** | **4.0x faster** |
+| `window_row_number_50k` | window | 300 | 24.02 ms | 57.40 ms | 255.59 ms | **2.4x faster** | **10.6x faster** |
+
+Reproduce locally (containers and pulled images are cleaned up automatically on exit):
+
+```bash
+./scripts/bench-emulators.sh --platform linux/amd64
+```
+
 ## Verification & Quality Gates
 
 ```bash
 # Formatting, file-size/layering DAG checks, Clippy (-D warnings), cargo-deny, full unit/integration/proptest/SLT suites
 ./scripts/quality-gate.sh
+
+# Official GoogleSQL Bucket A compliance harness (3,260/3,343 passing)
+./scripts/test-googlesql-compliance.sh
 
 # Compatibility & feature-matrix verification
 ./scripts/test-compat.sh

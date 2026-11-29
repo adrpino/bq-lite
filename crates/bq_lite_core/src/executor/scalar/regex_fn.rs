@@ -55,21 +55,34 @@ fn with_regex<T>(pat: &str, f: impl FnOnce(&Regex) -> BqResult<T>) -> BqResult<T
     })
 }
 
+fn bytes_pattern_to_regex_str(pat: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(pat.len() + 6);
+    out.push_str("(?-u)");
+    for &b in pat {
+        if b.is_ascii() {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "\\x{b:02x}");
+        }
+    }
+    out
+}
+
 fn with_bytes_regex<T>(pat: &[u8], f: impl FnOnce(&BytesRegex) -> BqResult<T>) -> BqResult<T> {
-    let pat_s = std::str::from_utf8(pat)
-        .map_err(|_| BqError::semantic("Invalid UTF-8 in BYTES regular expression"))?;
+    let pat_s = bytes_pattern_to_regex_str(pat);
     BYTES_REGEX_CACHE.with(|c| {
-        if !c.borrow().contains_key(pat_s) {
-            let compiled = BytesRegex::new(pat_s)
+        if !c.borrow().contains_key(&pat_s) {
+            let compiled = BytesRegex::new(&pat_s)
                 .map_err(|e| BqError::semantic(format!("Invalid regular expression: {e}")))?;
             let mut map = c.borrow_mut();
             if map.len() >= MAX_REGEX_CACHE_ENTRIES {
                 map.clear();
             }
-            map.insert(pat_s.to_owned(), compiled);
+            map.insert(pat_s.clone(), compiled);
         }
         let map = c.borrow();
-        let Some(re) = map.get(pat_s) else {
+        let Some(re) = map.get(&pat_s) else {
             return Err(BqError::internal("bytes regex cache entry missing"));
         };
         f(re)
@@ -195,6 +208,66 @@ fn eval_regexp_extract_all(args: Vec<BqValue>) -> BqResult<BqValue> {
     }
 }
 
+fn regexp_instr_str(s: &str, p: &str, pos: usize, occ: usize, occ_pos: i64) -> BqResult<BqValue> {
+    if p.is_empty() {
+        return Ok(BqValue::Int64(0));
+    }
+    with_regex(p, |re| {
+        if re.captures_len() > 2 {
+            return Err(BqError::semantic(
+                "REGEXP_INSTR supports at most 1 capturing group",
+            ));
+        }
+        let start_byte = char_pos_to_byte_offset(s, pos);
+        let Some(slice) = s.get(start_byte..) else {
+            return Ok(BqValue::Int64(0));
+        };
+        let group_idx = usize::from(re.captures_len() > 1);
+        let found = re
+            .captures_iter(slice)
+            .nth(occ - 1)
+            .and_then(|c| c.get(group_idx));
+        let res = found.map_or(0, |m| {
+            let target_byte = start_byte + if occ_pos == 1 { m.end() } else { m.start() };
+            i64::try_from(s.get(..target_byte).unwrap_or("").chars().count() + 1)
+                .unwrap_or(i64::MAX)
+        });
+        Ok(BqValue::Int64(res))
+    })
+}
+
+fn regexp_instr_bytes(
+    b: &[u8],
+    p: &[u8],
+    pos: usize,
+    occ: usize,
+    occ_pos: i64,
+) -> BqResult<BqValue> {
+    if p.is_empty() {
+        return Ok(BqValue::Int64(0));
+    }
+    with_bytes_regex(p, |re| {
+        if re.captures_len() > 2 {
+            return Err(BqError::semantic(
+                "REGEXP_INSTR supports at most 1 capturing group",
+            ));
+        }
+        let Some(slice) = b.get(pos - 1..) else {
+            return Ok(BqValue::Int64(0));
+        };
+        let group_idx = usize::from(re.captures_len() > 1);
+        let found = re
+            .captures_iter(slice)
+            .nth(occ - 1)
+            .and_then(|c| c.get(group_idx));
+        let res = found.map_or(0, |m| {
+            let target_byte = (pos - 1) + if occ_pos == 1 { m.end() } else { m.start() };
+            i64::try_from(target_byte + 1).unwrap_or(i64::MAX)
+        });
+        Ok(BqValue::Int64(res))
+    })
+}
+
 fn eval_regexp_instr(args: Vec<BqValue>) -> BqResult<BqValue> {
     if args.len() < 2 || args.len() > 5 {
         return Err(BqError::query("REGEXP_INSTR expects 2 to 5 arguments"));
@@ -222,48 +295,8 @@ fn eval_regexp_instr(args: Vec<BqValue>) -> BqResult<BqValue> {
         }
     };
     match (val, pat) {
-        (BqValue::String(s), BqValue::String(p)) => with_regex(&p, |re| {
-            if re.captures_len() > 2 {
-                return Err(BqError::semantic(
-                    "REGEXP_INSTR supports at most 1 capturing group",
-                ));
-            }
-            let start_byte = char_pos_to_byte_offset(&s, pos);
-            let Some(slice) = s.get(start_byte..) else {
-                return Ok(BqValue::Int64(0));
-            };
-            let group_idx = usize::from(re.captures_len() > 1);
-            let found = re
-                .captures_iter(slice)
-                .nth(occ - 1)
-                .and_then(|c| c.get(group_idx));
-            let res = found.map_or(0, |m| {
-                let target_byte = start_byte + if occ_pos == 1 { m.end() } else { m.start() };
-                i64::try_from(s.get(..target_byte).unwrap_or("").chars().count() + 1)
-                    .unwrap_or(i64::MAX)
-            });
-            Ok(BqValue::Int64(res))
-        }),
-        (BqValue::Bytes(b), BqValue::Bytes(p)) => with_bytes_regex(&p, |re| {
-            if re.captures_len() > 2 {
-                return Err(BqError::semantic(
-                    "REGEXP_INSTR supports at most 1 capturing group",
-                ));
-            }
-            let Some(slice) = b.get(pos - 1..) else {
-                return Ok(BqValue::Int64(0));
-            };
-            let group_idx = usize::from(re.captures_len() > 1);
-            let found = re
-                .captures_iter(slice)
-                .nth(occ - 1)
-                .and_then(|c| c.get(group_idx));
-            let res = found.map_or(0, |m| {
-                let target_byte = (pos - 1) + if occ_pos == 1 { m.end() } else { m.start() };
-                i64::try_from(target_byte + 1).unwrap_or(i64::MAX)
-            });
-            Ok(BqValue::Int64(res))
-        }),
+        (BqValue::String(s), BqValue::String(p)) => regexp_instr_str(&s, &p, pos, occ, occ_pos),
+        (BqValue::Bytes(b), BqValue::Bytes(p)) => regexp_instr_bytes(&b, &p, pos, occ, occ_pos),
         _ => Err(BqError::query(
             "REGEXP_INSTR expects STRING or BYTES arguments",
         )),

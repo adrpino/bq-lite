@@ -45,6 +45,8 @@ pub(in crate::executor) struct GovernanceConfig {
     pub enforce_column_masking: bool,
     pub masking_policies: BTreeMap<String, Option<BqValue>>,
     pub job_provider: Option<Arc<dyn JobInfoProvider>>,
+    pub default_time_zone: String,
+    pub default_tz: crate::types::BqTimezone,
 }
 
 impl Default for GovernanceConfig {
@@ -55,6 +57,8 @@ impl Default for GovernanceConfig {
             enforce_column_masking: false,
             masking_policies: BTreeMap::new(),
             job_provider: None,
+            default_time_zone: "UTC".to_owned(),
+            default_tz: crate::types::BqTimezone::Utc,
         }
     }
 }

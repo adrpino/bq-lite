@@ -306,6 +306,58 @@ fn resolve_routine_meta(
     }
 }
 
+fn resolve_udf_args(
+    fn_name: &str,
+    cf: &crate::ast::CreateFunctionStmt,
+    call: &FunctionCall,
+    args: &[BqValue],
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<BqValue>> {
+    let min_args = cf.params.iter().take_while(|p| p.default.is_none()).count();
+    if args.len() < min_args || args.len() > cf.params.len() {
+        return Err(BqError::query(format!(
+            "Function '{fn_name}' expects {} arguments, got {}",
+            cf.params.len(),
+            args.len()
+        )));
+    }
+    let empty = EvalRow::default();
+    let mut resolved = Vec::with_capacity(cf.params.len());
+    for (idx, param) in cf.params.iter().enumerate() {
+        let (raw_val, arg_expr_opt) = if let Some(v) = args.get(idx) {
+            (v.clone(), call.args.get(idx).map(|a| &a.expr))
+        } else if let Some(def_expr) = &param.default {
+            (eval_expr(def_expr, &empty, ctx)?, Some(def_expr.as_ref()))
+        } else {
+            return Err(BqError::query(format!(
+                "Missing required argument '{}' for function '{fn_name}'",
+                param.name.value
+            )));
+        };
+        let coerced = if matches!(param.ty, crate::ast::DataTypeAst::AnyType) {
+            raw_val
+        } else {
+            let target = param.ty.to_bq_type()?;
+            let is_float_lit = arg_expr_opt.is_some_and(is_float_literal_expr);
+            let is_str_lit = arg_expr_opt
+                .is_some_and(|e| matches!(e, Expr::Literal(crate::ast::Literal::String(_))));
+            let c = if (is_float_lit && matches!(target, BqType::Numeric | BqType::BigNumeric))
+                || (is_str_lit
+                    && matches!(
+                        target,
+                        BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
+                    )) {
+                crate::types::coercion::cast_value(raw_val, &target)?
+            } else {
+                coerce_value(raw_val, &target)?
+            };
+            super::literals::apply_type_params(c, &param.ty)?
+        };
+        resolved.push(coerced);
+    }
+    Ok(resolved)
+}
+
 fn eval_user_scalar_udf(
     call: &FunctionCall,
     args: &[BqValue],
@@ -324,31 +376,35 @@ fn eval_user_scalar_udf(
             "'{fn_name}' is not a scalar function"
         )));
     };
-    if cf.params.len() != args.len() {
-        return Err(BqError::query(format!(
-            "Function '{fn_name}' expects {} arguments, got {}",
-            cf.params.len(),
-            args.len()
-        )));
-    }
+    let resolved_args = resolve_udf_args(&fn_name, cf, call, args, ctx)?;
+    let empty = EvalRow::default();
     match &cf.body {
         crate::ast::FunctionBody::Expr(body_expr) => {
-            let empty = EvalRow::default();
             let mut sub_ctx = ctx.with_outer(&empty);
-            for (param, val) in cf.params.iter().zip(args.iter()) {
+            for (param, val) in cf.params.iter().zip(resolved_args.iter()) {
                 sub_ctx
                     .vars
                     .insert(param.name.value.to_ascii_lowercase(), val.clone());
             }
             let result = eval_expr(body_expr, &empty, &sub_ctx)?;
             match &cf.returns {
-                Some(ret_ty) => coerce_value(result, &ret_ty.to_bq_type()?),
-                None => Ok(result),
+                Some(ret_ty) if !matches!(ret_ty, crate::ast::DataTypeAst::AnyType) => {
+                    let coerced = coerce_value(result, &ret_ty.to_bq_type()?)?;
+                    super::literals::validate_type_params(&coerced, ret_ty)?;
+                    Ok(coerced)
+                }
+                _ => Ok(result),
             }
         }
         crate::ast::FunctionBody::Code(js_code) => {
             ctx.mark_impure();
-            eval_js_udf_dispatch(&fn_name, &cf.params, args, js_code, cf.returns.as_ref())
+            eval_js_udf_dispatch(
+                &fn_name,
+                &cf.params,
+                &resolved_args,
+                js_code,
+                cf.returns.as_ref(),
+            )
         }
         crate::ast::FunctionBody::Query(_) => Err(BqError::query(format!(
             "'{fn_name}' is a table-valued function"
@@ -405,26 +461,36 @@ pub(super) fn eval_array_literal(
         .zip(elements.iter())
         .map(|(v, el)| {
             let is_str_lit = matches!(el, Expr::Literal(crate::ast::Literal::String(_)));
-            let is_float_lit = matches!(el, Expr::Literal(crate::ast::Literal::Float(_)))
-                || matches!(
-                    el,
-                    Expr::Unary { expr: inner, .. }
-                        if matches!(inner.as_ref(), Expr::Literal(crate::ast::Literal::Float(_)))
-                );
-            if (is_str_lit
+            let is_float_lit = is_float_literal_expr(el);
+            let val = if (is_str_lit
                 && matches!(
                     target_elem,
                     BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
                 ))
                 || (is_float_lit && matches!(target_elem, BqType::Numeric | BqType::BigNumeric))
             {
-                crate::types::coercion::cast_value(v, &target_elem)
+                crate::types::coercion::cast_value(v, &target_elem)?
             } else {
-                coerce_value(v, &target_elem)
+                coerce_value(v, &target_elem)?
+            };
+            if let Some(ast_ty) = elem_type {
+                super::literals::apply_type_params(val, ast_ty)
+            } else {
+                Ok(val)
             }
         })
         .collect::<BqResult<Vec<_>>>()?;
     Ok(BqValue::Array(coerced))
+}
+
+fn is_float_literal_expr(el: &Expr) -> bool {
+    if matches!(el, Expr::Literal(crate::ast::Literal::Float(_))) {
+        return true;
+    }
+    if let Expr::Unary { expr: inner, .. } = el {
+        return matches!(inner.as_ref(), Expr::Literal(crate::ast::Literal::Float(_)));
+    }
+    false
 }
 
 fn infer_array_elem_type(types: &[BqType], elements: &[Expr]) -> BqResult<BqType> {

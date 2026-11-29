@@ -147,11 +147,13 @@ pub struct CreateViewStmt {
     pub view_sql: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutineParam {
     pub mode: Option<ParamMode>,
     pub name: Ident,
     pub ty: DataTypeAst,
+    #[serde(default)]
+    pub default: Option<Box<Expr>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -120,6 +120,9 @@ fn eval_concat_fn(args: Vec<BqValue>) -> BqResult<BqValue> {
                 )))
             }
             BqValue::Float64(f) => out.push_str(&format_float_for_concat(f)),
+            BqValue::Timestamp(ts) => {
+                out.push_str(&crate::types::current_default_tz().format_bq_timestamp_string(ts));
+            }
             other => out.push_str(&other.to_string()),
         }
     }

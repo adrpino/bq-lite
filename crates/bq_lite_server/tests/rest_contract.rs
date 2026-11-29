@@ -485,3 +485,141 @@ async fn rest_patch_table_schema_pads_existing_rows_with_null() {
     assert_eq!(q_resp["rows"][0]["f"][1]["v"], "a");
     assert!(q_resp["rows"][0]["f"][2]["v"].is_null());
 }
+
+async fn run_parallel_read_task(
+    client: reqwest::Client,
+    base: String,
+    idx: usize,
+) -> Result<(), String> {
+    let ds = if idx % 2 == 0 { "ds_a" } else { "ds_b" };
+    let expected = if idx % 2 == 0 { "100" } else { "200" };
+    if idx % 3 == 0 {
+        let resp: JsonValue = client
+            .post(format!("{base}/bigquery/v2/projects/test-proj/jobs"))
+            .json(&json!({
+                "configuration": {
+                    "query": {
+                        "query": "SELECT SUM(v) AS s FROM items",
+                        "useLegacySql": false,
+                        "defaultDataset": { "datasetId": ds }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let job_id = resp
+            .pointer("/jobReference/jobId")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("missing jobId: {resp}"))?;
+        let qr: JsonValue = client
+            .get(format!(
+                "{base}/bigquery/v2/projects/test-proj/queries/{job_id}"
+            ))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        if qr.pointer("/rows/0/f/0/v").and_then(JsonValue::as_str) != Some(expected) {
+            return Err(format!("job {idx} ({ds}) mismatch: {qr}"));
+        }
+    } else {
+        let qr: JsonValue = client
+            .post(format!("{base}/bigquery/v2/projects/test-proj/queries"))
+            .json(&json!({
+                "query": "SELECT SUM(v) AS s FROM items",
+                "useLegacySql": false,
+                "defaultDataset": { "datasetId": ds }
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        if qr.pointer("/rows/0/f/0/v").and_then(JsonValue::as_str) != Some(expected) {
+            return Err(format!("sync {idx} ({ds}) mismatch: {qr}"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_parallel_cow_reads_and_concurrent_writes_stress() {
+    let state = ServerState::new("test-proj");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    for sql in [
+        "CREATE SCHEMA ds_a",
+        "CREATE SCHEMA ds_b",
+        "CREATE TABLE ds_a.items AS SELECT 100 AS v",
+        "CREATE TABLE ds_b.items AS SELECT 200 AS v",
+        "CREATE TABLE ds_a.writes (id INT64)",
+    ] {
+        let resp = client
+            .post(format!("{base}/bigquery/v2/projects/test-proj/queries"))
+            .json(&json!({ "query": sql, "useLegacySql": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "setup failed for {sql}");
+    }
+
+    let mut handles = Vec::with_capacity(80);
+    for i in 0..64_usize {
+        handles.push(tokio::spawn(run_parallel_read_task(
+            client.clone(),
+            base.clone(),
+            i,
+        )));
+    }
+    for w in 0..16_usize {
+        let c = client.clone();
+        let b = base.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = c
+                .post(format!("{b}/bigquery/v2/projects/test-proj/queries"))
+                .json(&json!({
+                    "query": format!("INSERT INTO ds_a.writes VALUES ({w})"),
+                    "useLegacySql": false
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status() != StatusCode::OK {
+                return Err(format!("write {w} status {}", resp.status()));
+            }
+            Ok(())
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap().unwrap();
+    }
+
+    let count_resp: JsonValue = client
+        .post(format!("{base}/bigquery/v2/projects/test-proj/queries"))
+        .json(&json!({
+            "query": "SELECT COUNT(*), COUNT(DISTINCT id) FROM ds_a.writes",
+            "useLegacySql": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(count_resp["rows"][0]["f"][0]["v"], "16");
+    assert_eq!(count_resp["rows"][0]["f"][1]["v"], "16");
+}

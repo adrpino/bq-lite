@@ -211,7 +211,7 @@ fn try_stream_avg(
         .args
         .first()
         .ok_or_else(|| BqError::query("Aggregate expects at least 1 argument"))?;
-    let mut int_acc: Option<i64> = None;
+    let mut int_acc: Option<i128> = None;
     let mut flt_acc: Option<f64> = None;
     let mut count = 0_usize;
     for row in rows.iter() {
@@ -219,9 +219,7 @@ fn try_stream_avg(
         match v {
             BqValue::Null => {}
             BqValue::Int64(n) if flt_acc.is_none() => {
-                let Some(sum) = int_acc.map_or(Some(n), |cur| cur.checked_add(n)) else {
-                    return Ok(None);
-                };
+                let sum = int_acc.map_or_else(|| i128::from(n), |cur| cur + i128::from(n));
                 int_acc = Some(sum);
                 count += 1;
             }
@@ -298,6 +296,14 @@ pub(super) fn eval_avg(
         let refs: Vec<&crate::types::BqBigNumeric> = bnums.iter().collect();
         return crate::types::BqBigNumeric::avg_slice(&refs)
             .map(|v| BqValue::BigNumeric(Box::new(v)));
+    }
+    if supertype == BqType::Int64 {
+        let count = vals.len();
+        let sum: i128 = vals.into_iter().try_fold(0_i128, |acc, v| match v {
+            BqValue::Int64(n) => Ok(acc + i128::from(n)),
+            _ => Err(BqError::internal("expected INT64")),
+        })?;
+        return Ok(BqValue::Float64((sum as f64) / (count as f64)));
     }
     let count = vals.len();
     let sum = sum_collected_values(vals)?;
@@ -478,4 +484,78 @@ pub(super) fn eval_stat_agg(
     let denom = if is_pop { n } else { n - 1.0 };
     let var = sq_sum / denom;
     Ok(BqValue::Float64(if is_stddev { var.sqrt() } else { var }))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BivariateStatKind {
+    CovarPop,
+    CovarSamp,
+    Corr,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Bivariate statistical aggregates convert numeric inputs to IEEE-754 FLOAT64"
+)]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only numeric variants are valid bivariate statistical aggregate inputs"
+)]
+pub(super) fn eval_bivariate_stat_agg(
+    call: &FunctionCall,
+    rows: RowSlice<'_>,
+    ctx: &ExecContext<'_>,
+    kind: BivariateStatKind,
+) -> BqResult<BqValue> {
+    let [arg_x, arg_y] = call.args.as_slice() else {
+        return Err(BqError::query(
+            "Bivariate statistical aggregate expects 2 arguments",
+        ));
+    };
+    let to_f64 = |v: BqValue| -> BqResult<f64> {
+        match v {
+            BqValue::Int64(n) => Ok(n as f64),
+            BqValue::Float64(f) => Ok(f),
+            BqValue::Numeric(n) => Ok(n.to_f64()),
+            BqValue::BigNumeric(bn) => Ok(bn.to_f64()),
+            other => Err(BqError::query(format!(
+                "Statistical aggregate expects numeric input, got {}",
+                other.infer_type()?
+            ))),
+        }
+    };
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    for row in rows.iter() {
+        let vx = eval_expr(&arg_x.expr, row, ctx)?;
+        let vy = eval_expr(&arg_y.expr, row, ctx)?;
+        if vx.is_null() || vy.is_null() {
+            continue;
+        }
+        pairs.push((to_f64(vx)?, to_f64(vy)?));
+    }
+    let min_pairs = match kind {
+        BivariateStatKind::CovarPop => 1,
+        BivariateStatKind::CovarSamp | BivariateStatKind::Corr => 2,
+    };
+    if pairs.len() < min_pairs {
+        return Ok(BqValue::Null);
+    }
+    let n = pairs.len() as f64;
+    let mx = pairs.iter().map(|(x, _)| *x).sum::<f64>() / n;
+    let my = pairs.iter().map(|(_, y)| *y).sum::<f64>() / n;
+    let cov_num: f64 = pairs.iter().map(|(x, y)| (x - mx) * (y - my)).sum();
+    match kind {
+        BivariateStatKind::CovarPop => Ok(BqValue::Float64(cov_num / n)),
+        BivariateStatKind::CovarSamp => Ok(BqValue::Float64(cov_num / (n - 1.0))),
+        BivariateStatKind::Corr => {
+            let sx: f64 = pairs.iter().map(|(x, _)| (x - mx) * (x - mx)).sum();
+            let sy: f64 = pairs.iter().map(|(_, y)| (y - my) * (y - my)).sum();
+            let denom = (sx * sy).sqrt();
+            if denom == 0.0_f64 {
+                Ok(BqValue::Float64(f64::NAN))
+            } else {
+                Ok(BqValue::Float64(cov_num / denom))
+            }
+        }
+    }
 }

@@ -366,10 +366,9 @@ fn infer_fixed_scalar_type(upper: &str) -> Option<BqType> {
         | "INT64" => Some(BqType::Int64),
         "AVG" | "PERCENT_RANK" | "CUME_DIST" | "IEEE_DIVIDE" | "SAFE_DIVIDE" | "SQRT" | "CBRT"
         | "CEIL" | "CEILING" | "FLOOR" | "POW" | "POWER" | "LN" | "LOG" | "LOG10" | "EXP"
-        | "RAND" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
-        | "VAR_SAMP" | "CORR" | "COVAR_POP" | "COVAR_SAMP" | "ST_DISTANCE" | "FLOAT64" => {
-            Some(BqType::Float64)
-        }
+        | "RAND" | "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" | "DEGREES" | "RADIANS"
+        | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+        | "CORR" | "COVAR_POP" | "COVAR_SAMP" | "ST_DISTANCE" | "FLOAT64" => Some(BqType::Float64),
         "LOGICAL_AND" | "LOGICAL_OR" | "STARTS_WITH" | "ENDS_WITH" | "REGEXP_CONTAINS"
         | "RANGE_CONTAINS" | "RANGE_OVERLAPS" | "ST_CONTAINS" | "ST_WITHIN" | "SEARCH" | "BOOL" => {
             Some(BqType::Bool)

@@ -380,3 +380,273 @@ fn primary_key_dml_modes_and_safe_analytic_parity() {
         .query("SELECT SAFE.SUM(1 / 0) OVER () FROM (SELECT 1 AS x)")
         .is_err());
 }
+
+#[test]
+fn session_time_zone_cast_format_and_leap_seconds_parity() {
+    let mut e = Engine::new();
+    assert_eq!(e.default_time_zone(), "UTC");
+    assert_eq!(
+        e.query("SELECT @@time_zone").unwrap().rows[0][0],
+        BqValue::String("UTC".to_owned())
+    );
+
+    e.exec("SET @@time_zone = 'America/Los_Angeles'").unwrap();
+    assert_eq!(e.default_time_zone(), "America/Los_Angeles");
+    assert_eq!(
+        e.query("SELECT @@time_zone").unwrap().rows[0][0],
+        BqValue::String("America/Los_Angeles".to_owned())
+    );
+
+    // Implicit timezone on TIMESTAMP literal, CAST, STRING, CONCAT, EXTRACT, PARSE_TIMESTAMP
+    let res = e
+        .query(
+            "SELECT CAST(TIMESTAMP '2000-01-22 23:13:14' AS STRING),
+                    STRING(TIMESTAMP '2014-02-28 10:20:30', 'Europe/Amsterdam'),
+                    EXTRACT(HOUR FROM TIMESTAMP '2000-01-01 00:00:00'),
+                    CONCAT(TIMESTAMP '2000-01-02 03:04:05.678'),
+                    CAST(TIMESTAMP '2015-11-06 12:59:60.123456' AS TIME),
+                    CAST(DATETIME '2015-11-06 12:59:60.123456' AS TIME),
+                    CURRENT_DATETIME() = CURRENT_DATETIME,
+                    EXTRACT(YEAR FROM PARSE_TIMESTAMP('%y', '0', 'UTC') AT TIME ZONE 'UTC'),
+                    EXTRACT(YEAR FROM PARSE_TIMESTAMP('%y', '0', 'UTC'))",
+        )
+        .unwrap();
+    assert_eq!(
+        res.rows[0][0],
+        BqValue::String("2000-01-22 23:13:14-08".to_owned())
+    );
+    assert_eq!(
+        res.rows[0][1],
+        BqValue::String("2014-02-28 19:20:30+01".to_owned())
+    );
+    assert_eq!(res.rows[0][2], BqValue::Int64(0));
+    assert_eq!(
+        res.rows[0][3],
+        BqValue::String("2000-01-02 03:04:05.678-08".to_owned())
+    );
+    assert_eq!(res.rows[0][4].to_string(), "13:00:00.123456");
+    assert_eq!(res.rows[0][5].to_string(), "13:00:00");
+    assert_eq!(res.rows[0][6], BqValue::Bool(true));
+    assert_eq!(res.rows[0][7], BqValue::Int64(2000));
+    assert_eq!(res.rows[0][8], BqValue::Int64(1999));
+
+    // Script-scoped SET @@time_zone + invalid timezone error
+    let script_tz = e
+        .exec_script("SET @@time_zone = 'UTC'; SELECT @@time_zone;")
+        .unwrap();
+    assert_eq!(script_tz.rows[0][0], BqValue::String("UTC".to_owned()));
+    assert!(e.exec("SET @@time_zone = 'No/Such_Zone'").is_err());
+}
+
+#[test]
+fn cast_format_validation_empty_defaults_and_parse_date_whitespace() {
+    let e = Engine::new();
+    let def_fmt = e
+        .query(
+            "SELECT EXTRACT(YEAR FROM d) = EXTRACT(YEAR FROM CURRENT_DATE()),
+                    EXTRACT(MONTH FROM d) = EXTRACT(MONTH FROM CURRENT_DATE()),
+                    CAST(d AS STRING FORMAT 'dd')
+             FROM (SELECT CAST('' AS DATE FORMAT '') AS d)",
+        )
+        .unwrap();
+    assert_eq!(
+        def_fmt.rows[0],
+        vec![
+            BqValue::Bool(true),
+            BqValue::Bool(true),
+            BqValue::String("01".to_owned()),
+        ]
+    );
+    assert!(e
+        .query("SELECT CAST(DATE '2024-05-06' AS STRING FORMAT 'yyyymi')")
+        .is_err());
+    assert!(e
+        .query("SELECT CAST(TIME '01:02:03' AS STRING FORMAT 'yyyymi')")
+        .is_err());
+    assert!(e
+        .query("SELECT CAST(TIMESTAMP '2024-05-06 00:00:00 UTC' AS STRING FORMAT 'ab')")
+        .is_err());
+    assert!(e.query("SELECT PARSE_DATE('%Y%j', '2020 50')").is_err());
+}
+
+#[test]
+fn compliance_batch_numeric_overflow_stats_and_trig_parity() {
+    let e = Engine::new();
+
+    // Exact NUMERIC / BIGNUMERIC literals + parameterized precision rounding/overflow + ARRAY type modifier
+    let exact = e
+        .query(
+            "SELECT CAST(99999999999999999999999999999.999999999 AS NUMERIC),
+                    CAST(1.234567890123456789 AS BIGNUMERIC)
+                      IN UNNEST(ARRAY<BIGNUMERIC>[1, 2, 1.234567890123456789]),
+                    CAST(1.238 AS NUMERIC(10, 2))",
+        )
+        .unwrap();
+    assert_eq!(
+        exact.rows[0][0].to_string(),
+        "99999999999999999999999999999.999999999"
+    );
+    assert_eq!(exact.rows[0][1], BqValue::Bool(true));
+    assert_eq!(exact.rows[0][2].to_string(), "1.24");
+    assert!(e
+        .query("SELECT CAST(9999999999999999999999999999.999999999 AS NUMERIC(29, 1))")
+        .is_err());
+    assert!(e
+        .query("SELECT ARRAY<STRUCT<STRING(5)>>[STRUCT('123456')]")
+        .is_err());
+
+    // FLOAT64 overflow + SAFE_DIVIDE + AVG(INT64) non-overflow + STRING_AGG NULL delim + CORR/COVAR
+    assert!(e.query("SELECT 1e300 / 1e-300").is_err());
+    assert_eq!(
+        e.query("SELECT SAFE_DIVIDE(1e300, 1e-300)").unwrap().rows[0][0],
+        BqValue::Null
+    );
+    assert!(e
+        .query("SELECT SUM(x) FROM (SELECT 1.1e308 AS x UNION ALL SELECT 1.2e308)")
+        .is_err());
+    assert!(e.query("SELECT STRING_AGG('a', NULL)").is_err());
+    assert_eq!(
+        e.query("SELECT SAFE.STRING_AGG('a', NULL)").unwrap().rows[0][0],
+        BqValue::Null
+    );
+    let avg_big = e
+        .query(
+            "SELECT AVG(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 9223372036854775807)",
+        )
+        .unwrap();
+    assert!(matches!(avg_big.rows[0][0], BqValue::Float64(f) if f > 9e18));
+    let stats = e
+        .query(
+            "SELECT COVAR_POP(x, y), COVAR_SAMP(x, y), CORR(x, y)
+             FROM (SELECT 1.0 AS x, 2.0 AS y UNION ALL SELECT 2.0, 4.0 UNION ALL SELECT 3.0, 6.0)",
+        )
+        .unwrap();
+    assert!(matches!(stats.rows[0][2], BqValue::Float64(f) if (f - 1.0).abs() < 1e-9));
+
+    // Reciprocal trig functions (happy + NULL + 0 error + SAFE.)
+    let trig = e
+        .query(
+            "SELECT SAFE.CSC(0), SAFE.COT(0), SAFE.CSCH(0), SAFE.COTH(0),
+                    SEC(0), SECH(0), COT(CAST(NULL AS FLOAT64))",
+        )
+        .unwrap();
+    assert_eq!(
+        trig.rows[0],
+        vec![
+            BqValue::Null,
+            BqValue::Null,
+            BqValue::Null,
+            BqValue::Null,
+            BqValue::Float64(1.0),
+            BqValue::Float64(1.0),
+            BqValue::Null,
+        ]
+    );
+    assert!(e.query("SELECT CSC(0)").is_err());
+    assert!(e.query("SELECT COT(0)").is_err());
+}
+
+#[test]
+fn compliance_batch_bytes_regex_format_and_json_parity() {
+    let e = Engine::new();
+    let str_rx = e
+        .query(
+            r#"SELECT REGEXP_MATCH(b"xE2\x82\xAC", b"xE2.\xAC"),
+                      REGEXP_INSTR(b"щцфщфф", b"щ(.).", 1, 2),
+                      REGEXP_INSTR("-2020-jack", "", 2),
+                      FORMAT('%*i', 6, 13),
+                      FORMAT('%0.*d', 4, 12),
+                      FORMAT('%*d', CAST(NULL AS INT64), 12),
+                      JSON_EXTRACT('{"a": "foo1", "a": "foo2"}', '$.a'),
+                      JSON_VALUE('{"a": "foo1", "a": "foo2"}', '$.a')"#,
+        )
+        .unwrap();
+    assert_eq!(
+        str_rx.rows[0],
+        vec![
+            BqValue::Bool(true),
+            BqValue::Int64(9),
+            BqValue::Int64(0),
+            BqValue::String("    13".to_owned()),
+            BqValue::String("0012".to_owned()),
+            BqValue::Null,
+            BqValue::String("\"foo1\"".to_owned()),
+            BqValue::String("foo1".to_owned()),
+        ]
+    );
+    assert!(e.query("SELECT FORMAT('%d', 1, 2)").is_err());
+}
+
+#[test]
+fn compliance_batch_queries_pivot_and_routines_parity() {
+    let mut e = Engine::new();
+
+    // UNION ALL string literal coercion + grouped IF short-circuit
+    let query_fixes = e
+        .query(
+            "WITH u AS (
+                SELECT DATE '2024-01-01' AS d
+                UNION ALL
+                SELECT '2024-01-02'
+             )
+             SELECT COUNT(*), IF(1 > 0, SUM(1), SUM(1 / 0)) FROM u",
+        )
+        .unwrap();
+    assert_eq!(query_fixes.rows[0][0], BqValue::Int64(2));
+    assert_eq!(query_fixes.rows[0][1], BqValue::Float64(2.0));
+
+    // Consecutive JOIN ... JOIN ... ON ... ON ...
+    let consec_join = e
+        .query(
+            "SELECT r.id, s.v, d.tag
+             FROM (SELECT 1 AS id) r
+             JOIN (SELECT 1 AS id, 'ok' AS v) s
+             JOIN (SELECT 1 AS id, 't' AS tag) d
+               ON s.id = d.id
+               ON r.id = s.id",
+        )
+        .unwrap();
+    assert_eq!(
+        consec_join.rows[0],
+        vec![
+            BqValue::Int64(1),
+            BqValue::String("ok".to_owned()),
+            BqValue::String("t".to_owned()),
+        ]
+    );
+
+    // PIVOT per-row non-deterministic aggregate pre-eval
+    let piv_rand = e
+        .query(
+            "SELECT s1_a = s1_b, s1_a != s2_a
+             FROM (SELECT 1 AS k UNION ALL SELECT 1)
+             PIVOT (SUM(RAND()) AS s1, SUM(RAND()) AS s2 FOR k IN (1 AS a, 1 AS b))",
+        )
+        .unwrap();
+    assert_eq!(
+        piv_rand.rows[0],
+        vec![BqValue::Bool(true), BqValue::Bool(true)]
+    );
+
+    // Templated ANY TYPE UDF + DEFAULT param + nested TABLE tvf() argument
+    e.exec("CREATE SCHEMA tvfds").unwrap();
+    e.exec("CREATE TEMP FUNCTION id_any(x ANY TYPE) AS (x)")
+        .unwrap();
+    e.exec("CREATE TEMP FUNCTION opt_num(x NUMERIC(10, 2) DEFAULT 1.238) AS (x)")
+        .unwrap();
+    e.exec("CREATE TABLE FUNCTION tvfds.base_rows() AS SELECT 1 AS k UNION ALL SELECT 2")
+        .unwrap();
+    e.exec("CREATE TABLE FUNCTION tvfds.wrap_rows(t ANY TABLE) AS SELECT k * 10 AS k10 FROM t")
+        .unwrap();
+    let routines = e
+        .query(
+            "SELECT id_any(42), id_any('hi'), opt_num(), opt_num(4.567),
+                    (SELECT SUM(k10) FROM tvfds.wrap_rows(TABLE tvfds.base_rows()))",
+        )
+        .unwrap();
+    assert_eq!(routines.rows[0][0], BqValue::Int64(42));
+    assert_eq!(routines.rows[0][1], BqValue::String("hi".to_owned()));
+    assert_eq!(routines.rows[0][2].to_string(), "1.24");
+    assert_eq!(routines.rows[0][3].to_string(), "4.57");
+    assert_eq!(routines.rows[0][4], BqValue::Int64(30));
+}

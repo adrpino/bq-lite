@@ -236,7 +236,24 @@ fn exec_set(
     if !stmt.parenthesized && stmt.targets.len() == 1 {
         let val = eval_in_state(&stmt.value, catalog, storage, state)?;
         if let Some(first) = stmt.targets.first() {
-            state.vars.insert(first.value.to_ascii_lowercase(), val);
+            if first.value.eq_ignore_ascii_case("@@time_zone") {
+                let BqValue::String(ref tz_s) = val else {
+                    return Err(BqError::query("@@time_zone must be a STRING"));
+                };
+                let parsed = crate::types::BqTimezone::parse(tz_s)?;
+                tz_s.trim()
+                    .clone_into(&mut state.governance.default_time_zone);
+                state.governance.default_tz = parsed;
+                let _ = crate::types::set_current_default_tz(parsed);
+                state.sys_vars.insert(
+                    "time_zone".to_owned(),
+                    BqValue::String(tz_s.trim().to_owned()),
+                );
+            } else if let Some(sys_name) = first.value.strip_prefix("@@") {
+                state.sys_vars.insert(sys_name.to_ascii_lowercase(), val);
+            } else {
+                state.vars.insert(first.value.to_ascii_lowercase(), val);
+            }
         }
         return Ok(FlowSignal::Normal);
     }

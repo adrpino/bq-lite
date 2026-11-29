@@ -244,11 +244,19 @@ fn eval_param_or_sysvar(expr: &Expr, ctx: &ExecContext<'_>) -> BqResult<BqValue>
             .get(idx.saturating_sub(1))
             .cloned()
             .ok_or_else(|| BqError::query(format!("Positional parameter ?{idx} not provided"))),
-        Expr::SystemVar(name) => ctx
-            .sys_vars
-            .get(&name.to_ascii_lowercase())
-            .cloned()
-            .ok_or_else(|| BqError::query(format!("Unknown system variable @@{name}"))),
+        Expr::SystemVar(name) => {
+            let lower = name.to_ascii_lowercase();
+            ctx.sys_vars.get(&lower).map_or_else(
+                || {
+                    if lower == "time_zone" {
+                        Ok(BqValue::String(ctx.governance.default_time_zone.clone()))
+                    } else {
+                        Err(BqError::query(format!("Unknown system variable @@{name}")))
+                    }
+                },
+                |v| Ok(v.clone()),
+            )
+        }
         _ => Err(BqError::internal("unexpected expr in eval_param_or_sysvar")),
     }
 }
@@ -316,9 +324,21 @@ fn resolve_single_ident(name: &str, row: RowRef<'_>, ctx: &ExecContext<'_>) -> B
         }
     }
     match name.to_ascii_uppercase().as_str() {
-        "CURRENT_DATE" => return Ok(BqValue::Date(ctx.now.date_naive())),
-        "CURRENT_DATETIME" => return Ok(BqValue::Datetime(ctx.now.naive_utc())),
-        "CURRENT_TIME" => return Ok(BqValue::Time(ctx.now.time())),
+        "CURRENT_DATE" => {
+            return Ok(BqValue::Date(
+                ctx.governance.default_tz.utc_to_local(ctx.now).date(),
+            ))
+        }
+        "CURRENT_DATETIME" => {
+            return Ok(BqValue::Datetime(
+                ctx.governance.default_tz.utc_to_local(ctx.now),
+            ))
+        }
+        "CURRENT_TIME" => {
+            return Ok(BqValue::Time(
+                ctx.governance.default_tz.utc_to_local(ctx.now).time(),
+            ))
+        }
         "CURRENT_TIMESTAMP" => return Ok(BqValue::Timestamp(ctx.now)),
         _ => {}
     }

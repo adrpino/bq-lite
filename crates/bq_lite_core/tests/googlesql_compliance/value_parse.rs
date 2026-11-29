@@ -274,11 +274,20 @@ impl<'a> ValCursor<'a> {
         }
         if rest.starts_with("b\"") {
             self.pos += 1;
-            let bytes = self.parse_quoted_bytes()?;
+            let bytes = self.parse_quoted_bytes(b'"')?;
+            return Ok(ExpectedVal::Bytes(bytes));
+        }
+        if rest.starts_with("b'") {
+            self.pos += 1;
+            let bytes = self.parse_quoted_bytes(b'\'')?;
             return Ok(ExpectedVal::Bytes(bytes));
         }
         if rest.starts_with('"') {
-            let s = self.parse_quoted_string()?;
+            let s = self.parse_quoted_string(b'"')?;
+            return Ok(ExpectedVal::String(s));
+        }
+        if rest.starts_with('\'') {
+            let s = self.parse_quoted_string(b'\'')?;
             return Ok(ExpectedVal::String(s));
         }
         self.parse_bare_token()
@@ -372,13 +381,13 @@ impl<'a> ValCursor<'a> {
         Err("Unterminated range literal".to_owned())
     }
 
-    fn parse_quoted_bytes(&mut self) -> Result<Vec<u8>, String> {
+    fn parse_quoted_bytes(&mut self, quote: u8) -> Result<Vec<u8>, String> {
         self.pos += 1;
         let mut out = Vec::new();
         let bytes = self.src.as_bytes();
         while let Some(&b) = bytes.get(self.pos) {
             self.pos += 1;
-            if b == b'"' {
+            if b == quote {
                 return Ok(out);
             }
             if b == b'\\' && self.pos < bytes.len() {
@@ -390,18 +399,27 @@ impl<'a> ValCursor<'a> {
         Err("Unterminated quoted string".to_owned())
     }
 
-    fn parse_quoted_string(&mut self) -> Result<String, String> {
-        let raw = self.parse_quoted_bytes()?;
+    fn parse_quoted_string(&mut self, quote: u8) -> Result<String, String> {
+        let raw = self.parse_quoted_bytes(quote)?;
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 
     fn parse_bare_token(&mut self) -> Result<ExpectedVal, String> {
         let start = self.pos;
+        let mut depth = 0_usize;
         while let Some(ch) = self.rest().chars().next() {
-            if matches!(ch, ',' | '}' | ']') {
-                break;
+            match ch {
+                '<' | '(' => {
+                    depth += 1;
+                    self.pos += ch.len_utf8();
+                }
+                '>' | ')' if depth > 0 => {
+                    depth -= 1;
+                    self.pos += ch.len_utf8();
+                }
+                ',' | '}' | ']' if depth == 0 => break,
+                _ => self.pos += ch.len_utf8(),
             }
-            self.pos += ch.len_utf8();
         }
         let tok = self.src[start..self.pos].trim();
         if tok.is_empty() {
@@ -456,8 +474,11 @@ fn classify_bare_token(tok: &str) -> ExpectedVal {
             if let Ok(i) = tok.parse::<i64>() {
                 return ExpectedVal::Int(i);
             }
-            if let Ok(f) = tok.parse::<f64>() {
-                return ExpectedVal::Float(f);
+            let digit_count = tok.bytes().filter(u8::is_ascii_digit).count();
+            if digit_count <= 15 {
+                if let Ok(f) = tok.parse::<f64>() {
+                    return ExpectedVal::Float(f);
+                }
             }
             ExpectedVal::Raw(tok.to_owned())
         }

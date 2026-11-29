@@ -49,7 +49,7 @@ use from::eval_from_clause_with_filter;
 use pipe::execute_query_with_pipes;
 use project::{has_untyped_null, project_eval_rows};
 use schema::infer_select_columns;
-use set_ops::execute_set_op;
+use set_ops::{execute_set_op, string_literal_columns};
 use sort::{
     apply_limit_offset, apply_order_by, apply_order_by_with_source, eval_limit_offset_bounds,
     merge_proj_and_source, order_by_resolved_by_projection,
@@ -119,7 +119,9 @@ pub(super) fn execute_set_expr(expr: &SetExpr, ctx: &ExecContext<'_>) -> BqResul
         } => {
             let l = execute_set_expr(left, ctx)?;
             let r = execute_set_expr(right, ctx)?;
-            execute_set_op(*op, *quantifier, correspondence, l, r)
+            let l_lits = string_literal_columns(left);
+            let r_lits = string_literal_columns(right);
+            execute_set_op(*op, *quantifier, correspondence, l, r, (&l_lits, &r_lits))
         }
         SetExpr::Values(rows_expr) => eval_values_expr(rows_expr, ctx),
     }

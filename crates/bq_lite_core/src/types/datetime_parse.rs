@@ -1,9 +1,59 @@
+use std::cell::Cell;
+
 use chrono::{
-    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc,
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset as _,
+    Timelike, Utc,
 };
 use chrono_tz::Tz;
 
 use crate::error::{BqError, BqResult};
+
+thread_local! {
+    static CURRENT_DEFAULT_TZ: Cell<BqTimezone> = const { Cell::new(BqTimezone::Utc) };
+}
+
+/// Returns the active session default timezone (UTC unless changed via `SET @@time_zone`).
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via types::mod while satisfying unreachable_pub"
+)]
+#[must_use]
+pub(crate) fn current_default_tz() -> BqTimezone {
+    CURRENT_DEFAULT_TZ.with(Cell::get)
+}
+
+/// Replaces the active thread-local default timezone and returns the previous value.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via types::mod while satisfying unreachable_pub"
+)]
+pub(crate) fn set_current_default_tz(tz: BqTimezone) -> BqTimezone {
+    CURRENT_DEFAULT_TZ.with(|cell| cell.replace(tz))
+}
+
+/// RAII guard restoring the previous thread-local default timezone on drop.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via types::mod while satisfying unreachable_pub"
+)]
+pub(crate) struct DefaultTzGuard {
+    prev: BqTimezone,
+}
+
+impl DefaultTzGuard {
+    #[must_use]
+    pub(crate) fn enter(tz: BqTimezone) -> Self {
+        Self {
+            prev: set_current_default_tz(tz),
+        }
+    }
+}
+
+impl Drop for DefaultTzGuard {
+    fn drop(&mut self) {
+        let _ = set_current_default_tz(self.prev);
+    }
+}
 
 /// Unified `BigQuery` timezone representation (IANA zone or fixed offset).
 #[expect(
@@ -73,6 +123,35 @@ impl BqTimezone {
         } else {
             String::new()
         }
+    }
+
+    /// Formats a `TIMESTAMP` using `BigQuery`'s canonical string representation
+    /// (`YYYY-MM-DD HH:MM:SS[.fff|ffffff]+HH[:MM[:SS]]`) in this timezone.
+    #[must_use]
+    pub(crate) fn format_bq_timestamp_string(self, ts: DateTime<Utc>) -> String {
+        use std::fmt::Write as _;
+        let (local, off_secs) = match self {
+            Self::Utc => (ts.naive_utc(), 0_i32),
+            Self::Iana(tz) => {
+                let dt = ts.with_timezone(&tz);
+                (dt.naive_local(), dt.offset().fix().local_minus_utc())
+            }
+            Self::Fixed(off) => (ts.with_timezone(&off).naive_local(), off.local_minus_utc()),
+        };
+        let sign = if off_secs < 0 { '-' } else { '+' };
+        let abs = off_secs.unsigned_abs();
+        let h = abs / 3600;
+        let m = (abs % 3600) / 60;
+        let s = abs % 60;
+        let mut out = local.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+        if s != 0 {
+            let _ = write!(out, "{sign}{h:02}:{m:02}:{s:02}");
+        } else if m != 0 {
+            let _ = write!(out, "{sign}{h:02}:{m:02}");
+        } else {
+            let _ = write!(out, "{sign}{h:02}");
+        }
+        out
     }
 }
 
@@ -155,10 +234,16 @@ pub(crate) fn check_max_6_frac_digits(s: &str) -> BqResult<()> {
     Ok(())
 }
 
-/// Normalizes leap second (`:60[.fff]`) to the next minute `:00.000000` per `GoogleSQL` rules.
-fn normalize_leap_time(t: NaiveTime) -> (NaiveTime, bool) {
+/// Normalizes leap second (`:60[.fff]`) to the next minute `:00` (preserving subsecond
+/// digits for `TIMESTAMP` when `keep_subsec` is true, dropping them for `TIME`/`DATETIME`).
+fn normalize_leap_time(t: NaiveTime, keep_subsec: bool) -> (NaiveTime, bool) {
     if t.nanosecond() >= 1_000_000_000 {
-        let base = NaiveTime::from_hms_opt(t.hour(), t.minute(), 59).unwrap_or(t);
+        let subsec = if keep_subsec {
+            t.nanosecond() - 1_000_000_000
+        } else {
+            0
+        };
+        let base = NaiveTime::from_hms_nano_opt(t.hour(), t.minute(), 59, subsec).unwrap_or(t);
         let (next, overflow_secs) = base.overflowing_add_signed(Duration::seconds(1));
         (next, overflow_secs != 0)
     } else {
@@ -176,7 +261,7 @@ pub(crate) fn parse_time_str(s: &str) -> BqResult<NaiveTime> {
     let parsed = NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f")
         .or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M:%S"))
         .map_err(|_| BqError::semantic(format!("Invalid TIME string: '{s}'")))?;
-    let (norm, _) = normalize_leap_time(parsed);
+    let (norm, _) = normalize_leap_time(parsed, false);
     Ok(norm)
 }
 
@@ -185,6 +270,10 @@ pub(crate) fn parse_time_str(s: &str) -> BqResult<NaiveTime> {
     reason = "Re-exported pub(crate) via types::mod while satisfying unreachable_pub"
 )]
 pub(crate) fn parse_naive_datetime(s: &str) -> BqResult<NaiveDateTime> {
+    parse_naive_datetime_with_leap(s, false)
+}
+
+fn parse_naive_datetime_with_leap(s: &str, keep_leap_subsec: bool) -> BqResult<NaiveDateTime> {
     let trimmed = s.trim();
     check_max_6_frac_digits(trimmed)?;
     let normalized = normalize_datetime_t_sep(trimmed);
@@ -196,7 +285,7 @@ pub(crate) fn parse_naive_datetime(s: &str) -> BqResult<NaiveDateTime> {
         "%Y-%m-%dT%H:%M:%S",
     ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(cand, fmt) {
-            let (norm_t, day_rollover) = normalize_leap_time(dt.time());
+            let (norm_t, day_rollover) = normalize_leap_time(dt.time(), keep_leap_subsec);
             let date = if day_rollover {
                 dt.date()
                     .succ_opt()
@@ -249,17 +338,21 @@ pub(crate) fn parse_timestamp_str(s: &str) -> BqResult<DateTime<Utc>> {
             return Ok(dt.with_timezone(&Utc));
         }
     }
-    let no_utc = cand
+    if let Some(no_utc) = cand
         .strip_suffix(" UTC")
         .or_else(|| cand.strip_suffix(" utc"))
         .or_else(|| cand.strip_suffix('Z'))
-        .unwrap_or(cand);
-    if let Ok(dt) = parse_naive_datetime(no_utc) {
-        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+    {
+        if let Ok(dt) = parse_naive_datetime_with_leap(no_utc, true) {
+            return Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+        }
+    }
+    if let Ok(dt) = parse_naive_datetime_with_leap(cand, true) {
+        return current_default_tz().local_to_utc(dt);
     }
     if let Some((prefix, tz_part)) = trimmed.rsplit_once(' ') {
         if let (Ok(ndt), Ok(tz)) = (
-            parse_naive_datetime(prefix.trim()),
+            parse_naive_datetime_with_leap(prefix.trim(), true),
             BqTimezone::parse(tz_part.trim()),
         ) {
             return tz.local_to_utc(ndt);

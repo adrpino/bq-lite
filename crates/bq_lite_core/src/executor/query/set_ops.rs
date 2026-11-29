@@ -1,11 +1,41 @@
-use crate::ast::{SetColumnMatchMode, SetCorrespondence, SetOpKind, SetQuantifier};
+use crate::ast::{
+    Expr, Literal, SelectItem, SetColumnMatchMode, SetCorrespondence, SetExpr, SetOpKind,
+    SetQuantifier,
+};
 use crate::error::{BqError, BqResult};
 use crate::executor::evaluator::values_distinct_eq;
 use crate::executor::result::{QueryColumn, QueryResult};
-use crate::types::coercion::{coerce_value, common_supertype};
-use crate::types::BqValue;
+use crate::types::coercion::{cast_value, coerce_value, common_supertype};
+use crate::types::{BqType, BqValue};
 
 type AlignedSetInputs = (Vec<QueryColumn>, Vec<Vec<BqValue>>, Vec<Vec<BqValue>>);
+
+pub(super) fn string_literal_columns(expr: &SetExpr) -> Vec<bool> {
+    match expr {
+        SetExpr::Select(sel) => sel
+            .projection
+            .iter()
+            .map(|item| {
+                matches!(
+                    item,
+                    SelectItem::Expr { expr, .. }
+                        if matches!(expr.as_ref(), Expr::Literal(Literal::String(_)))
+                )
+            })
+            .collect(),
+        SetExpr::Query(q) => string_literal_columns(&q.body),
+        SetExpr::SetOperation { left, right, .. } => {
+            let l = string_literal_columns(left);
+            let r = string_literal_columns(right);
+            if l.len() == r.len() {
+                l.into_iter().zip(r).map(|(a, b)| a && b).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        SetExpr::Values(_) => Vec::new(),
+    }
+}
 
 pub(super) fn execute_set_op(
     op: SetOpKind,
@@ -13,11 +43,12 @@ pub(super) fn execute_set_op(
     correspondence: &SetCorrespondence,
     left: QueryResult,
     right: QueryResult,
+    lit_flags: (&[bool], &[bool]),
 ) -> BqResult<QueryResult> {
     let (l_cols, l_rows, r_rows) = match correspondence {
-        SetCorrespondence::Positional => align_positional(left, right)?,
+        SetCorrespondence::Positional => align_positional(left, right, lit_flags)?,
         SetCorrespondence::ByName { mode, on_columns } => {
-            align_by_name_mode(left, right, *mode, on_columns)?
+            align_by_name_mode(left, right, *mode, on_columns, lit_flags)?
         }
     };
     let rows = match op {
@@ -28,7 +59,36 @@ pub(super) fn execute_set_op(
     Ok(QueryResult::new(l_cols, rows))
 }
 
-fn align_positional(left: QueryResult, right: QueryResult) -> BqResult<AlignedSetInputs> {
+const fn is_temporal_type(ty: &BqType) -> bool {
+    matches!(
+        ty,
+        BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
+    )
+}
+
+fn set_op_pair_supertype(
+    lty: &BqType,
+    rty: &BqType,
+    l_is_str_lit: bool,
+    r_is_str_lit: bool,
+) -> BqResult<BqType> {
+    if let Ok(ty) = common_supertype(&[lty.clone(), rty.clone()]) {
+        return Ok(ty);
+    }
+    if *lty == BqType::String && l_is_str_lit && is_temporal_type(rty) {
+        return Ok(rty.clone());
+    }
+    if *rty == BqType::String && r_is_str_lit && is_temporal_type(lty) {
+        return Ok(lty.clone());
+    }
+    common_supertype(&[lty.clone(), rty.clone()])
+}
+
+fn align_positional(
+    left: QueryResult,
+    right: QueryResult,
+    lit_flags: (&[bool], &[bool]),
+) -> BqResult<AlignedSetInputs> {
     if left.columns.len() != right.columns.len() {
         return Err(BqError::query(format!(
             "Set operation column count mismatch: {} vs {}",
@@ -37,12 +97,14 @@ fn align_positional(left: QueryResult, right: QueryResult) -> BqResult<AlignedSe
         )));
     }
     let mut cols = Vec::with_capacity(left.columns.len());
-    for (lc, rc) in left.columns.iter().zip(right.columns.iter()) {
-        let ty = common_supertype(&[lc.ty.clone(), rc.ty.clone()])?;
+    for (idx, (lc, rc)) in left.columns.iter().zip(right.columns.iter()).enumerate() {
+        let l_lit = lit_flags.0.get(idx).copied().unwrap_or(false);
+        let r_lit = lit_flags.1.get(idx).copied().unwrap_or(false);
+        let ty = set_op_pair_supertype(&lc.ty, &rc.ty, l_lit, r_lit)?;
         cols.push(QueryColumn::new(lc.name.clone(), ty));
     }
-    let l_rows = coerce_rows(left.rows, &cols)?;
-    let r_rows = coerce_rows(right.rows, &cols)?;
+    let l_rows = coerce_rows(left.rows, &cols, lit_flags.0)?;
+    let r_rows = coerce_rows(right.rows, &cols, lit_flags.1)?;
     Ok((cols, l_rows, r_rows))
 }
 
@@ -96,14 +158,23 @@ fn align_by_name_mode(
     right: QueryResult,
     mode: SetColumnMatchMode,
     on_columns: &[String],
+    lit_flags: (&[bool], &[bool]),
 ) -> BqResult<AlignedSetInputs> {
     let target_names = resolve_target_columns(&left, &right, mode, on_columns)?;
     let mut l_indices: Vec<Option<usize>> = Vec::with_capacity(target_names.len());
     let mut r_indices: Vec<Option<usize>> = Vec::with_capacity(target_names.len());
+    let mut l_proj_lits: Vec<bool> = Vec::with_capacity(target_names.len());
+    let mut r_proj_lits: Vec<bool> = Vec::with_capacity(target_names.len());
     let mut cols: Vec<QueryColumn> = Vec::with_capacity(target_names.len());
     for name in target_names {
         let li = left.column_index(&name);
         let ri = right.column_index(&name);
+        let l_lit = li
+            .and_then(|idx| lit_flags.0.get(idx).copied())
+            .unwrap_or(false);
+        let r_lit = ri
+            .and_then(|idx| lit_flags.1.get(idx).copied())
+            .unwrap_or(false);
         let ty = match (li, ri) {
             (Some(l), Some(r)) => {
                 let lc = left
@@ -114,7 +185,7 @@ fn align_by_name_mode(
                     .columns
                     .get(r)
                     .ok_or_else(|| BqError::internal("missing right column"))?;
-                common_supertype(&[lc.ty.clone(), rc.ty.clone()])?
+                set_op_pair_supertype(&lc.ty, &rc.ty, l_lit, r_lit)?
             }
             (Some(l), None)
                 if matches!(mode, SetColumnMatchMode::Left | SetColumnMatchMode::Full) =>
@@ -140,11 +211,13 @@ fn align_by_name_mode(
         cols.push(QueryColumn::new(name, ty));
         l_indices.push(li);
         r_indices.push(ri);
+        l_proj_lits.push(l_lit);
+        r_proj_lits.push(r_lit);
     }
     let proj_l = project_optional_indices(left.rows, &l_indices);
     let proj_r = project_optional_indices(right.rows, &r_indices);
-    let l_rows = coerce_rows(proj_l, &cols)?;
-    let r_rows = coerce_rows(proj_r, &cols)?;
+    let l_rows = coerce_rows(proj_l, &cols, &l_proj_lits)?;
+    let r_rows = coerce_rows(proj_r, &cols, &r_proj_lits)?;
     Ok((cols, l_rows, r_rows))
 }
 
@@ -165,12 +238,26 @@ fn project_optional_indices(
         .collect()
 }
 
-fn coerce_rows(rows: Vec<Vec<BqValue>>, cols: &[QueryColumn]) -> BqResult<Vec<Vec<BqValue>>> {
+fn coerce_rows(
+    rows: Vec<Vec<BqValue>>,
+    cols: &[QueryColumn],
+    str_lits: &[bool],
+) -> BqResult<Vec<Vec<BqValue>>> {
     rows.into_iter()
         .map(|row| {
             row.into_iter()
                 .zip(cols.iter())
-                .map(|(v, c)| coerce_value(v, &c.ty))
+                .enumerate()
+                .map(|(idx, (v, c))| {
+                    if matches!(v, BqValue::String(_))
+                        && str_lits.get(idx).copied().unwrap_or(false)
+                        && is_temporal_type(&c.ty)
+                    {
+                        cast_value(v, &c.ty)
+                    } else {
+                        coerce_value(v, &c.ty)
+                    }
+                })
                 .collect()
         })
         .collect()
