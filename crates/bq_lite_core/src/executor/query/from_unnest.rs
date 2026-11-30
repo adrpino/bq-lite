@@ -348,20 +348,94 @@ fn is_simple_literal(expr: &Expr) -> bool {
 
 #[expect(
     clippy::wildcard_enum_match_arm,
-    reason = "Only simple identifier and qualified column paths are checked for schema membership"
+    reason = "Only explicitly table-qualified column paths are safe to push down before joins"
 )]
 fn is_col_path_in_schema(expr: &Expr, schema: &EvalRow) -> bool {
+    // Only table-qualified references (`alias.col`) may be pushed down to the first table before
+    // subsequent joins/UNNESTs are evaluated: an unqualified identifier could be shadowed by a
+    // later UNNEST range variable or become ambiguous with a column from a later joined table.
     match expr {
-        Expr::Ident(id) => matches!(schema.resolve_ident(&id.value), Ok(Some(_))),
         Expr::CompoundIdent(parts) => match parts.as_slice() {
-            [first, second, ..] => {
-                schema
-                    .resolve_qualified(&first.value, &second.value)
-                    .is_some()
-                    || matches!(schema.resolve_ident(&first.value), Ok(Some(_)))
-            }
+            [first, second, ..] => schema
+                .resolve_qualified(&first.value, &second.value)
+                .is_some(),
             _ => false,
         },
         _ => false,
     }
+}
+
+/// Validates that no two range variables in the same `FROM` clause share an alias
+/// (case-insensitive), matching `GoogleSQL`/`BigQuery` name-scoping rules.
+pub(super) fn validate_unique_from_aliases(from: &[TableWithJoins]) -> BqResult<()> {
+    let mut seen: Vec<String> = Vec::new();
+    for twj in from {
+        collect_twj_aliases(twj, &mut seen)?;
+    }
+    Ok(())
+}
+
+fn collect_twj_aliases(twj: &TableWithJoins, seen: &mut Vec<String>) -> BqResult<()> {
+    collect_factor_aliases(&twj.relation, seen)?;
+    for join in &twj.joins {
+        collect_factor_aliases(&join.relation, seen)?;
+    }
+    Ok(())
+}
+
+fn collect_factor_aliases(factor: &TableFactor, seen: &mut Vec<String>) -> BqResult<()> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            if let Some(a) = alias {
+                register_from_alias(&a.value, seen)?;
+            } else {
+                let is_corr_array_path = name.parts.len() >= 2
+                    && name
+                        .parts
+                        .first()
+                        .is_some_and(|p| seen.iter().any(|s| s.eq_ignore_ascii_case(&p.value)));
+                if !is_corr_array_path {
+                    if let Some(last) = name.parts.last() {
+                        register_from_alias(&last.value, seen)?;
+                    }
+                }
+            }
+        }
+        TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. } => {
+            if let Some(a) = alias {
+                register_from_alias(&a.value, seen)?;
+            }
+        }
+        TableFactor::Unnest { .. } => {}
+        TableFactor::TableSample { source, .. } => collect_factor_aliases(source, seen)?,
+        TableFactor::NestedJoin(inner) => collect_twj_aliases(inner, seen)?,
+    }
+    Ok(())
+}
+
+fn register_from_alias(alias: &str, seen: &mut Vec<String>) -> BqResult<()> {
+    if seen.iter().any(|s| s.eq_ignore_ascii_case(alias)) {
+        return Err(BqError::query(format!(
+            "Duplicate table alias {alias} in the same FROM clause"
+        )));
+    }
+    seen.push(alias.to_owned());
+    Ok(())
+}
+
+/// Validates that a pipe `|> JOIN` right-hand side does not duplicate any range-variable
+/// alias already active on the pipe input schema.
+pub(super) fn validate_pipe_join_alias(left_schema: &EvalRow, right: &TableFactor) -> BqResult<()> {
+    let mut seen: Vec<String> = Vec::new();
+    for col in &left_schema.schema.cols {
+        if let Some(ref q) = col.qualifier {
+            if !seen.iter().any(|s| s.eq_ignore_ascii_case(q)) {
+                seen.push(q.as_ref().to_owned());
+            }
+        }
+    }
+    collect_factor_aliases(right, &mut seen)
 }

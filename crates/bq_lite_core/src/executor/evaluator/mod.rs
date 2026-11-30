@@ -19,8 +19,11 @@ pub(super) use ops::{
     combine_logical, compare_values, eval_binary, eval_is_test, eval_unary, to_opt_bool,
     values_distinct_eq, values_equal,
 };
-pub(in crate::executor) use subquery::coerce_to_expr_supertype;
-use subquery::{eval_case_expr, eval_extract, eval_in_expr, eval_subscript, eval_with_expr};
+pub(in crate::executor) use subquery::{coerce_to_expr_supertype, eval_like_quantified_values};
+use subquery::{
+    eval_case_expr, eval_extract, eval_in_expr, eval_like_quantified_expr, eval_subscript,
+    eval_with_expr,
+};
 pub(in crate::executor) use subquery_cache::SubqueryCache;
 use subquery_cache::{
     eval_array_subquery_cached, eval_exists_subquery, eval_scalar_subquery_cached,
@@ -89,6 +92,12 @@ pub(super) fn eval_expr_ref(
             negated,
             pattern,
         } => eval_like_expr(expr, *negated, pattern, row, ctx),
+        Expr::LikeQuantified {
+            expr,
+            negated,
+            quantifier,
+            target,
+        } => eval_like_quantified_expr(expr, *negated, *quantifier, target, row, ctx),
         Expr::In {
             expr,
             negated,
@@ -294,11 +303,8 @@ fn eval_unary_expr(
 }
 
 fn resolve_single_ident(name: &str, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
-    if let Some(binding) = row.resolve_ident(name)? {
-        return Ok(binding.value.clone());
-    }
-    if let Some(struct_val) = row.resolve_range_var_struct(name) {
-        return Ok(struct_val);
+    if let Some(val) = resolve_ident_or_range_var(name, row)? {
+        return Ok(val);
     }
     if let Some(var_val) = ctx.vars.get(&name.to_ascii_lowercase()) {
         return Ok(var_val.clone());
@@ -307,20 +313,16 @@ fn resolve_single_ident(name: &str, row: RowRef<'_>, ctx: &ExecContext<'_>) -> B
         return Ok(const_val.clone());
     }
     for outer in ctx.outer_rows.iter().rev() {
-        match outer.row.resolve_ident(name) {
-            Ok(Some(binding)) => {
+        match resolve_ident_or_range_var(name, RowRef::Single(outer.row)) {
+            Ok(Some(val)) => {
                 outer.mark_touched();
-                return Ok(binding.value.clone());
+                return Ok(val);
             }
             Err(err) => {
                 outer.mark_touched();
                 return Err(err);
             }
             Ok(None) => {}
-        }
-        if let Some(struct_val) = outer.row.resolve_range_var_struct(name) {
-            outer.mark_touched();
-            return Ok(struct_val);
         }
     }
     match name.to_ascii_uppercase().as_str() {
@@ -343,6 +345,33 @@ fn resolve_single_ident(name: &str, row: RowRef<'_>, ctx: &ExecContext<'_>) -> B
         _ => {}
     }
     Err(BqError::query(format!("Unrecognized name: {name}")))
+}
+
+fn resolve_ident_or_range_var(name: &str, row: RowRef<'_>) -> BqResult<Option<BqValue>> {
+    match row.resolve_ident(name) {
+        Ok(Some(binding)) => {
+            // A same-named column on its own table (`SELECT a FROM a`) or UNNEST range variable
+            // (`UNNEST(...) AS x`) resolves directly; otherwise an active table range variable
+            // with this name takes precedence over columns from other scans in the FROM clause.
+            let owns_col = binding.is_range_var
+                || binding
+                    .qualifier
+                    .is_some_and(|q| q.eq_ignore_ascii_case(name));
+            if !owns_col {
+                if let Some(struct_val) = row.resolve_range_var_struct(name) {
+                    return Ok(Some(struct_val));
+                }
+            }
+            Ok(Some(binding.value.clone()))
+        }
+        Ok(None) => Ok(row.resolve_range_var_struct(name)),
+        Err(err) => {
+            if let Some(struct_val) = row.resolve_range_var_struct(name) {
+                return Ok(Some(struct_val));
+            }
+            Err(err)
+        }
+    }
 }
 
 fn resolve_compound_ident(

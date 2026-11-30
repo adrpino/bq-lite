@@ -7,6 +7,24 @@ use crate::types::{BqType, RangeElementType, StructField};
 use super::schema::{infer_query_columns, resolve_struct_type_for_name, struct_field_ty};
 use crate::executor::context::EvalRow;
 
+fn infer_ident_or_range_var_type(name: &str, row: &EvalRow) -> Option<BqType> {
+    match row.resolve_ident(name) {
+        Ok(Some(binding)) => {
+            let owns_col = binding.is_range_var
+                || binding
+                    .qualifier
+                    .is_some_and(|q| q.eq_ignore_ascii_case(name));
+            if !owns_col {
+                if let Some(rv_ty) = row.resolve_range_var_type(name) {
+                    return Some(rv_ty);
+                }
+            }
+            Some(binding.ty.clone())
+        }
+        Ok(None) | Err(_) => row.resolve_range_var_type(name),
+    }
+}
+
 pub(in crate::executor) fn infer_expr_type(
     expr: &Expr,
     row: &EvalRow,
@@ -14,12 +32,7 @@ pub(in crate::executor) fn infer_expr_type(
 ) -> BqType {
     match expr {
         Expr::Literal(lit) => infer_literal_type(lit),
-        Expr::Ident(id) => row
-            .resolve_ident(&id.value)
-            .ok()
-            .flatten()
-            .map(|b| b.ty.clone())
-            .or_else(|| row.resolve_range_var_type(&id.value))
+        Expr::Ident(id) => infer_ident_or_range_var_type(&id.value, row)
             .or_else(|| {
                 ctx.vars
                     .get(&id.value.to_ascii_lowercase())
@@ -27,13 +40,7 @@ pub(in crate::executor) fn infer_expr_type(
             })
             .or_else(|| {
                 ctx.outer_rows.iter().rev().find_map(|outer| {
-                    let found = outer
-                        .row
-                        .resolve_ident(&id.value)
-                        .ok()
-                        .flatten()
-                        .map(|b| b.ty.clone())
-                        .or_else(|| outer.row.resolve_range_var_type(&id.value));
+                    let found = infer_ident_or_range_var_type(&id.value, outer.row);
                     if found.is_some() {
                         outer.mark_touched();
                     }
@@ -64,6 +71,7 @@ pub(in crate::executor) fn infer_expr_type(
         Expr::Is { .. }
         | Expr::Between { .. }
         | Expr::Like { .. }
+        | Expr::LikeQuantified { .. }
         | Expr::In { .. }
         | Expr::Exists(_) => BqType::Bool,
         Expr::Cast { ty, .. } => ty.to_bq_type().unwrap_or(BqType::String),

@@ -357,7 +357,7 @@ fn verify_on_predicate(
         },
         ctx,
     )?;
-    Ok(matches!(pred, BqValue::Bool(true)))
+    super::exec_util::expect_bool_predicate(&pred, "JOIN ON")
 }
 
 #[inline]

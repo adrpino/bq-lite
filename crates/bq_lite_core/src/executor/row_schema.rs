@@ -79,6 +79,7 @@ pub(super) struct BindingRef<'a> {
     pub name: &'a Arc<str>,
     pub ty: &'a BqType,
     pub value: &'a BqValue,
+    pub is_range_var: bool,
 }
 
 impl BindingRef<'_> {

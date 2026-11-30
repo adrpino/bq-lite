@@ -24,6 +24,7 @@ pub(in crate::executor) fn infer_expr_col_name(expr: &Expr) -> Option<String> {
         | Expr::Is { .. }
         | Expr::Between { .. }
         | Expr::Like { .. }
+        | Expr::LikeQuantified { .. }
         | Expr::In { .. }
         | Expr::Cast { .. }
         | Expr::Case { .. }

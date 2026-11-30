@@ -49,27 +49,22 @@ fn parse_not(p: &mut Parser) -> BqResult<Expr> {
 }
 
 fn parse_comparison(p: &mut Parser) -> BqResult<Expr> {
-    let mut expr = parse_bitor(p)?;
-    loop {
-        if let Some(op) = try_eat_cmp_op(p) {
-            let right = parse_bitor(p)?;
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-            };
-            continue;
-        }
-        if p.eat_kw("IS") {
-            expr = parse_is_rhs(p, expr)?;
-            continue;
-        }
-        if let Some(next) = try_parse_negated_predicate(p, expr.clone())? {
-            expr = next;
-            continue;
-        }
-        return Ok(expr);
+    let expr = parse_bitor(p)?;
+    if let Some(op) = try_eat_cmp_op(p) {
+        let right = parse_bitor(p)?;
+        return Ok(Expr::Binary {
+            left: Box::new(expr),
+            op,
+            right: Box::new(right),
+        });
     }
+    if p.eat_kw("IS") {
+        return parse_is_rhs(p, expr);
+    }
+    if let Some(next) = try_parse_negated_predicate(p, expr.clone())? {
+        return Ok(next);
+    }
+    Ok(expr)
 }
 
 fn try_eat_cmp_op(p: &mut Parser) -> Option<BinaryOp> {
@@ -197,6 +192,24 @@ fn try_parse_negated_predicate(p: &mut Parser, left: Expr) -> BqResult<Option<Ex
         }));
     }
     if p.eat_kw("LIKE") {
+        if p.eat_kw("ANY") || p.eat_kw("SOME") {
+            let target = parse_in_target(p)?;
+            return Ok(Some(Expr::LikeQuantified {
+                expr: Box::new(left),
+                negated,
+                quantifier: crate::ast::LikeQuantifier::Any,
+                target,
+            }));
+        }
+        if p.eat_kw("ALL") {
+            let target = parse_in_target(p)?;
+            return Ok(Some(Expr::LikeQuantified {
+                expr: Box::new(left),
+                negated,
+                quantifier: crate::ast::LikeQuantifier::All,
+                target,
+            }));
+        }
         let pattern = parse_bitor(p)?;
         return Ok(Some(Expr::Like {
             expr: Box::new(left),
@@ -208,15 +221,20 @@ fn try_parse_negated_predicate(p: &mut Parser, left: Expr) -> BqResult<Option<Ex
 }
 
 fn parse_in_rhs(p: &mut Parser, left: Expr, negated: bool) -> BqResult<Expr> {
+    let target = parse_in_target(p)?;
+    Ok(Expr::In {
+        expr: Box::new(left),
+        negated,
+        target,
+    })
+}
+
+fn parse_in_target(p: &mut Parser) -> BqResult<InTarget> {
     if p.eat_kw("UNNEST") {
         p.expect(&TokenKind::LParen, "'('")?;
         let arr_expr = parse_expr(p)?;
         p.expect(&TokenKind::RParen, "')'")?;
-        return Ok(Expr::In {
-            expr: Box::new(left),
-            negated,
-            target: InTarget::Unnest(Box::new(arr_expr)),
-        });
+        return Ok(InTarget::Unnest(Box::new(arr_expr)));
     }
     p.expect(&TokenKind::LParen, "'('")?;
     let target = if p.is_kw("SELECT") || p.is_kw("WITH") {
@@ -227,11 +245,7 @@ fn parse_in_rhs(p: &mut Parser, left: Expr, negated: bool) -> BqResult<Expr> {
         InTarget::List(p.parse_comma_list(parse_expr)?)
     };
     p.expect(&TokenKind::RParen, "')'")?;
-    Ok(Expr::In {
-        expr: Box::new(left),
-        negated,
-        target,
-    })
+    Ok(target)
 }
 
 fn parse_bitor(p: &mut Parser) -> BqResult<Expr> {

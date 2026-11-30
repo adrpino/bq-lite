@@ -1,12 +1,104 @@
 use chrono::{Datelike, Timelike};
 
-use crate::ast::{ArrayAccessKind, Expr, InTarget};
+use crate::ast::{ArrayAccessKind, Expr, InTarget, LikeQuantifier};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::types::BqValue;
 
 use super::subquery_cache::eval_in_subquery;
-use super::{eval_expr, eval_expr_ref, ops};
+use super::{eval_expr, eval_expr_ref, literals, ops};
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "UNNEST target must be Null or Array"
+)]
+pub(super) fn eval_like_quantified_expr(
+    expr: &Expr,
+    negated: bool,
+    quantifier: LikeQuantifier,
+    target: &InTarget,
+    row: RowRef<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<BqValue> {
+    let lhs = eval_expr_ref(expr, row, ctx)?;
+    let patterns = match target {
+        InTarget::List(exprs) => exprs
+            .iter()
+            .map(|e| eval_expr_ref(e, row, ctx))
+            .collect::<BqResult<Vec<_>>>()?,
+        InTarget::Unnest(arr_expr) => match eval_expr_ref(arr_expr, row, ctx)? {
+            BqValue::Null => Vec::new(),
+            BqValue::Array(items) => items,
+            other => {
+                return Err(BqError::query(format!(
+                    "UNNEST expects ARRAY, got {}",
+                    other.infer_type()?
+                )))
+            }
+        },
+        InTarget::Subquery(q) => {
+            let owned = row.as_eval_row();
+            let sub_ctx = ctx.with_outer(owned.as_ref());
+            let qr = crate::executor::query::execute_query(q, &sub_ctx)?;
+            if qr.columns.len() != 1 {
+                return Err(BqError::query(
+                    "LIKE ANY/ALL subquery must return exactly 1 column",
+                ));
+            }
+            qr.rows
+                .into_iter()
+                .map(|mut r| r.pop().unwrap_or(BqValue::Null))
+                .collect()
+        }
+    };
+    eval_like_quantified_values(&lhs, negated, quantifier, &patterns)
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "LIKE requires Null or String operands; all other types are rejected"
+)]
+pub(in crate::executor) fn eval_like_quantified_values(
+    lhs: &BqValue,
+    negated: bool,
+    quantifier: LikeQuantifier,
+    patterns: &[BqValue],
+) -> BqResult<BqValue> {
+    if patterns.is_empty() {
+        return Ok(BqValue::Bool(matches!(quantifier, LikeQuantifier::All)));
+    }
+    let lhs_str = match lhs {
+        BqValue::Null => None,
+        BqValue::String(s) => Some(s.as_str()),
+        _ => return Err(BqError::query("LIKE requires STRING operands")),
+    };
+    let mut saw_null = false;
+    for pat in patterns {
+        let pat_str = match pat {
+            BqValue::Null => None,
+            BqValue::String(p) => Some(p.as_str()),
+            _ => return Err(BqError::query("LIKE requires STRING operands")),
+        };
+        let item_res = match (lhs_str, pat_str) {
+            (Some(s), Some(p)) => {
+                let m = literals::eval_like(s, p);
+                Some(if negated { !m } else { m })
+            }
+            _ => None,
+        };
+        match (quantifier, item_res) {
+            (LikeQuantifier::Any, Some(true)) => return Ok(BqValue::Bool(true)),
+            (LikeQuantifier::All, Some(false)) => return Ok(BqValue::Bool(false)),
+            (_, None) => saw_null = true,
+            _ => {}
+        }
+    }
+    if saw_null {
+        Ok(BqValue::Null)
+    } else {
+        Ok(BqValue::Bool(matches!(quantifier, LikeQuantifier::All)))
+    }
+}
 
 #[expect(
     clippy::wildcard_enum_match_arm,

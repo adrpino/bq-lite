@@ -28,7 +28,7 @@ pub(super) fn parse_block_statements(
 
 pub(super) fn parse_declare(p: &mut Parser) -> BqResult<DeclareStmt> {
     p.expect_kw("DECLARE")?;
-    let vars = p.parse_comma_list(Parser::parse_ident)?;
+    let vars = p.parse_comma_list(Parser::parse_unreserved_ident)?;
     let ty = if p.is_kw("DEFAULT") || p.at_eof() || p.check(&TokenKind::Semicolon) {
         None
     } else {
@@ -39,6 +39,12 @@ pub(super) fn parse_declare(p: &mut Parser) -> BqResult<DeclareStmt> {
     } else {
         None
     };
+    if ty.is_none() && default_expr.is_none() {
+        return Err(crate::error::BqError::syntax(
+            "DECLARE requires a data type or DEFAULT expression",
+            p.current_span(),
+        ));
+    }
     Ok(DeclareStmt {
         vars,
         ty,

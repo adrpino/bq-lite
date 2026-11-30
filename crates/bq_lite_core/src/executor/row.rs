@@ -162,6 +162,7 @@ impl EvalRow {
             name: &meta.name,
             ty: &meta.ty,
             value,
+            is_range_var: meta.is_range_var,
         })
     }
 
@@ -175,6 +176,7 @@ impl EvalRow {
                 name: &meta.name,
                 ty: &meta.ty,
                 value,
+                is_range_var: meta.is_range_var,
             })
     }
 
@@ -188,6 +190,7 @@ impl EvalRow {
                 name: &meta.name,
                 ty: &meta.ty,
                 value,
+                is_range_var: meta.is_range_var,
             })
     }
 
@@ -252,6 +255,7 @@ impl EvalRow {
                     name: &meta.name,
                     ty: &meta.ty,
                     value,
+                    is_range_var: meta.is_range_var,
                 })
             }
         }
@@ -274,19 +278,25 @@ impl EvalRow {
     pub(super) fn resolve_range_var_cols(&self, name: &str) -> Vec<BindingRef<'_>> {
         let from_pseudo: Vec<BindingRef<'_>> = self
             .iter_pseudo()
-            .filter(|c| {
-                !c.name.starts_with("_PARTITION")
+            .zip(&self.schema.pseudo_cols)
+            .filter(|(c, meta)| {
+                !meta.is_range_var
+                    && !c.name.starts_with("_PARTITION")
                     && c.qualifier.is_some_and(|q| q.eq_ignore_ascii_case(name))
             })
+            .map(|(c, _)| c)
             .collect();
         if !from_pseudo.is_empty() {
             return from_pseudo;
         }
         self.iter_cols()
-            .filter(|c| {
-                !c.name.starts_with("__win_")
+            .zip(&self.schema.cols)
+            .filter(|(c, meta)| {
+                !meta.is_range_var
+                    && !c.name.starts_with("__win_")
                     && c.qualifier.is_some_and(|q| q.eq_ignore_ascii_case(name))
             })
+            .map(|(c, _)| c)
             .collect()
     }
 
@@ -362,6 +372,7 @@ fn slot_to_binding_parts<'a>(
                 name: &meta.name,
                 ty: &meta.ty,
                 value,
+                is_range_var: meta.is_range_var,
             })
         }
         ColSlot::Pseudo(i) => {
@@ -372,6 +383,7 @@ fn slot_to_binding_parts<'a>(
                 name: &meta.name,
                 ty: &meta.ty,
                 value,
+                is_range_var: meta.is_range_var,
             })
         }
     }

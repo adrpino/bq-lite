@@ -125,7 +125,7 @@ fn parse_table_elements(p: &mut Parser) -> BqResult<(Vec<ColumnDef>, Vec<TableCo
 }
 
 pub(super) fn parse_column_def(p: &mut Parser) -> BqResult<ColumnDef> {
-    let name = p.parse_ident()?;
+    let name = p.parse_unreserved_ident()?;
     let ty = parse_data_type(p)?;
     let mut not_null = false;
     let mut default_expr = None;

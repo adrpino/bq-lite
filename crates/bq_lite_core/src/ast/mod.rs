@@ -24,7 +24,7 @@ pub use dml::{
 };
 pub use expr::{
     ArrayAccessKind, BinaryOp, Expr, FunctionArg, FunctionCall, HavingKind, InTarget, IsTest,
-    Literal, NullHandling, StructFieldExpr, UnaryOp, WhenBranch,
+    LikeQuantifier, Literal, NullHandling, StructFieldExpr, UnaryOp, WhenBranch,
 };
 pub use query::{
     Cte, CteDepthSpec, GroupByClause, GroupByItem, Join, JoinConstraint, JoinKind, PipeGroupByItem,

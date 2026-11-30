@@ -128,3 +128,21 @@ fn issue_26_struct_unnest_alias_and_genuine_ambiguity_still_errors() {
     assert_eq!(err_two_tables.kind, BqErrorKind::Query);
     assert!(err_two_tables.message.contains("ambiguous"));
 }
+
+#[test]
+fn issue_26_where_pushdown_does_not_shadow_unnest_alias() {
+    let eng = Engine::new();
+    // Table `kv` has STRING column `value`, while CROSS JOIN UNNEST([10, 20]) AS value
+    // introduces an INT64 range variable `value`. WHERE `value > 10` must resolve to the
+    // UNNEST alias (INT64), NOT be pushed down onto `kv` (STRING).
+    let qr = eng
+        .query(
+            "WITH kv AS (SELECT 1 AS k, 'a' AS value)
+             SELECT value, kv.k
+             FROM kv
+             CROSS JOIN UNNEST([10, 20]) AS value
+             WHERE value > 10",
+        )
+        .unwrap();
+    assert_eq!(qr.rows, vec![vec![BqValue::Int64(20), BqValue::Int64(1)]]);
+}

@@ -57,31 +57,13 @@ impl UsingJoinPlan {
             &mut pseudo_sources,
         );
 
-        for ucol in cols {
-            let l_idx = left_schema
-                .cols
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(&ucol.value));
-            let r_idx = right_schema
-                .cols
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(&ucol.value));
-            let base = l_idx
-                .and_then(|i| left_schema.cols.get(i))
-                .or_else(|| r_idx.and_then(|i| right_schema.cols.get(i)));
-            if let Some(meta) = base {
-                col_metas.push(ColMeta {
-                    qualifier: None,
-                    name: Arc::clone(&meta.name),
-                    ty: meta.ty.clone(),
-                    is_range_var: false,
-                });
-                col_sources.push(ValueSource::CoalesceCol {
-                    left: l_idx,
-                    right: r_idx,
-                });
-            }
-        }
+        append_coalesced_using_cols(
+            left_schema,
+            right_schema,
+            cols,
+            &mut col_metas,
+            &mut col_sources,
+        );
         for (idx, lcol) in left_schema.cols.iter().enumerate() {
             if !is_using(&lcol.name) {
                 col_metas.push(lcol.clone());
@@ -217,6 +199,48 @@ fn read_source(src: ValueSource, lrow: &EvalRow, rrow: &EvalRow) -> BqValue {
     }
 }
 
+fn append_coalesced_using_cols(
+    left_schema: &RowSchema,
+    right_schema: &RowSchema,
+    cols: &[Ident],
+    col_metas: &mut Vec<ColMeta>,
+    col_sources: &mut Vec<ValueSource>,
+) {
+    let mut seen_using: Vec<&str> = Vec::new();
+    for ucol in cols {
+        if seen_using
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&ucol.value))
+        {
+            continue;
+        }
+        seen_using.push(&ucol.value);
+        let l_idx = left_schema
+            .cols
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(&ucol.value));
+        let r_idx = right_schema
+            .cols
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(&ucol.value));
+        let base = l_idx
+            .and_then(|i| left_schema.cols.get(i))
+            .or_else(|| r_idx.and_then(|i| right_schema.cols.get(i)));
+        if let Some(meta) = base {
+            col_metas.push(ColMeta {
+                qualifier: None,
+                name: Arc::clone(&meta.name),
+                ty: meta.ty.clone(),
+                is_range_var: false,
+            });
+            col_sources.push(ValueSource::CoalesceCol {
+                left: l_idx,
+                right: r_idx,
+            });
+        }
+    }
+}
+
 fn record_using_table_col_plan(
     cols: &[ColMeta],
     is_using: impl Fn(&str) -> bool,
@@ -226,7 +250,7 @@ fn record_using_table_col_plan(
 ) {
     let mut touched_quals: Vec<&str> = Vec::new();
     for col in cols {
-        if is_using(&col.name) {
+        if !col.is_range_var && is_using(&col.name) {
             if let Some(q) = col.qualifier.as_deref() {
                 if !touched_quals.iter().any(|t| t.eq_ignore_ascii_case(q)) {
                     touched_quals.push(q);

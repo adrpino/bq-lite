@@ -243,7 +243,14 @@ impl Parser {
 
     /// Parses a table/dataset/region object name allowing unquoted hyphenated segments like `region-us` or `my-proj`.
     pub(super) fn parse_table_object_name(&mut self) -> BqResult<ObjectName> {
-        let mut parts = vec![self.parse_hyphenated_ident()?];
+        let first = self.parse_hyphenated_ident()?;
+        if !first.quoted && !first.value.contains('-') && is_reserved_keyword(&first.value) {
+            return Err(BqError::syntax(
+                format!("Unexpected keyword {} in table name", first.value),
+                self.current_span(),
+            ));
+        }
+        let mut parts = vec![first];
         while self.eat(&TokenKind::Dot) {
             parts.push(self.parse_hyphenated_ident()?);
         }
