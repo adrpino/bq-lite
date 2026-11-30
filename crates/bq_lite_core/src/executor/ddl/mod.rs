@@ -23,14 +23,6 @@ pub(in crate::executor) use external_load::load_external_rows;
 use external_load::{exec_alter_schema, exec_alter_view, exec_load_data};
 use table::{eval_options, exec_alter_table, exec_create_table};
 
-pub(in crate::executor) fn execute_ddl(
-    stmt: &Statement,
-    catalog: &mut Catalog,
-    storage: &mut StorageEngine,
-) -> BqResult<Option<QueryResult>> {
-    execute_ddl_with_bindings(stmt, catalog, storage, ScriptBindings::default())
-}
-
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "Non-DDL Statement variants fall through to None"
@@ -264,17 +256,11 @@ fn exec_export_data(
             )))
         }
     };
-    let expanded = uri.replace('*', "000000000000");
-    let dest = expanded.strip_prefix("gs://").map_or_else(
-        || std::path::PathBuf::from(expanded.strip_prefix("file://").unwrap_or(&expanded)),
-        |rel| {
-            let base = std::env::var("BQ_LITE_GCS_DIR").map_or_else(
-                |_| std::env::temp_dir().join("bq-lite-gcs"),
-                std::path::PathBuf::from,
-            );
-            base.join(rel)
-        },
-    );
+    let dest = crate::io::uri::resolve_safe_uri_path(
+        &uri,
+        &crate::io::uri::default_gcs_base_dir(),
+        bindings.allow_local_file_uris,
+    )?;
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {

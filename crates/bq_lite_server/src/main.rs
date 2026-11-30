@@ -66,6 +66,14 @@ struct Cli {
     /// Maximum retained cached query/read result bytes (env: `BQ_LITE_MAX_RESULT_BYTES`, default: 33554432)
     #[arg(long, global = true)]
     max_result_bytes: Option<usize>,
+
+    /// Allow non-gs:// local file URIs in LOAD DATA, external tables, and extract jobs (env: `BQ_LITE_ALLOW_LOCAL_FILES`)
+    #[arg(long, global = true)]
+    allow_local_files: bool,
+
+    /// Optional Access-Control-Allow-Origin header value for browser clients (env: `BQ_LITE_CORS_ORIGIN`)
+    #[arg(long, global = true)]
+    cors_origin: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -95,6 +103,8 @@ struct ResolvedConfig {
     data_dir: Option<PathBuf>,
     max_jobs: Option<usize>,
     max_result_bytes: Option<usize>,
+    allow_local_files: bool,
+    cors_origin: Option<String>,
 }
 
 fn resolve_config(cli: &Cli) -> ResolvedConfig {
@@ -105,7 +115,7 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
-        .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
+        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
     let port = cli
         .port
         .or_else(|| {
@@ -144,6 +154,14 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
             .ok()
             .and_then(|s| s.parse().ok())
     });
+    let allow_local_files = cli.allow_local_files
+        || std::env::var("BQ_LITE_ALLOW_LOCAL_FILES")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let cors_origin = cli
+        .cors_origin
+        .clone()
+        .or_else(|| std::env::var("BQ_LITE_CORS_ORIGIN").ok())
+        .filter(|s| !s.trim().is_empty());
     ResolvedConfig {
         host,
         port,
@@ -152,6 +170,8 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
         data_dir,
         max_jobs,
         max_result_bytes,
+        allow_local_files,
+        cors_origin,
     }
 }
 
@@ -193,6 +213,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(max_bytes) = cfg.max_result_bytes {
         state = state.with_max_retained_result_bytes(max_bytes);
     }
+    state = state
+        .with_allow_local_file_uris(cfg.allow_local_files)
+        .with_cors_origin(cfg.cors_origin);
     if let Some(ref seed_path) = cli.seed {
         let seed_sql = std::fs::read_to_string(seed_path)?;
         state.engine.write().exec_script(&seed_sql)?;

@@ -204,10 +204,19 @@ fn eval_recursive_cte(cte: &Cte, ctx: &ExecContext<'_>) -> BqResult<QueryResult>
     }
     let mut row_depths = vec![0_i64; accumulated.rows.len()];
     let mut delta = accumulated.clone();
-    let iter_limit = bounds
-        .max_depth
-        .and_then(|m| usize::try_from(m).ok())
-        .unwrap_or(MAX_CTE_RECURSION);
+    let iter_limit = match bounds.max_depth {
+        Some(m) => {
+            let max_allowed = i64::try_from(MAX_CTE_RECURSION).unwrap_or(i64::MAX);
+            if m > max_allowed {
+                return Err(BqError::semantic(format!(
+                    "Recursive CTE '{}' WITH DEPTH upper bound ({m}) exceeds maximum iteration limit ({MAX_CTE_RECURSION})",
+                    cte.name.value
+                )));
+            }
+            usize::try_from(m.max(0)).unwrap_or(0)
+        }
+        None => MAX_CTE_RECURSION,
+    };
     for iter in 0..iter_limit {
         if iter > 0 && delta.rows.is_empty() {
             return Ok(apply_depth_filter(accumulated, &row_depths, &bounds));

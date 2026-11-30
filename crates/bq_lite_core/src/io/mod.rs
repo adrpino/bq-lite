@@ -4,3 +4,4 @@ mod arrow_types;
 pub mod autodetect;
 pub mod csv_json;
 pub mod parquet_codec;
+pub mod uri;

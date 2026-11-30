@@ -38,6 +38,7 @@ pub(in crate::executor) struct ScriptState {
     pub txn_snapshot: Option<(Catalog, StorageEngine)>,
     pub last_result: QueryResult,
     pub governance: super::context::GovernanceConfig,
+    pub call_depth: usize,
 }
 
 impl ScriptState {
@@ -144,6 +145,7 @@ pub(super) fn exec_single_stmt(
         vars: Some(&state.vars),
         params: Some(&state.params),
         positional: &state.positional_params,
+        allow_local_file_uris: state.governance.allow_local_file_uris,
     };
     if let Some(res) = execute_ddl_with_bindings(stmt, catalog, storage, bindings)? {
         state.last_result = res;

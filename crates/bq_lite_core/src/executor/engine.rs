@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::ast::Statement;
+use crate::ast::{
+    Expr, Ident, InTarget, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins,
+};
 use crate::catalog::{Catalog, DatasetMeta, JobInfoProvider, TableMeta, TableRef};
-use crate::error::BqResult;
-use crate::parser::{parse_query, parse_script, parse_statement};
+use crate::error::{BqError, BqResult};
+use crate::parser::{parse_expr, parse_query, parse_script, parse_statement};
 use crate::storage::{Row, StorageEngine};
 use crate::types::BqValue;
 
-use super::context::{ExecContext, GovernanceConfig};
-use super::ddl::execute_ddl;
+use super::context::{ExecContext, GovernanceConfig, ScriptBindings};
+use super::ddl::execute_ddl_with_bindings;
 use super::dml::execute_dml;
 use super::query::execute_query;
 use super::result::QueryResult;
@@ -68,6 +71,18 @@ impl Engine {
 
     pub fn set_job_provider(&mut self, provider: Arc<dyn JobInfoProvider>) {
         self.governance.job_provider = Some(provider);
+    }
+
+    /// Controls whether non-`gs://` local file URIs (`file://` or bare paths) are permitted in
+    /// `LOAD DATA`, `CREATE EXTERNAL TABLE`, and `EXPORT DATA`.
+    pub const fn set_allow_local_file_uris(&mut self, allow: bool) {
+        self.governance.allow_local_file_uris = allow;
+    }
+
+    /// Returns whether non-`gs://` local file URIs are currently permitted.
+    #[must_use]
+    pub const fn allow_local_file_uris(&self) -> bool {
+        self.governance.allow_local_file_uris
     }
 
     /// Sets the session default time zone (`@@time_zone`, default `"UTC"`).
@@ -207,22 +222,34 @@ impl Engine {
         let mut ctx = ExecContext::new(&self.catalog, &self.storage);
         ctx.governance = self.governance.clone();
         ctx.ctes.insert("__src".to_owned(), Arc::new(qr.clone()));
-        let cols_sql = if selected_fields.is_empty() {
-            "*".to_owned()
-        } else {
-            selected_fields
-                .iter()
-                .map(|f| format!("`{f}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
+        let table_name = ObjectName {
+            parts: vec![Ident::unquoted("__src")],
         };
-        let where_sql = if row_restriction.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {row_restriction}")
+        let q = build_projected_filtered_query(table_name, selected_fields, row_restriction)?;
+        execute_query(&q, &ctx)
+    }
+
+    /// Projects and filters a catalog table using `GoogleSQL` column names and `WHERE` predicate
+    /// without string-interpolating SQL.
+    pub fn project_and_filter_table(
+        &self,
+        tref: &TableRef,
+        selected_fields: &[String],
+        row_restriction: &str,
+    ) -> BqResult<QueryResult> {
+        let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
+        let canonical = self.catalog.canonical_table_ref(tref);
+        let _ = self.catalog.get_table(&canonical)?;
+        let mut ctx = ExecContext::new(&self.catalog, &self.storage);
+        ctx.governance = self.governance.clone();
+        let table_name = ObjectName {
+            parts: vec![
+                Ident::quoted(&canonical.project),
+                Ident::quoted(&canonical.dataset),
+                Ident::quoted(&canonical.table),
+            ],
         };
-        let sql = format!("SELECT {cols_sql} FROM __src{where_sql}");
-        let q = parse_query(&sql)?;
+        let q = build_projected_filtered_query(table_name, selected_fields, row_restriction)?;
         execute_query(&q, &ctx)
     }
 
@@ -256,7 +283,13 @@ impl Engine {
             ctx.governance = self.governance.clone();
             return execute_query(&q, &ctx);
         }
-        if let Some(res) = execute_ddl(&stmt, &mut self.catalog, &mut self.storage)? {
+        let bindings = ScriptBindings {
+            allow_local_file_uris: self.governance.allow_local_file_uris,
+            ..ScriptBindings::default()
+        };
+        if let Some(res) =
+            execute_ddl_with_bindings(&stmt, &mut self.catalog, &mut self.storage, bindings)?
+        {
             return Ok(res);
         }
         if let Some(res) = execute_dml(&stmt, &self.catalog, &mut self.storage)? {
@@ -278,7 +311,7 @@ impl Engine {
                     &ctx,
                 )?;
                 let BqValue::String(tz_s) = val else {
-                    return Err(crate::error::BqError::query("@@time_zone must be a STRING"));
+                    return Err(BqError::query("@@time_zone must be a STRING"));
                 };
                 self.set_default_time_zone(&tz_s)?;
                 return Ok(QueryResult::empty());
@@ -321,4 +354,193 @@ impl Engine {
         self.clear_temp_objects();
         res
     }
+}
+
+fn build_projected_filtered_query(
+    table_name: ObjectName,
+    selected_fields: &[String],
+    row_restriction: &str,
+) -> BqResult<Query> {
+    let projection = if selected_fields.is_empty() {
+        vec![SelectItem::Wildcard {
+            qualifier: None,
+            except: Vec::new(),
+            replace: Vec::new(),
+        }]
+    } else {
+        let mut items = Vec::with_capacity(selected_fields.len());
+        for field in selected_fields {
+            if field.is_empty() {
+                return Err(BqError::invalid_argument(
+                    "selected_fields entries must be non-empty",
+                ));
+            }
+            items.push(SelectItem::Expr {
+                expr: Box::new(Expr::Ident(Ident::quoted(field))),
+                alias: None,
+            });
+        }
+        items
+    };
+    let where_clause = if row_restriction.trim().is_empty() {
+        None
+    } else {
+        let expr = parse_expr(row_restriction)?;
+        validate_row_restriction_expr(&expr)?;
+        Some(expr)
+    };
+    Ok(Query {
+        with: None,
+        body: SetExpr::Select(Box::new(Select {
+            distinct: false,
+            as_kind: None,
+            projection,
+            from: vec![TableWithJoins {
+                relation: TableFactor::Table {
+                    name: table_name,
+                    alias: None,
+                    system_time: None,
+                    tablesample_percent: None,
+                },
+                joins: Vec::new(),
+            }],
+            where_clause,
+            group_by: None,
+            having: None,
+            qualify: None,
+            window: Vec::new(),
+        })),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        pipe_ops: Vec::new(),
+    })
+}
+
+fn validate_in_target(target: &InTarget) -> BqResult<()> {
+    match target {
+        InTarget::List(items) => {
+            for item in items {
+                validate_row_restriction_expr(item)?;
+            }
+            Ok(())
+        }
+        InTarget::Unnest(e) => validate_row_restriction_expr(e),
+        InTarget::Subquery(_) => Err(BqError::invalid_argument(
+            "Subqueries are not allowed in row_restriction",
+        )),
+    }
+}
+
+fn validate_opt_expr(expr: Option<&Expr>) -> BqResult<()> {
+    expr.map_or(Ok(()), validate_row_restriction_expr)
+}
+
+fn validate_row_restriction_expr(expr: &Expr) -> BqResult<()> {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists(_) | Expr::ArraySubquery(_) => Err(
+            BqError::invalid_argument("Subqueries are not allowed in row_restriction"),
+        ),
+        Expr::Literal(_)
+        | Expr::Ident(_)
+        | Expr::CompoundIdent(_)
+        | Expr::Parameter(_)
+        | Expr::PositionalParam(_)
+        | Expr::SystemVar(_)
+        | Expr::Star
+        | Expr::QualifiedStar(_) => Ok(()),
+        Expr::ExprStar(e)
+        | Expr::Unary { expr: e, .. }
+        | Expr::Is { expr: e, .. }
+        | Expr::FieldAccess { expr: e, .. }
+        | Expr::Interval { value: e, .. }
+        | Expr::Lambda { body: e, .. }
+        | Expr::Grouped(e) => validate_row_restriction_expr(e),
+        Expr::Binary { left, right, .. }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::Subscript {
+            expr: left,
+            index: right,
+            ..
+        }
+        | Expr::RangeLiteral {
+            start: left,
+            end: right,
+            ..
+        } => {
+            validate_row_restriction_expr(left)?;
+            validate_row_restriction_expr(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_row_restriction_expr(expr)?;
+            validate_row_restriction_expr(low)?;
+            validate_row_restriction_expr(high)
+        }
+        Expr::In { expr, target, .. } | Expr::LikeQuantified { expr, target, .. } => {
+            validate_row_restriction_expr(expr)?;
+            validate_in_target(target)
+        }
+        Expr::Cast {
+            expr,
+            format,
+            time_zone,
+            ..
+        } => validate_expr_triple(expr, format.as_deref(), time_zone.as_deref()),
+        Expr::Extract {
+            expr, time_zone, ..
+        } => validate_expr_triple(expr, time_zone.as_deref(), None),
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+        } => validate_case_restriction(operand.as_deref(), whens, else_result.as_deref()),
+        Expr::Function(fc) => fc
+            .args
+            .iter()
+            .try_for_each(|a| validate_row_restriction_expr(&a.expr)),
+        Expr::ArrayLiteral { elements, .. } => {
+            elements.iter().try_for_each(validate_row_restriction_expr)
+        }
+        Expr::StructLiteral { fields, .. } => fields
+            .iter()
+            .try_for_each(|f| validate_row_restriction_expr(&f.expr)),
+        Expr::WithExpr { bindings, body } => validate_with_restriction(bindings, body),
+    }
+}
+
+fn validate_expr_triple(a: &Expr, b: Option<&Expr>, c: Option<&Expr>) -> BqResult<()> {
+    validate_row_restriction_expr(a)?;
+    validate_opt_expr(b)?;
+    validate_opt_expr(c)
+}
+
+fn validate_with_restriction(bindings: &[(Ident, Expr)], body: &Expr) -> BqResult<()> {
+    bindings
+        .iter()
+        .try_for_each(|(_, e)| validate_row_restriction_expr(e))?;
+    validate_row_restriction_expr(body)
+}
+
+fn validate_case_restriction(
+    operand: Option<&Expr>,
+    whens: &[crate::ast::WhenBranch],
+    else_result: Option<&Expr>,
+) -> BqResult<()> {
+    if let Some(op) = operand {
+        validate_row_restriction_expr(op)?;
+    }
+    for w in whens {
+        validate_row_restriction_expr(&w.condition)?;
+        validate_row_restriction_expr(&w.result)?;
+    }
+    if let Some(el) = else_result {
+        validate_row_restriction_expr(el)?;
+    }
+    Ok(())
 }

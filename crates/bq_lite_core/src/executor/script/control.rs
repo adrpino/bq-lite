@@ -14,6 +14,7 @@ use crate::types::BqValue;
 use super::{exec_block, exec_single_stmt, FlowSignal, ScriptState};
 
 const MAX_LOOP_ITERS: usize = 100_000;
+const MAX_SCRIPT_CALL_DEPTH: usize = 64;
 
 pub(super) fn exec_if(
     stmt: &IfStmt,
@@ -198,6 +199,11 @@ pub(super) fn exec_execute_immediate(
     storage: &mut StorageEngine,
     state: &mut ScriptState,
 ) -> BqResult<FlowSignal> {
+    if state.call_depth >= MAX_SCRIPT_CALL_DEPTH {
+        return Err(BqError::semantic(format!(
+            "EXECUTE IMMEDIATE exceeded maximum recursion depth ({MAX_SCRIPT_CALL_DEPTH})"
+        )));
+    }
     let sql_val = eval_in_state(&stmt.sql, catalog, storage, state)?;
     let BqValue::String(sql_str) = sql_val else {
         return Err(BqError::query("EXECUTE IMMEDIATE requires STRING SQL"));
@@ -217,6 +223,7 @@ pub(super) fn exec_execute_immediate(
     let stmts = parse_script(&sql_str)?;
     let prev_params = std::mem::replace(&mut state.params, named);
     let prev_pos = std::mem::replace(&mut state.positional_params, positional);
+    state.call_depth += 1;
     let mut res = Ok(FlowSignal::Normal);
     for s in &stmts {
         res = exec_single_stmt(s, catalog, storage, state);
@@ -224,6 +231,7 @@ pub(super) fn exec_execute_immediate(
             break;
         }
     }
+    state.call_depth -= 1;
     state.params = prev_params;
     state.positional_params = prev_pos;
     let sig = res?;
@@ -248,6 +256,11 @@ pub(super) fn exec_call(
     storage: &mut StorageEngine,
     state: &mut ScriptState,
 ) -> BqResult<FlowSignal> {
+    if state.call_depth >= MAX_SCRIPT_CALL_DEPTH {
+        return Err(BqError::semantic(format!(
+            "CALL exceeded maximum recursion depth ({MAX_SCRIPT_CALL_DEPTH})"
+        )));
+    }
     let tref = catalog.resolve_table_name(&stmt.name)?;
     let proc_def = {
         let ds = catalog.get_dataset(&tref.project, &tref.dataset)?;
@@ -271,7 +284,11 @@ pub(super) fn exec_call(
         )));
     }
 
-    let mut proc_state = ScriptState::default();
+    let mut proc_state = ScriptState {
+        governance: state.governance.clone(),
+        call_depth: state.call_depth + 1,
+        ..ScriptState::default()
+    };
     let mut arg_vals = Vec::with_capacity(stmt.args.len());
     for arg in &stmt.args {
         arg_vals.push(eval_in_state(arg, catalog, storage, state)?);

@@ -548,7 +548,7 @@ fn eval_concrete_table(
     }
 
     let owned_rows: Vec<Vec<BqValue>> = if meta.kind == TableKind::External {
-        crate::executor::ddl::load_external_rows(meta)?.1
+        crate::executor::ddl::load_external_rows(meta, ctx.governance.allow_local_file_uris)?.1
     } else if let Some(st_expr) = system_time {
         let ts = super::joins::eval_system_time(st_expr, ctx)?;
         ctx.storage.read_rows_as_of(tref, ts)?

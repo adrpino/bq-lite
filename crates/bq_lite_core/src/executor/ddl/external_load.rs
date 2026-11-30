@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use chrono::Utc;
 
@@ -12,6 +11,7 @@ use crate::executor::result::QueryResult;
 use crate::io::autodetect::{autodetect_csv_schema, autodetect_ndjson_schema};
 use crate::io::csv_json::{load_csv_with_options, load_ndjson, CsvLoadOptions};
 use crate::io::parquet_codec::load_parquet;
+use crate::io::uri::{default_gcs_base_dir, is_remote_http_uri, resolve_safe_uri_path};
 use crate::storage::StorageEngine;
 use crate::types::BqValue;
 
@@ -36,11 +36,6 @@ fn parse_supported_format(format: &str, kind_label: &str) -> BqResult<SupportedF
     }
 }
 
-fn is_remote_http_uri(uri: &str) -> bool {
-    let lower = uri.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
-}
-
 fn is_non_local_external(format: &str, uris: &[String]) -> bool {
     parse_supported_format(format, "External tables").is_err()
         || uris.iter().any(|u| is_remote_http_uri(u))
@@ -62,17 +57,25 @@ pub(super) fn exec_create_external_table(
             "CREATE EXTERNAL TABLE requires uris option",
         ));
     }
+    let allow_local = bindings.allow_local_file_uris;
+    let gcs_base = default_gcs_base_dir();
     if columns.is_empty() {
         let _ = parse_supported_format(&format, "External tables")?;
         for uri in &uris {
-            let _ = resolve_uri_local(uri)?;
+            let _ = resolve_safe_uri_path(uri, &gcs_base, allow_local)?;
         }
-        let (detected, _) =
-            load_files_with_schema(&uris, &format, &columns, &options, "External tables")?;
+        let (detected, _) = load_files_with_schema(
+            &uris,
+            &format,
+            &columns,
+            &options,
+            "External tables",
+            allow_local,
+        )?;
         columns = detected;
     } else if !is_non_local_external(&format, &uris) {
         for uri in &uris {
-            let _ = resolve_uri_local(uri)?;
+            let _ = resolve_safe_uri_path(uri, &gcs_base, allow_local)?;
         }
     }
     let now = Utc::now();
@@ -101,7 +104,10 @@ pub(super) fn exec_create_external_table(
 
 type LoadedExternalData = (Vec<ColumnSchema>, Vec<Vec<BqValue>>);
 
-pub(in crate::executor) fn load_external_rows(meta: &TableMeta) -> BqResult<LoadedExternalData> {
+pub(in crate::executor) fn load_external_rows(
+    meta: &TableMeta,
+    allow_local_file_uris: bool,
+) -> BqResult<LoadedExternalData> {
     let format = meta.external_format.as_deref().unwrap_or("CSV");
     if !meta.columns.is_empty() && is_non_local_external(format, &meta.external_uris) {
         return Ok((meta.columns.clone(), Vec::new()));
@@ -112,6 +118,7 @@ pub(in crate::executor) fn load_external_rows(meta: &TableMeta) -> BqResult<Load
         &meta.columns,
         &meta.options,
         "External tables",
+        allow_local_file_uris,
     )
 }
 
@@ -140,8 +147,14 @@ pub(super) fn exec_load_data(
         build_columns(&stmt.columns)?
     };
 
-    let (cols, rows) =
-        load_files_with_schema(&uris, &format, &declared_cols, &options, "LOAD DATA jobs")?;
+    let (cols, rows) = load_files_with_schema(
+        &uris,
+        &format,
+        &declared_cols,
+        &options,
+        "LOAD DATA jobs",
+        bindings.allow_local_file_uris,
+    )?;
     if catalog.get_table(&tref).is_err() {
         let now = Utc::now();
         let meta = TableMeta {
@@ -180,6 +193,7 @@ fn load_files_with_schema(
     existing_cols: &[ColumnSchema],
     options: &BTreeMap<String, BqValue>,
     kind_label: &str,
+    allow_local_file_uris: bool,
 ) -> BqResult<LoadedExternalData> {
     let mut cols = existing_cols.to_vec();
     let mut all_rows = Vec::new();
@@ -192,9 +206,10 @@ fn load_files_with_schema(
         .unwrap_or(b',');
 
     let parsed_fmt = parse_supported_format(format, kind_label)?;
+    let gcs_base = default_gcs_base_dir();
 
     for uri in uris {
-        let path = resolve_uri_local(uri)?;
+        let path = resolve_safe_uri_path(uri, &gcs_base, allow_local_file_uris)?;
         let bytes = std::fs::read(&path)
             .map_err(|e| BqError::not_found(format!("Failed to read '{uri}': {e}")))?;
         match parsed_fmt {
@@ -227,26 +242,6 @@ fn load_files_with_schema(
         }
     }
     Ok((cols, all_rows))
-}
-
-fn resolve_uri_local(uri: &str) -> BqResult<PathBuf> {
-    if is_remote_http_uri(uri) {
-        return Err(BqError::unimplemented(format!(
-            "Remote HTTP/HTTPS external URI '{uri}' is not supported locally"
-        )));
-    }
-    let expanded = uri.replace('*', "000000000000");
-    if let Some(rel) = expanded.strip_prefix("gs://") {
-        if rel.contains("..") || rel.is_empty() {
-            return Err(BqError::invalid_argument(format!("Invalid URI: '{uri}'")));
-        }
-        let base = std::env::var("BQ_LITE_GCS_DIR")
-            .map_or_else(|_| std::env::temp_dir().join("bq-lite-gcs"), PathBuf::from);
-        return Ok(base.join(rel));
-    }
-    Ok(PathBuf::from(
-        expanded.strip_prefix("file://").unwrap_or(&expanded),
-    ))
 }
 
 fn extract_opt_string(options: &BTreeMap<String, BqValue>, key: &str) -> Option<String> {

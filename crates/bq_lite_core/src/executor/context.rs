@@ -30,11 +30,23 @@ impl OuterRow<'_> {
 }
 
 /// Borrowed script variables and query parameters passed into DDL/DML execution.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(in crate::executor) struct ScriptBindings<'a> {
     pub vars: Option<&'a BTreeMap<String, BqValue>>,
     pub params: Option<&'a BTreeMap<String, BqValue>>,
     pub positional: &'a [BqValue],
+    pub allow_local_file_uris: bool,
+}
+
+impl Default for ScriptBindings<'_> {
+    fn default() -> Self {
+        Self {
+            vars: None,
+            params: None,
+            positional: &[],
+            allow_local_file_uris: true,
+        }
+    }
 }
 
 /// Session governance and metadata provider configuration shared between [`crate::Engine`] and [`ExecContext`].
@@ -47,6 +59,7 @@ pub(in crate::executor) struct GovernanceConfig {
     pub job_provider: Option<Arc<dyn JobInfoProvider>>,
     pub default_time_zone: String,
     pub default_tz: crate::types::BqTimezone,
+    pub allow_local_file_uris: bool,
 }
 
 impl Default for GovernanceConfig {
@@ -59,6 +72,7 @@ impl Default for GovernanceConfig {
             job_provider: None,
             default_time_zone: "UTC".to_owned(),
             default_tz: crate::types::BqTimezone::Utc,
+            allow_local_file_uris: true,
         }
     }
 }
