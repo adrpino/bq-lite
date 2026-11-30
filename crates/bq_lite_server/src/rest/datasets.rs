@@ -19,6 +19,8 @@ pub(super) struct PaginationParams {
     pub page_token: Option<String>,
     pub start_index: Option<usize>,
     pub filter: Option<String>,
+    #[serde(rename = "formatOptions.useInt64Timestamp")]
+    pub use_int64_timestamp: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

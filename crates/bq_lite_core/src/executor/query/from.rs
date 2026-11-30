@@ -457,6 +457,7 @@ fn build_concrete_schema(meta: &crate::catalog::TableMeta, qual: &str) -> Arc<Ro
             qualifier: qual_arc.clone(),
             name: Arc::from(c.name.as_str()),
             ty: c.ty.clone(),
+            is_range_var: false,
         })
         .collect();
     let pseudo_cols = if meta.partition_by.is_some() {
@@ -465,11 +466,13 @@ fn build_concrete_schema(meta: &crate::catalog::TableMeta, qual: &str) -> Arc<Ro
                 qualifier: qual_arc.clone(),
                 name: Arc::from("_PARTITIONTIME"),
                 ty: BqType::Timestamp,
+                is_range_var: false,
             },
             ColMeta {
                 qualifier: qual_arc,
                 name: Arc::from("_PARTITIONDATE"),
                 ty: BqType::Date,
+                is_range_var: false,
             },
         ]
     } else {

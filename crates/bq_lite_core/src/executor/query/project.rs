@@ -152,6 +152,7 @@ fn project_simple_rows(
                     qualifier: None,
                     name,
                     ty,
+                    is_range_var: false,
                 });
             }
         }

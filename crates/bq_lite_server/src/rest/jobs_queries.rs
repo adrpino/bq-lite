@@ -7,7 +7,9 @@ use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
 use crate::state::{JobRecord, JobStatus, ServerState};
-use crate::wire_json::{bq_error_response, encode_rows, encode_schema};
+use crate::wire_json::{
+    bq_error_response, encode_rows_with_options, encode_schema, WireFormatOptions,
+};
 
 use super::datasets::PaginationParams;
 use super::gcs::{execute_extract_job, execute_uri_load_job};
@@ -27,6 +29,7 @@ pub(super) struct ListJobsQuery {
 pub(super) async fn sync_query(
     State(state): State<ServerState>,
     Path(project_id): Path<String>,
+    Query(pag): Query<PaginationParams>,
     Json(body): Json<JsonValue>,
 ) -> Response {
     let Some(sql) = body.get("query").and_then(JsonValue::as_str) else {
@@ -93,7 +96,14 @@ pub(super) async fn sync_query(
     if mutated {
         state.persist_if_enabled();
     }
-    build_sync_query_response(&state, &project_id, sql, qr, max_results)
+    let fmt_opts = WireFormatOptions {
+        use_int64_timestamp: body
+            .pointer("/formatOptions/useInt64Timestamp")
+            .and_then(JsonValue::as_bool)
+            .or(pag.use_int64_timestamp)
+            .unwrap_or(false),
+    };
+    build_sync_query_response(&state, &project_id, sql, qr, max_results, fmt_opts)
 }
 
 fn build_sync_query_response(
@@ -102,11 +112,16 @@ fn build_sync_query_response(
     sql: &str,
     qr: QueryResult,
     max_results: usize,
+    fmt_opts: WireFormatOptions,
 ) -> Response {
     let job_id = format!("job_{}", uuid::Uuid::new_v4());
     let total_rows = qr.rows.len();
     let page_end = max_results.min(total_rows);
-    let encoded_rows = encode_rows(&qr.columns, qr.rows.get(..page_end).unwrap_or(&[]));
+    let encoded_rows = encode_rows_with_options(
+        &qr.columns,
+        qr.rows.get(..page_end).unwrap_or(&[]),
+        fmt_opts,
+    );
     let schema = encode_schema(&qr.columns);
     let dml_affected = qr.rows_affected;
 
@@ -392,7 +407,14 @@ pub(super) async fn get_query_results(
         .min(total);
     let max_res = pag.max_results.unwrap_or(10_000);
     let end = start.saturating_add(max_res).min(total);
-    let rows = encode_rows(&qr.columns, qr.rows.get(start..end).unwrap_or(&[]));
+    let fmt_opts = WireFormatOptions {
+        use_int64_timestamp: pag.use_int64_timestamp.unwrap_or(false),
+    };
+    let rows = encode_rows_with_options(
+        &qr.columns,
+        qr.rows.get(start..end).unwrap_or(&[]),
+        fmt_opts,
+    );
 
     let mut resp = json!({
         "kind": "bigquery#getQueryResultsResponse",

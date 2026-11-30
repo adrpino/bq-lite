@@ -62,6 +62,7 @@ impl EvalRow {
                 qualifier: b.qualifier,
                 name: b.name,
                 ty: b.ty,
+                is_range_var: false,
             });
             values.push(b.value);
         }
@@ -80,6 +81,7 @@ impl EvalRow {
                 qualifier: b.qualifier,
                 name: b.name,
                 ty: b.ty,
+                is_range_var: false,
             });
             values.push(b.value);
         }
@@ -90,10 +92,24 @@ impl EvalRow {
                 qualifier: b.qualifier,
                 name: b.name,
                 ty: b.ty,
+                is_range_var: false,
             });
             pvalues.push(b.value);
         }
         Self::from_schema_with_pseudo(Arc::new(RowSchema::new(metas, pmetas)), values, pvalues)
+    }
+
+    pub(super) fn mark_unnest_range_var(&mut self, alias: &str, in_pseudo: bool) {
+        let schema = Arc::make_mut(&mut self.schema);
+        let list = if in_pseudo {
+            &mut schema.pseudo_cols
+        } else {
+            &mut schema.cols
+        };
+        if let Some(meta) = list.iter_mut().find(|c| c.name.eq_ignore_ascii_case(alias)) {
+            meta.is_range_var = true;
+            schema.rebuild_indexes();
+        }
     }
 
     #[must_use]
@@ -106,6 +122,7 @@ impl EvalRow {
                 qualifier: qual.clone(),
                 name: Arc::from(c.name.as_str()),
                 ty: c.ty.clone(),
+                is_range_var: false,
             })
             .collect();
         let schema = RowSchema::from_cols(metas);
@@ -184,6 +201,7 @@ impl EvalRow {
             qualifier: binding.qualifier,
             name: binding.name,
             ty: binding.ty,
+            is_range_var: false,
         });
         self.values.push(binding.value);
     }
@@ -210,6 +228,7 @@ impl EvalRow {
                         qualifier: None,
                         name: Arc::clone(name),
                         ty: ty.clone(),
+                        is_range_var: false,
                     });
                     let ext_arc = Arc::new(extended);
                     cached = Some((Arc::clone(&row.schema), ty, Arc::clone(&ext_arc)));
@@ -381,15 +400,22 @@ impl<'a> RowRef<'a> {
             Self::Joined { left, right } => {
                 let l_slot = left.schema.lookup_ident_slot(name)?;
                 let r_slot = right.schema.lookup_ident_slot(name)?;
-                match (l_slot, r_slot) {
-                    (Some(ColSlot::Col(_)), Some(ColSlot::Col(_))) => {
-                        Err(BqError::query(format!("Column name {name} is ambiguous")))
-                    }
-                    (Some(ColSlot::Col(i)), _) => Ok(left.col(i)),
-                    (_, Some(ColSlot::Col(i))) => Ok(right.col(i)),
-                    (Some(slot), _) => Ok(left.slot_to_binding(slot)),
-                    (None, Some(slot)) => Ok(right.slot_to_binding(slot)),
-                    (None, None) => Ok(None),
+                let l_rv = l_slot.is_some_and(|s| left.schema.is_range_var_slot(s));
+                let r_rv = r_slot.is_some_and(|s| right.schema.is_range_var_slot(s));
+                match (l_rv, r_rv) {
+                    (true, true) => Err(BqError::query(format!("Column name {name} is ambiguous"))),
+                    (true, false) => Ok(l_slot.and_then(|s| left.slot_to_binding(s))),
+                    (false, true) => Ok(r_slot.and_then(|s| right.slot_to_binding(s))),
+                    (false, false) => match (l_slot, r_slot) {
+                        (Some(ColSlot::Col(_)), Some(ColSlot::Col(_))) => {
+                            Err(BqError::query(format!("Column name {name} is ambiguous")))
+                        }
+                        (Some(ColSlot::Col(i)), _) => Ok(left.col(i)),
+                        (_, Some(ColSlot::Col(i))) => Ok(right.col(i)),
+                        (Some(slot), _) => Ok(left.slot_to_binding(slot)),
+                        (None, Some(slot)) => Ok(right.slot_to_binding(slot)),
+                        (None, None) => Ok(None),
+                    },
                 }
             }
         }

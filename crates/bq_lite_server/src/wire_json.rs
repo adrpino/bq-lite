@@ -77,9 +77,25 @@ fn encode_field_schema(name: &str, ty: &BqType, nullable: bool) -> JsonValue {
     JsonValue::Object(obj)
 }
 
+/// Wire formatting options matching `BigQuery` REST v2 `DataFormatOptions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WireFormatOptions {
+    pub use_int64_timestamp: bool,
+}
+
 /// Encodes rows into `BigQuery` REST v2 `[{"f": [{"v": ...}, ...]}]` format.
 #[must_use]
 pub fn encode_rows(cols: &[QueryColumn], rows: &[Vec<BqValue>]) -> Vec<JsonValue> {
+    encode_rows_with_options(cols, rows, WireFormatOptions::default())
+}
+
+/// Encodes rows into `BigQuery` REST v2 `[{"f": [{"v": ...}, ...]}]` format honoring `opts`.
+#[must_use]
+pub fn encode_rows_with_options(
+    cols: &[QueryColumn],
+    rows: &[Vec<BqValue>],
+    opts: WireFormatOptions,
+) -> Vec<JsonValue> {
     rows.iter()
         .map(|row| {
             let cells: Vec<JsonValue> = row
@@ -87,7 +103,7 @@ pub fn encode_rows(cols: &[QueryColumn], rows: &[Vec<BqValue>]) -> Vec<JsonValue
                 .enumerate()
                 .map(|(i, val)| {
                     let ty = cols.get(i).map(|c| &c.ty);
-                    json!({ "v": encode_wire_value(val, ty) })
+                    json!({ "v": encode_wire_value_with_options(val, ty, opts) })
                 })
                 .collect();
             json!({ "f": cells })
@@ -98,6 +114,16 @@ pub fn encode_rows(cols: &[QueryColumn], rows: &[Vec<BqValue>]) -> Vec<JsonValue
 /// Encodes a single `BqValue` into its `BigQuery` REST v2 `f`/`v` wire JSON representation.
 #[must_use]
 pub fn encode_wire_value(val: &BqValue, ty: Option<&BqType>) -> JsonValue {
+    encode_wire_value_with_options(val, ty, WireFormatOptions::default())
+}
+
+/// Encodes a single `BqValue` into `BigQuery` REST v2 `f`/`v` wire JSON honoring `opts`.
+#[must_use]
+pub fn encode_wire_value_with_options(
+    val: &BqValue,
+    ty: Option<&BqType>,
+    opts: WireFormatOptions,
+) -> JsonValue {
     match val {
         BqValue::Null => {
             if matches!(ty, Some(BqType::Array(_))) {
@@ -130,6 +156,9 @@ pub fn encode_wire_value(val: &BqValue, ty: Option<&BqType>) -> JsonValue {
         BqValue::Time(t) => json!(t.format("%H:%M:%S%.6f").to_string()),
         BqValue::Timestamp(ts) => {
             let micros = ts.timestamp_micros();
+            if opts.use_int64_timestamp {
+                return json!(micros.to_string());
+            }
             let secs = micros.div_euclid(1_000_000);
             let rem = micros.rem_euclid(1_000_000);
             if rem == 0 {
@@ -142,8 +171,8 @@ pub fn encode_wire_value(val: &BqValue, ty: Option<&BqType>) -> JsonValue {
         BqValue::Interval(iv) => json!(iv.to_string()),
         BqValue::Json(j) => json!(j.to_string()),
         BqValue::Range(r) => json!({
-            "start": r.start.as_ref().map(|v| encode_wire_value(v, None)),
-            "end": r.end.as_ref().map(|v| encode_wire_value(v, None)),
+            "start": r.start.as_ref().map(|v| encode_wire_value_with_options(v, None, opts)),
+            "end": r.end.as_ref().map(|v| encode_wire_value_with_options(v, None, opts)),
         }),
         BqValue::Array(items) => {
             let elem_ty = match ty {
@@ -152,7 +181,7 @@ pub fn encode_wire_value(val: &BqValue, ty: Option<&BqType>) -> JsonValue {
             };
             let arr: Vec<JsonValue> = items
                 .iter()
-                .map(|el| json!({ "v": encode_wire_value(el, elem_ty) }))
+                .map(|el| json!({ "v": encode_wire_value_with_options(el, elem_ty, opts) }))
                 .collect();
             JsonValue::Array(arr)
         }
@@ -166,7 +195,7 @@ pub fn encode_wire_value(val: &BqValue, ty: Option<&BqType>) -> JsonValue {
                 .enumerate()
                 .map(|(i, f)| {
                     let fty = sub_ty.and_then(|s| s.get(i)).map(|sf| &sf.ty);
-                    json!({ "v": encode_wire_value(&f.value, fty) })
+                    json!({ "v": encode_wire_value_with_options(&f.value, fty, opts) })
                 })
                 .collect();
             json!({ "f": cells })

@@ -74,6 +74,7 @@ impl UsingJoinPlan {
                     qualifier: None,
                     name: Arc::clone(&meta.name),
                     ty: meta.ty.clone(),
+                    is_range_var: false,
                 });
                 col_sources.push(ValueSource::CoalesceCol {
                     left: l_idx,
@@ -249,7 +250,9 @@ fn record_using_table_col_plan(
                 .as_deref()
                 .is_some_and(|cq| cq.eq_ignore_ascii_case(q))
             {
-                pseudo_metas.push(col.clone());
+                let mut cloned = col.clone();
+                cloned.is_range_var = false;
+                pseudo_metas.push(cloned);
                 pseudo_sources.push(if is_left {
                     ValueSource::LeftCol(idx)
                 } else {

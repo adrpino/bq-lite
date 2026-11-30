@@ -516,19 +516,21 @@ fn classify_expr_side(expr: &Expr, left_schema: &EvalRow, right_schema: &EvalRow
     match expr {
         Expr::Literal(_) => ExprSide::Neither,
         Expr::Ident(id) => {
-            let in_l = left_schema
-                .resolve_ident(&id.value)
+            let l_slot = left_schema
+                .schema
+                .lookup_ident_slot(&id.value)
                 .ok()
-                .flatten()
-                .is_some();
-            let in_r = right_schema
-                .resolve_ident(&id.value)
+                .flatten();
+            let r_slot = right_schema
+                .schema
+                .lookup_ident_slot(&id.value)
                 .ok()
-                .flatten()
-                .is_some();
-            match (in_l, in_r) {
-                (true, false) => ExprSide::Left,
-                (false, true) => ExprSide::Right,
+                .flatten();
+            let l_rv = l_slot.is_some_and(|s| left_schema.schema.is_range_var_slot(s));
+            let r_rv = r_slot.is_some_and(|s| right_schema.schema.is_range_var_slot(s));
+            match (l_slot.is_some(), r_slot.is_some(), l_rv, r_rv) {
+                (true, false, _, _) | (true, true, true, false) => ExprSide::Left,
+                (false, true, _, _) | (true, true, false, true) => ExprSide::Right,
                 _ => ExprSide::Mixed,
             }
         }

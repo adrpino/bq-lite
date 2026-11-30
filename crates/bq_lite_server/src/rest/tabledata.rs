@@ -7,7 +7,9 @@ use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::{json, Value as JsonValue};
 
 use crate::state::ServerState;
-use crate::wire_json::{bq_error_response, decode_insert_all_value, encode_rows};
+use crate::wire_json::{
+    bq_error_response, decode_insert_all_value, encode_rows_with_options, WireFormatOptions,
+};
 
 use super::datasets::PaginationParams;
 
@@ -68,7 +70,11 @@ pub(super) async fn list_tabledata(
         .min(total);
     let max_res = pag.max_results.unwrap_or(10_000);
     let end = start.saturating_add(max_res).min(total);
-    let page_rows = encode_rows(&cols, all_rows.get(start..end).unwrap_or(&[]));
+    let fmt_opts = WireFormatOptions {
+        use_int64_timestamp: pag.use_int64_timestamp.unwrap_or(false),
+    };
+    let page_rows =
+        encode_rows_with_options(&cols, all_rows.get(start..end).unwrap_or(&[]), fmt_opts);
     let mut out = json!({
         "kind": "bigquery#tableDataList",
         "totalRows": total.to_string(),

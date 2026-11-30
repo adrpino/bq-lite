@@ -30,12 +30,14 @@ pub(super) fn eval_wildcard_tables(
                 qualifier: qual_arc.clone(),
                 name: Arc::from(c.name.as_str()),
                 ty: c.ty.clone(),
+                is_range_var: false,
             })
             .collect();
         metas.push(ColMeta {
             qualifier: qual_arc,
             name: Arc::from("_TABLE_SUFFIX"),
             ty: BqType::String,
+            is_range_var: false,
         });
         let schema = RowSchema::from_cols(metas);
         let (_, rows_iter) = ctx.storage.iter_rows(&concrete_ref);
@@ -85,30 +87,14 @@ pub(super) fn eval_unnest(
         if !matches!(elem_ty, BqType::Struct(_) | BqType::UntypedNull)
             && !items.iter().any(|v| matches!(v, BqValue::Struct(_)))
         {
-            let mut metas = vec![ColMeta {
-                qualifier: qual_arc,
-                name: elem_name,
-                ty: elem_ty.clone(),
-            }];
-            if let Some(offset_name) = offset_arc {
-                metas.push(ColMeta {
-                    qualifier: None,
-                    name: offset_name,
-                    ty: BqType::Int64,
-                });
-            }
-            let has_off = metas.len() == 2;
-            let schema = RowSchema::from_cols(metas);
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.into_iter().enumerate() {
-                let vals = if has_off {
-                    vec![item, BqValue::Int64(i64::try_from(idx).unwrap_or(i64::MAX))]
-                } else {
-                    vec![item]
-                };
-                out.push(EvalRow::from_schema(Arc::clone(&schema), vals));
-            }
-            return Ok(out);
+            return Ok(eval_scalar_unnest_fast(
+                items,
+                qual_arc,
+                elem_name,
+                elem_ty.clone(),
+                offset_arc,
+                alias.is_some(),
+            ));
         }
     }
     let mut out = Vec::with_capacity(items.len());
@@ -136,9 +122,50 @@ pub(super) fn eval_unnest(
                 value: BqValue::Int64(off_val),
             });
         }
-        out.push(EvalRow::with_pseudo(cols, pseudo));
+        let is_struct_elem = !pseudo.is_empty();
+        let mut eval_row = EvalRow::with_pseudo(cols, pseudo);
+        if let Some(a) = alias {
+            eval_row.mark_unnest_range_var(&a.value, is_struct_elem);
+        }
+        out.push(eval_row);
     }
     Ok(out)
+}
+
+fn eval_scalar_unnest_fast(
+    items: Vec<BqValue>,
+    qualifier: Option<Arc<str>>,
+    name: Arc<str>,
+    ty: BqType,
+    offset_name: Option<Arc<str>>,
+    is_range_var: bool,
+) -> Vec<EvalRow> {
+    let mut metas = vec![ColMeta {
+        qualifier,
+        name,
+        ty,
+        is_range_var,
+    }];
+    if let Some(off_name) = offset_name {
+        metas.push(ColMeta {
+            qualifier: None,
+            name: off_name,
+            ty: BqType::Int64,
+            is_range_var: false,
+        });
+    }
+    let has_off = metas.len() == 2;
+    let schema = RowSchema::from_cols(metas);
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let vals = if has_off {
+            vec![item, BqValue::Int64(i64::try_from(idx).unwrap_or(i64::MAX))]
+        } else {
+            vec![item]
+        };
+        out.push(EvalRow::from_schema(Arc::clone(&schema), vals));
+    }
+    out
 }
 
 /// Zero-intermediate fast path for `FROM lhs, UNNEST(lhs.arr) AS alias [WITH OFFSET]`
@@ -180,6 +207,7 @@ pub(super) fn try_eval_unnest_cross_direct(
         qualifier: alias.as_ref().map(|a| Arc::from(a.value.as_str())),
         name: Arc::from(alias.as_ref().map_or("f0_", |a| a.value.as_str())),
         ty: *elem_ty,
+        is_range_var: alias.is_some(),
     }];
     let has_off = with_offset.is_some();
     if let Some(opt_alias) = with_offset {
@@ -187,6 +215,7 @@ pub(super) fn try_eval_unnest_cross_direct(
             qualifier: None,
             name: Arc::from(opt_alias.as_ref().map_or("offset", |a| a.value.as_str())),
             ty: BqType::Int64,
+            is_range_var: false,
         });
     }
     let right_schema = RowSchema::from_cols(right_metas);

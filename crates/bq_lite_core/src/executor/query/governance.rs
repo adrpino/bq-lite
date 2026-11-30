@@ -179,7 +179,12 @@ pub(super) fn unnest_schema_row(
             value: BqValue::Null,
         });
     }
-    EvalRow::with_pseudo(cols, pseudo)
+    let is_struct_elem = !pseudo.is_empty();
+    let mut row = EvalRow::with_pseudo(cols, pseudo);
+    if let Some(a) = alias {
+        row.mark_unnest_range_var(a, is_struct_elem);
+    }
+    row
 }
 
 pub(super) fn derived_query_to_eval_rows(
