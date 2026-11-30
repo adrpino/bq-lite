@@ -105,9 +105,28 @@ pub(super) fn eval_aggregate_call(
         "STDDEV_POP" => eval_stat_agg(call, rows, ctx, true, true),
         "VARIANCE" | "VAR_SAMP" => eval_stat_agg(call, rows, ctx, false, false),
         "VAR_POP" => eval_stat_agg(call, rows, ctx, false, true),
-        "COVAR_POP" => eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::CovarPop),
-        "COVAR_SAMP" => eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::CovarSamp),
-        "CORR" => eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::Corr),
+        "COVAR_POP" => {
+            if call.distinct {
+                return Err(BqError::query(
+                    "DISTINCT is not allowed for function COVAR_POP",
+                ));
+            }
+            eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::CovarPop)
+        }
+        "COVAR_SAMP" => {
+            if call.distinct {
+                return Err(BqError::query(
+                    "DISTINCT is not allowed for function COVAR_SAMP",
+                ));
+            }
+            eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::CovarSamp)
+        }
+        "CORR" => {
+            if call.distinct {
+                return Err(BqError::query("DISTINCT is not allowed for function CORR"));
+            }
+            eval_bivariate_stat_agg(call, rows, ctx, BivariateStatKind::Corr)
+        }
         _ => Err(BqError::unimplemented(format!(
             "Aggregate function '{upper}' is not implemented"
         ))),
@@ -162,6 +181,14 @@ pub(super) fn dedup_values(vals: &mut Vec<BqValue>) -> BqResult<()> {
 }
 
 fn eval_count(call: &FunctionCall, rows: RowSlice<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
+    if call.args.len() != 1 {
+        return Err(BqError::query("COUNT requires exactly 1 argument"));
+    }
+    if call.null_handling.is_some() {
+        return Err(BqError::query(
+            "IGNORE NULLS and RESPECT NULLS are not allowed for aggregate function COUNT",
+        ));
+    }
     let Some(arg) = call.args.first() else {
         return Err(BqError::query("COUNT requires 1 argument"));
     };
@@ -273,6 +300,15 @@ fn filter_rows_by_having(
         if key.is_null() {
             continue;
         }
+        if matches!(
+            key,
+            BqValue::Array(_) | BqValue::Json(_) | BqValue::Geography(_) | BqValue::Struct(_)
+        ) {
+            return Err(BqError::query(format!(
+                "HAVING modifier does not support expressions of type {}",
+                key.infer_type()?
+            )));
+        }
         if matches!(key, BqValue::Float64(f) if f.is_nan()) {
             return Ok(Vec::new());
         }
@@ -310,6 +346,15 @@ fn eval_array_agg(
         .args
         .first()
         .ok_or_else(|| BqError::query("ARRAY_AGG requires 1 argument"))?;
+    let empty_row = EvalRow::default();
+    let sample = rows.first().unwrap_or(&empty_row);
+    if let crate::types::BqType::Array(inner) =
+        super::type_infer::infer_expr_type(&arg.expr, sample, ctx)
+    {
+        return Err(BqError::query(format!(
+            "The argument to ARRAY_AGG must not be an array type but was ARRAY<{inner}>"
+        )));
+    }
     let ignore_nulls = call.null_handling == Some(NullHandling::IgnoreNulls);
     let mut items = Vec::new();
     for row in rows.iter() {

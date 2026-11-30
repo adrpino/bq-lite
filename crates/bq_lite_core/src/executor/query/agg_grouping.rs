@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    Expr, GroupByClause, GroupByItem, Ident, Literal, OrderByExpr, Select, SelectItem,
+    Expr, GroupByClause, GroupByItem, Ident, Literal, OrderByExpr, Select, SelectItem, UnaryOp,
 };
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext};
@@ -93,13 +93,39 @@ pub(super) fn unwrap_grouped(mut expr: &Expr) -> &Expr {
 
 pub(super) type ExpandedGroupBy = (Vec<Vec<Expr>>, Vec<Expr>);
 
+pub(super) struct GroupByResolveCtx<'a> {
+    pub proj_exprs: Vec<Option<Expr>>,
+    pub alias_map: &'a BTreeMap<String, Expr>,
+    pub explicit_aliases: BTreeSet<String>,
+    pub ambiguous_select: BTreeSet<String>,
+    pub schema_row: &'a EvalRow,
+}
+
 pub(super) fn expand_group_by(
     gb: &GroupByClause,
     select: &Select,
     alias_map: &BTreeMap<String, Expr>,
+    ambiguous_select: &BTreeSet<String>,
     schema_row: &EvalRow,
+    ctx: &ExecContext<'_>,
 ) -> BqResult<ExpandedGroupBy> {
-    let proj_exprs = expand_proj_exprs_for_group_by(select, schema_row);
+    let proj_exprs = expand_proj_exprs_for_group_by(select, schema_row, ctx);
+    let explicit_aliases: BTreeSet<String> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { alias: Some(a), .. } => Some(a.value.to_ascii_lowercase()),
+            SelectItem::Expr { alias: None, .. } | SelectItem::Wildcard { .. } => None,
+        })
+        .filter(|k| !ambiguous_select.contains(k))
+        .collect();
+    let gctx = GroupByResolveCtx {
+        proj_exprs,
+        alias_map,
+        explicit_aliases,
+        ambiguous_select: ambiguous_select.clone(),
+        schema_row,
+    };
     let mut direct_select = Vec::new();
     match gb {
         GroupByClause::All => {
@@ -147,13 +173,7 @@ pub(super) fn expand_group_by(
         GroupByClause::Items(items) => {
             let mut acc: Vec<Vec<Expr>> = vec![Vec::new()];
             for item in items {
-                let sets = expand_single_gb_item(
-                    item,
-                    &proj_exprs,
-                    alias_map,
-                    schema_row,
-                    &mut direct_select,
-                )?;
+                let sets = expand_single_gb_item(item, &gctx, &mut direct_select)?;
                 let mut next = Vec::with_capacity(acc.len() * sets.len());
                 for base in &acc {
                     for add in &sets {
@@ -171,29 +191,20 @@ pub(super) fn expand_group_by(
 
 fn expand_single_gb_item(
     item: &GroupByItem,
-    proj_exprs: &[Option<Expr>],
-    alias_map: &BTreeMap<String, Expr>,
-    schema_row: &EvalRow,
+    gctx: &GroupByResolveCtx<'_>,
     direct_select: &mut Vec<Expr>,
 ) -> BqResult<Vec<Vec<Expr>>> {
     match item {
-        GroupByItem::Expr(e) => Ok(vec![vec![resolve_gb_expr(
-            e,
-            proj_exprs,
-            alias_map,
-            schema_row,
-            direct_select,
-        )?]]),
+        GroupByItem::Expr(e) => Ok(vec![vec![resolve_gb_expr(e, gctx, direct_select)?]]),
         GroupByItem::Tuple(exprs) => {
             let resolved = exprs
                 .iter()
-                .map(|e| resolve_gb_expr(e, proj_exprs, alias_map, schema_row, direct_select))
+                .map(|e| resolve_gb_expr(e, gctx, direct_select))
                 .collect::<BqResult<Vec<_>>>()?;
             Ok(vec![resolved])
         }
         GroupByItem::Rollup(groups) => {
-            let resolved_groups =
-                resolve_group_tuples(groups, proj_exprs, alias_map, schema_row, direct_select)?;
+            let resolved_groups = resolve_group_tuples(groups, gctx, direct_select)?;
             let mut sets = Vec::with_capacity(resolved_groups.len() + 1);
             for len in (0..=resolved_groups.len()).rev() {
                 let flat: Vec<Expr> = resolved_groups
@@ -210,8 +221,7 @@ fn expand_single_gb_item(
             if groups.len() > 10 {
                 return Err(BqError::query("CUBE supports at most 10 expressions"));
             }
-            let resolved_groups =
-                resolve_group_tuples(groups, proj_exprs, alias_map, schema_row, direct_select)?;
+            let resolved_groups = resolve_group_tuples(groups, gctx, direct_select)?;
             let count = 1_usize << resolved_groups.len();
             let mut sets = Vec::with_capacity(count);
             for mask in 0..count {
@@ -228,13 +238,7 @@ fn expand_single_gb_item(
         GroupByItem::GroupingSets(items) => {
             let mut out = Vec::new();
             for sub in items {
-                out.extend(expand_single_gb_item(
-                    sub,
-                    proj_exprs,
-                    alias_map,
-                    schema_row,
-                    direct_select,
-                )?);
+                out.extend(expand_single_gb_item(sub, gctx, direct_select)?);
             }
             Ok(out)
         }
@@ -243,16 +247,14 @@ fn expand_single_gb_item(
 
 fn resolve_group_tuples(
     groups: &[Vec<Expr>],
-    proj_exprs: &[Option<Expr>],
-    alias_map: &BTreeMap<String, Expr>,
-    schema_row: &EvalRow,
+    gctx: &GroupByResolveCtx<'_>,
     direct_select: &mut Vec<Expr>,
 ) -> BqResult<Vec<Vec<Expr>>> {
     groups
         .iter()
         .map(|g| {
             g.iter()
-                .map(|e| resolve_gb_expr(e, proj_exprs, alias_map, schema_row, direct_select))
+                .map(|e| resolve_gb_expr(e, gctx, direct_select))
                 .collect::<BqResult<Vec<_>>>()
         })
         .collect()
@@ -260,16 +262,15 @@ fn resolve_group_tuples(
 
 fn resolve_gb_expr(
     expr: &Expr,
-    proj_exprs: &[Option<Expr>],
-    alias_map: &BTreeMap<String, Expr>,
-    schema_row: &EvalRow,
+    gctx: &GroupByResolveCtx<'_>,
     direct_select: &mut Vec<Expr>,
 ) -> BqResult<Expr> {
     let inner = unwrap_grouped(expr);
     if let Expr::Literal(Literal::Int(pos)) = inner {
         let idx = usize::try_from(*pos - 1)
             .map_err(|_| BqError::query(format!("GROUP BY position {pos} is out of range")))?;
-        let target = proj_exprs
+        let target = gctx
+            .proj_exprs
             .get(idx)
             .and_then(|opt| opt.as_ref())
             .ok_or_else(|| BqError::query(format!("GROUP BY position {pos} out of range")))?;
@@ -279,10 +280,28 @@ fn resolve_gb_expr(
         }
         return Ok(resolved);
     }
+    if let Expr::Unary {
+        op: UnaryOp::Minus,
+        expr: lit,
+    } = inner
+    {
+        if let Expr::Literal(Literal::Int(pos)) = lit.as_ref() {
+            return Err(BqError::query(format!(
+                "GROUP BY is out of SELECT column number range: -{pos}"
+            )));
+        }
+    }
     if let Expr::Ident(id) = inner {
-        let unambiguous_in_from = matches!(schema_row.resolve_ident(&id.value), Ok(Some(_)));
-        if !unambiguous_in_from {
-            if let Some(aliased) = alias_map.get(&id.value.to_ascii_lowercase()) {
+        let lower = id.value.to_ascii_lowercase();
+        if gctx.ambiguous_select.contains(&lower) {
+            return Err(BqError::query(format!(
+                "Name {} in GROUP BY clause is ambiguous; it may refer to multiple columns",
+                id.value
+            )));
+        }
+        let unambiguous_in_from = matches!(gctx.schema_row.resolve_ident(&id.value), Ok(Some(_)));
+        if gctx.explicit_aliases.contains(&lower) || !unambiguous_in_from {
+            if let Some(aliased) = gctx.alias_map.get(&lower) {
                 let resolved = unwrap_grouped(aliased).clone();
                 if !direct_select.iter().any(|d| expr_eq_gb(d, &resolved)) {
                     direct_select.push(resolved.clone());
@@ -369,11 +388,31 @@ fn check_subcols_covered(expr: &Expr, keys: &GroupedKeys<'_>, saw_col: &mut bool
 pub(super) fn expand_proj_exprs_for_group_by(
     select: &Select,
     schema_row: &EvalRow,
+    ctx: &ExecContext<'_>,
 ) -> Vec<Option<Expr>> {
     let mut out = Vec::new();
     for item in &select.projection {
         match item {
-            SelectItem::Expr { expr, .. } => out.push(Some((**expr).clone())),
+            SelectItem::Expr { expr, .. } => {
+                if let Expr::ExprStar(inner) = expr.as_ref() {
+                    if let BqType::Struct(fields) =
+                        super::type_infer::infer_expr_type(inner, schema_row, ctx)
+                    {
+                        for sf in fields {
+                            if let Some(fname) = sf.name {
+                                out.push(Some(Expr::FieldAccess {
+                                    expr: inner.clone(),
+                                    field: Ident::unquoted(fname),
+                                }));
+                            } else {
+                                out.push(None);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                out.push(Some((**expr).clone()));
+            }
             SelectItem::Wildcard {
                 qualifier,
                 except,
@@ -442,7 +481,7 @@ fn expand_wildcard_for_group_by(
             if let Some(first) = q.parts.first() {
                 if let Ok(Some(binding)) = schema_row.resolve_ident(&first.value) {
                     if let BqType::Struct(fields) = &binding.ty {
-                        for f in fields {
+                        for (idx, f) in fields.iter().enumerate() {
                             if let Some(ref fname) = f.name {
                                 if !except.iter().any(|e| e.value.eq_ignore_ascii_case(fname)) {
                                     out.push(Some(Expr::CompoundIdent(vec![
@@ -450,6 +489,13 @@ fn expand_wildcard_for_group_by(
                                         Ident::unquoted(fname.clone()),
                                     ])));
                                 }
+                            } else {
+                                let ord = i64::try_from(idx + 1).unwrap_or(1);
+                                out.push(Some(Expr::Subscript {
+                                    expr: Box::new(Expr::Ident(first.clone())),
+                                    index: Box::new(Expr::Literal(Literal::Int(ord))),
+                                    kind: crate::ast::ArrayAccessKind::Ordinal,
+                                }));
                             }
                         }
                         return;

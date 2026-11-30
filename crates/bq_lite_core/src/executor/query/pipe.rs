@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use crate::ast::{Expr, Ident, NamedWindowDef, PipeOp, Query, Select, SelectItem, SetExpr};
+use crate::ast::{
+    Expr, Ident, NamedWindowDef, PipeOp, Query, Select, SelectAsKind, SelectItem, SetExpr,
+};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowBinding};
 use crate::executor::evaluator::{eval_expr, infer_expr_col_name};
@@ -161,7 +163,12 @@ fn apply_single_pipe_op(
 ) -> BqResult<PipeState> {
     match op {
         PipeOp::Where(pred) => pipe_where(state, pred, ctx),
-        PipeOp::Select { items, window } => pipe_select(state, items, window, ctx),
+        PipeOp::Select {
+            distinct,
+            as_kind,
+            items,
+            window,
+        } => pipe_select(state, *distinct, *as_kind, items, window, ctx),
         PipeOp::Extend { items, window } | PipeOp::Window { items, window } => {
             pipe_extend(state, items, window, ctx)
         }
@@ -187,7 +194,7 @@ fn apply_single_pipe_op(
             queries,
         } => pipe_set_op(state, *set_op, *quantifier, correspondence, queries, ctx),
         PipeOp::Pivot { spec, alias } => pipe_pivot(state, spec, alias.as_ref(), ctx),
-        PipeOp::Unpivot { spec, alias } => pipe_unpivot(state, spec, alias.as_ref()),
+        PipeOp::Unpivot { spec, alias } => pipe_unpivot(state, spec, alias.as_ref(), ctx),
         PipeOp::TableSample { amount, is_rows } => pipe_tablesample(state, amount, *is_rows, ctx),
         PipeOp::With(ctes) => pipe_with(state, ctes, ctx),
     }
@@ -248,13 +255,24 @@ fn pipe_where(mut state: PipeState, pred: &Expr, ctx: &ExecContext<'_>) -> BqRes
 
 fn pipe_select(
     state: PipeState,
+    distinct: bool,
+    as_kind: Option<SelectAsKind>,
     items: &[SelectItem],
     window: &[NamedWindowDef],
     ctx: &ExecContext<'_>,
 ) -> BqResult<PipeState> {
+    for item in items {
+        if let SelectItem::Wildcard { replace, .. } = item {
+            if replace.iter().any(|r| expr_has_window(&r.expr)) {
+                return Err(BqError::query(
+                    "Cannot use analytic functions inside SELECT * REPLACE",
+                ));
+            }
+        }
+    }
     let mut dummy_sel = Select {
-        distinct: false,
-        as_kind: None,
+        distinct,
+        as_kind,
         projection: items.to_vec(),
         from: Vec::new(),
         where_clause: None,
@@ -270,7 +288,30 @@ fn pipe_select(
     } else {
         state.rows
     };
-    let out_rows = project_eval_rows(&dummy_sel, &rows_for_proj, ctx)?;
+    let mut out_rows = project_eval_rows(&dummy_sel, &rows_for_proj, ctx)?;
+    if as_kind == Some(SelectAsKind::Struct) {
+        out_rows = out_rows
+            .into_iter()
+            .map(|r| {
+                let sv = r.to_struct_value();
+                let sty = sv.infer_type().unwrap_or(crate::types::BqType::UntypedNull);
+                EvalRow::new(vec![RowBinding {
+                    qualifier: None,
+                    name: Arc::from("f0_"),
+                    ty: sty,
+                    value: sv,
+                }])
+            })
+            .collect();
+    } else if as_kind == Some(SelectAsKind::Value) {
+        for r in &out_rows {
+            if r.values.len() != 1 {
+                return Err(BqError::query(
+                    "SELECT AS VALUE requires exactly 1 expression",
+                ));
+            }
+        }
+    }
     let out_schema = out_rows.first().map_or_else(
         || {
             let cols = infer_select_columns(&dummy_sel, &state.schema, ctx);
@@ -287,10 +328,15 @@ fn pipe_select(
         },
         null_out_eval_row,
     );
-    Ok(PipeState {
+    let next = PipeState {
         rows: out_rows,
         schema: out_schema,
-    })
+    };
+    if distinct {
+        pipe_distinct(next)
+    } else {
+        Ok(next)
+    }
 }
 
 fn pipe_extend(
@@ -353,35 +399,152 @@ fn pipe_extend(
     Ok(state)
 }
 
+fn validate_pipe_target_cols(
+    schema: &EvalRow,
+    names: &[&Ident],
+    op_name: &str,
+) -> BqResult<Vec<usize>> {
+    let mut seen: Vec<&str> = Vec::with_capacity(names.len());
+    let mut positions = Vec::with_capacity(names.len());
+    for col in names {
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(&col.value)) {
+            return Err(BqError::query(format!(
+                "Duplicate column name in pipe {op_name}: {}",
+                col.value
+            )));
+        }
+        seen.push(&col.value);
+        let matches: Vec<usize> = schema
+            .schema
+            .cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.name.eq_ignore_ascii_case(&col.value))
+            .map(|(i, _)| i)
+            .collect();
+        if matches.len() > 1 {
+            return Err(BqError::query(format!(
+                "Column name in pipe {op_name} exists more than once in input table: {}",
+                col.value
+            )));
+        }
+        let Some(&pos) = matches.first() else {
+            let is_alias = schema.schema.cols.iter().any(|c| {
+                c.qualifier
+                    .as_deref()
+                    .is_some_and(|q| q.eq_ignore_ascii_case(&col.value))
+            }) || schema
+                .schema
+                .pseudo_cols
+                .iter()
+                .any(|c| c.is_range_var && c.name.eq_ignore_ascii_case(&col.value));
+            if is_alias {
+                return Err(BqError::query(format!(
+                    "Name in pipe {op_name} is a table alias; {op_name} can only target columns: {}",
+                    col.value
+                )));
+            }
+            return Err(BqError::query(format!(
+                "Column '{}' not found in {op_name}",
+                col.value
+            )));
+        };
+        positions.push(pos);
+    }
+    Ok(positions)
+}
+
+fn snapshot_alias_range_vars(row: &mut EvalRow) {
+    let mut quals: Vec<Arc<str>> = Vec::new();
+    for c in &row.schema.cols {
+        if let Some(ref q) = c.qualifier {
+            if !quals.iter().any(|x| x.eq_ignore_ascii_case(q)) {
+                quals.push(Arc::clone(q));
+            }
+        }
+    }
+    if quals.is_empty() {
+        return;
+    }
+    let mut snapshots = Vec::new();
+    for q in &quals {
+        if row
+            .schema
+            .pseudo_cols
+            .iter()
+            .any(|p| p.is_range_var && p.name.eq_ignore_ascii_case(q))
+        {
+            continue;
+        }
+        let mut sfields = Vec::new();
+        let mut stypes = Vec::new();
+        for c in row.iter_cols() {
+            if c.qualifier.is_some_and(|cq| cq.eq_ignore_ascii_case(q)) {
+                sfields.push(crate::types::BqStructFieldValue {
+                    name: Some(c.name.as_ref().to_owned()),
+                    value: c.value.clone(),
+                });
+                stypes.push(crate::types::StructField::named(
+                    c.name.as_ref(),
+                    c.ty.clone(),
+                ));
+            }
+        }
+        snapshots.push((
+            Arc::clone(q),
+            crate::types::BqType::Struct(stypes),
+            BqValue::Struct(sfields),
+        ));
+    }
+    let rs = Arc::make_mut(&mut row.schema);
+    for col in &mut rs.cols {
+        col.qualifier = None;
+    }
+    for (q, sty, sval) in snapshots {
+        rs.pseudo_cols.push(crate::executor::context::ColMeta {
+            qualifier: None,
+            name: q,
+            ty: sty,
+            is_range_var: true,
+        });
+        row.pseudo_values.push(sval);
+    }
+    rs.rebuild_indexes();
+}
+
 fn pipe_set(
     mut state: PipeState,
     assignments: &[(Ident, Expr)],
     ctx: &ExecContext<'_>,
 ) -> BqResult<PipeState> {
+    let col_refs: Vec<&Ident> = assignments.iter().map(|(c, _)| c).collect();
+    let positions = validate_pipe_target_cols(&state.schema, &col_refs, "SET")?;
     let mut exprs: Vec<Expr> = assignments.iter().map(|(_, e)| e.clone()).collect();
     let has_win = exprs.iter().any(expr_has_window);
     if has_win {
         apply_windows_to_exprs(&mut exprs, &[], &mut state.rows, ctx)?;
     }
     for row in &mut state.rows {
-        for ((col, _), expr) in assignments.iter().zip(exprs.iter()) {
-            let val = eval_expr(expr, row, ctx)?;
-            let ty = val.infer_type()?;
-            let pos = row
-                .schema
-                .cols
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(&col.value))
-                .ok_or_else(|| {
-                    BqError::query(format!("Column '{}' not found in SET", col.value))
-                })?;
-            if let Some(meta) = Arc::make_mut(&mut row.schema).cols.get_mut(pos) {
+        let new_vals: Vec<(usize, BqValue, crate::types::BqType)> = positions
+            .iter()
+            .zip(exprs.iter())
+            .map(|(&pos, expr)| {
+                let val = eval_expr(expr, row, ctx)?;
+                let ty = val.infer_type()?;
+                Ok((pos, val, ty))
+            })
+            .collect::<BqResult<Vec<_>>>()?;
+        snapshot_alias_range_vars(row);
+        let rs = Arc::make_mut(&mut row.schema);
+        for (pos, val, ty) in new_vals {
+            if let Some(meta) = rs.cols.get_mut(pos) {
                 meta.ty = ty;
             }
             if let Some(slot) = row.values.get_mut(pos) {
                 *slot = val;
             }
         }
+        rs.rebuild_indexes();
     }
     if has_win {
         strip_synthetic_win_cols(&mut state.rows);
@@ -473,17 +636,14 @@ fn pipe_drop(mut state: PipeState, drops: &[Ident]) -> BqResult<PipeState> {
 }
 
 fn pipe_rename(mut state: PipeState, pairs: &[(Ident, Ident)]) -> BqResult<PipeState> {
-    let mut targets: Vec<(usize, Arc<str>)> = Vec::with_capacity(pairs.len());
-    for (old, new) in pairs {
-        let pos = state
-            .schema
-            .schema
-            .cols
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(&old.value))
-            .ok_or_else(|| BqError::query(format!("Column '{}' not found in RENAME", old.value)))?;
-        targets.push((pos, Arc::from(new.value.as_str())));
-    }
+    let old_refs: Vec<&Ident> = pairs.iter().map(|(o, _)| o).collect();
+    let positions = validate_pipe_target_cols(&state.schema, &old_refs, "RENAME")?;
+    let targets: Vec<(usize, Arc<str>)> = positions
+        .into_iter()
+        .zip(pairs.iter())
+        .map(|(pos, (_, new))| (pos, Arc::from(new.value.as_str())))
+        .collect();
+    snapshot_alias_range_vars(&mut state.schema);
     let schema_mut = Arc::make_mut(&mut state.schema.schema);
     for (pos, new_name) in &targets {
         if let Some(col) = schema_mut.cols.get_mut(*pos) {
@@ -492,6 +652,7 @@ fn pipe_rename(mut state: PipeState, pairs: &[(Ident, Ident)]) -> BqResult<PipeS
     }
     schema_mut.rebuild_indexes();
     for row in &mut state.rows {
+        snapshot_alias_range_vars(row);
         let rs_mut = Arc::make_mut(&mut row.schema);
         for (pos, new_name) in &targets {
             if let Some(col) = rs_mut.cols.get_mut(*pos) {

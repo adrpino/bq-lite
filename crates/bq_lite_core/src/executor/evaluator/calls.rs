@@ -8,6 +8,38 @@ use crate::types::{BqStructFieldValue, BqType, BqValue};
 use super::lambda::infer_expr_col_name;
 use super::{coerce_to_expr_supertype, eval_expr, eval_expr_ref};
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only literal, parameter, and constant scalar expressions are valid JSON path constants"
+)]
+fn is_constant_json_path_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::PositionalParam(_) => true,
+        Expr::Grouped(inner) | Expr::Cast { expr: inner, .. } => is_constant_json_path_expr(inner),
+        Expr::Binary { left, right, .. } => {
+            is_constant_json_path_expr(left) && is_constant_json_path_expr(right)
+        }
+        Expr::Function(fc) => fc.args.iter().all(|a| is_constant_json_path_expr(&a.expr)),
+        _ => false,
+    }
+}
+
+fn validate_json_extract_path(upper: &str, call: &FunctionCall) -> BqResult<()> {
+    if matches!(
+        upper,
+        "JSON_EXTRACT" | "JSON_EXTRACT_SCALAR" | "JSON_EXTRACT_ARRAY" | "JSON_EXTRACT_STRING_ARRAY"
+    ) {
+        if let Some(path_arg) = call.args.get(1) {
+            if !is_constant_json_path_expr(&path_arg.expr) {
+                return Err(BqError::query(format!(
+                    "Argument 2 to {upper} must be a literal or query parameter"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn eval_function_expr(
     call: &FunctionCall,
     row: RowRef<'_>,
@@ -41,6 +73,7 @@ pub(super) fn eval_function_expr(
             (owned_fn_name.as_str(), owned_upper.as_str())
         }
     };
+    validate_json_extract_path(upper, call)?;
     if matches!(
         upper,
         "ARRAY_TRANSFORM" | "ARRAY_FILTER" | "ARRAY_INCLUDES" | "ARRAY_FIND" | "ARRAY_OFFSET"

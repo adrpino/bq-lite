@@ -95,7 +95,15 @@ pub(super) fn scan_backtick_ident(c: &mut ScanCursor<'_>) -> BqResult<String> {
     let mut out = String::new();
     while let Some(ch) = c.advance() {
         match ch {
-            '`' => return Ok(out),
+            '`' => {
+                if out.is_empty() {
+                    return Err(BqError::syntax(
+                        "Invalid empty identifier",
+                        c.span_from(sp, sl, sc),
+                    ));
+                }
+                return Ok(out);
+            }
             '\\' => out.push(scan_escape_char(c, sp, sl, sc)?),
             other => out.push(other),
         }

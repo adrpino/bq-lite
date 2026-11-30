@@ -137,8 +137,8 @@ fn issue_18_join_using_group_by_wildcards_and_empty_schema() {
 
     let empty_qr = eng
         .query(
-            "WITH a AS (SELECT CAST(NULL AS INT64) AS k WHERE FALSE),
-                  b AS (SELECT CAST(NULL AS INT64) AS k, 'n' AS vb WHERE FALSE)
+            "WITH a AS (SELECT CAST(NULL AS INT64) AS k FROM UNNEST([1]) WHERE FALSE),
+                  b AS (SELECT CAST(NULL AS INT64) AS k, 'n' AS vb FROM UNNEST([1]) WHERE FALSE)
              SELECT b.k, b.vb FROM a LEFT JOIN b USING (k)",
         )
         .unwrap();

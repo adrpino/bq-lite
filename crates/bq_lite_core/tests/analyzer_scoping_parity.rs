@@ -265,3 +265,129 @@ fn like_any_all_some_and_parser_grammar_tightening() {
         );
     }
 }
+
+#[test]
+fn analyzer_burndown_dotstar_windows_pivot_unpivot_and_pipe_scoping() {
+    let mut eng = Engine::new();
+    eng.exec_script(
+        "CREATE SCHEMA ds;
+         CREATE TABLE ds.kv (key INT64, value STRING);
+         INSERT INTO ds.kv VALUES (1, 'a'), (2, 'b');",
+    )
+    .unwrap();
+
+    // Window inside expr.* and implicit field names in grouped STRUCT(...).*
+    let win_star = eng
+        .query(
+            "WITH t AS (SELECT 1 AS k, 'a' AS v)
+             SELECT ANY_VALUE([t]) OVER ()[OFFSET(0)].* FROM t",
+        )
+        .unwrap();
+    assert_eq!(win_star.columns.len(), 2);
+    assert_eq!(win_star.columns[0].name, "k");
+    assert_eq!(win_star.columns[1].name, "v");
+
+    let grp_struct_star = eng
+        .query("SELECT STRUCT(x).* FROM UNNEST([1, 2, 3]) AS x GROUP BY x ORDER BY x")
+        .unwrap();
+    assert_eq!(grp_struct_star.columns[0].name, "x");
+
+    // Correlated array-path UNNEST shadows outer array column
+    let corr = eng
+        .query("SELECT (SELECT SUM(y) FROM t.y GROUP BY t.x) FROM (SELECT 1 AS x, [2, 3] AS y) t")
+        .unwrap();
+    assert_eq!(corr.rows, vec![vec![BqValue::Int64(5)]]);
+
+    // PIVOT with qualified FOR column + UNPIVOT with integer labels
+    let piv = eng
+        .query("SELECT * FROM ds.kv k PIVOT(SUM(k.key) FOR k.key IN (1 AS one, 2 AS two))")
+        .unwrap();
+    assert_eq!(piv.columns.len(), 3);
+
+    let unpiv = eng
+        .query("SELECT * FROM (SELECT 10 AS a, 20 AS b) UNPIVOT(v FOR lbl IN (a AS 1, b AS 2)) ORDER BY lbl")
+        .unwrap();
+    assert_eq!(
+        unpiv.rows,
+        vec![
+            vec![BqValue::Int64(10), BqValue::Int64(1)],
+            vec![BqValue::Int64(20), BqValue::Int64(2)],
+        ]
+    );
+
+    // Pipe SELECT DISTINCT / AS STRUCT and pre-SET/pre-RENAME table alias range-variable preservation
+    let pset = eng
+        .query(
+            "FROM ds.kv AS k |> SET key = 1.5 |> SELECT key, k.key AS orig_key |> ORDER BY orig_key |> LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(pset.columns[0].ty, BqType::Float64);
+    assert_eq!(pset.columns[1].ty, BqType::Int64);
+
+    let pdist = eng
+        .query("SELECT 1 AS x UNION ALL SELECT 1 |> SELECT DISTINCT x")
+        .unwrap();
+    assert_eq!(pdist.rows.len(), 1);
+
+    // Temporal subtraction -> INTERVAL and DATE + INTERVAL -> DATETIME
+    let iv = eng
+        .query("SELECT DATE '2024-05-19' - DATE '2024-05-10', DATE '2024-05-10' + INTERVAL 1 DAY")
+        .unwrap();
+    assert_eq!(iv.columns[0].ty, BqType::Interval);
+    assert_eq!(iv.columns[1].ty, BqType::Datetime);
+}
+
+#[test]
+fn analyzer_burndown_semantic_error_validation() {
+    let mut eng = Engine::new();
+    eng.exec_script(
+        "CREATE SCHEMA ds;
+         CREATE TABLE ds.kv (key INT64, value STRING);
+         INSERT INTO ds.kv VALUES (1, 'a'), (2, 'b');",
+    )
+    .unwrap();
+
+    // Semantic error checks across SELECT, GROUP BY, HAVING, ORDER BY, QUALIFY, WITH, PIVOT, UNPIVOT, JSON, INTERVAL, PIPE
+    for bad in [
+        "SELECT a.*",
+        "SELECT 1 WHERE TRUE",
+        "SELECT SUM(1)",
+        "SELECT 1 ORDER BY 1",
+        "SELECT * FROM ds.kv ORDER BY -1",
+        "SELECT * FROM ds.kv ORDER BY 'foo'",
+        "SELECT key, key FROM ds.kv ORDER BY key",
+        "SELECT key, key FROM ds.kv GROUP BY key",
+        "SELECT SUM(key) AS key FROM ds.kv HAVING SUM(key) > 5",
+        "SELECT DISTINCT key FROM ds.kv ORDER BY value",
+        "SELECT DISTINCT key FROM ds.kv GROUP BY key ORDER BY MAX(key)",
+        "SELECT key FROM ds.kv QUALIFY key > 0",
+        "SELECT ROW_NUMBER() OVER () AS rn FROM ds.kv QUALIFY rn",
+        "SELECT ds.kv FROM ds.kv GROUP BY key",
+        "SELECT COUNT(*, 1) FROM ds.kv",
+        "SELECT COUNT(* IGNORE NULLS) FROM ds.kv",
+        "SELECT ARRAY_AGG(CAST(NULL AS ARRAY<INT64>)) FROM ds.kv",
+        "SELECT value, GROUPING(1) FROM ds.kv GROUP BY ROLLUP(value)",
+        "WITH a AS (SELECT 1), A AS (SELECT 2) SELECT * FROM a",
+        "WITH t AS (SELECT 1 FROM no_such_table) SELECT * FROM ds.kv",
+        "WITH r1 AS (SELECT * FROM r2), r2 AS (SELECT 1) SELECT 2",
+        "WITH r1 AS (SELECT * FROM r1) SELECT 2",
+        "WITH `` AS (SELECT 1) SELECT 2",
+        "SELECT * FROM ds.kv PIVOT(3 FOR key IN (1))",
+        "SELECT * FROM ds.kv PIVOT(SUM(key) FOR key IN (1, 'bad'))",
+        "SELECT * FROM (SELECT 1 AS a, 'x' AS b) UNPIVOT(v FOR k IN (a, b))",
+        "SELECT * FROM (SELECT 1 AS a, 2 AS b) UNPIVOT(v FOR k IN (a, a))",
+        "SELECT JSON '1' = JSON '1'",
+        "SELECT JSON_EXTRACT('{\"a\":1}', p) FROM (SELECT '$.a' AS p)",
+        "SELECT INTERVAL CONCAT('1', '2') MONTH",
+        "SELECT INTERVAL 2-1 YEAR TO MONTH",
+        "SELECT 1 AS x |> AGGREGATE GROUP BY ()",
+        "SELECT 1 AS x |> AGGREGATE GROUP BY 1",
+        "FROM ds.kv |> SET key = 1, KEY = 2",
+        "FROM ds.kv |> RENAME key AS a, KEY AS b",
+    ] {
+        assert!(
+            eng.query(bad).is_err(),
+            "expected semantic/syntax error for: {bad}"
+        );
+    }
+}

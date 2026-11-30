@@ -40,7 +40,12 @@ fn datetime_interval_and_timezone_functions() {
         res.rows[0],
         vec![
             BqValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 2, 15).unwrap()),
-            BqValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 2, 28).unwrap()),
+            BqValue::Datetime(
+                chrono::NaiveDate::from_ymd_opt(2026, 2, 28)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            ),
             BqValue::Int64(31),
             BqValue::Date(chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()),
             BqValue::String("2026/05/09".to_owned()),

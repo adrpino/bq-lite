@@ -1,207 +1,12 @@
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use bq_lite_core::catalog::ColumnSchema;
 use bq_lite_core::{
-    BqBigNumeric, BqError, BqNumeric, BqResult, BqStructFieldValue, BqType, BqValue, QueryColumn,
-    StructField,
+    BqBigNumeric, BqError, BqNumeric, BqRange, BqResult, BqStructFieldValue, BqType, BqValue,
+    RangeElementType, StructField,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use serde_json::{json, Map, Value as JsonValue};
-
-/// Serializes `BqError` using Google Cloud's standard `BigQuery` JSON error envelope.
-pub fn bq_error_response(err: &BqError) -> Response {
-    let status =
-        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = json!({
-        "error": {
-            "code": err.http_status(),
-            "message": err.message,
-            "errors": [{
-                "message": err.message,
-                "domain": "global",
-                "reason": err.api_reason(),
-            }],
-            "status": err.api_status(),
-        }
-    });
-    (status, Json(body)).into_response()
-}
-
-/// Encodes `QueryColumn`s into `BigQuery` REST v2 `TableSchema` JSON (`{"fields": [...]}`).
-#[must_use]
-pub fn encode_schema(cols: &[QueryColumn]) -> JsonValue {
-    let fields: Vec<JsonValue> = cols
-        .iter()
-        .map(|c| encode_field_schema(&c.name, &c.ty, true))
-        .collect();
-    json!({ "fields": fields })
-}
-
-/// Encodes `ColumnSchema`s into `BigQuery` REST v2 `TableSchema` JSON.
-#[must_use]
-pub fn encode_table_schema(cols: &[ColumnSchema]) -> JsonValue {
-    let fields: Vec<JsonValue> = cols
-        .iter()
-        .map(|c| encode_field_schema(&c.name, &c.ty, c.nullable))
-        .collect();
-    json!({ "fields": fields })
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Remaining scalar BqTypes have no nested subfields"
-)]
-fn encode_field_schema(name: &str, ty: &BqType, nullable: bool) -> JsonValue {
-    let (mode, inner_ty) = match ty {
-        BqType::Array(inner) => ("REPEATED", inner.as_ref()),
-        _ => (if nullable { "NULLABLE" } else { "REQUIRED" }, ty),
-    };
-    let mut obj = Map::new();
-    obj.insert("name".to_owned(), json!(name));
-    obj.insert("type".to_owned(), json!(inner_ty.rest_type_name()));
-    obj.insert("mode".to_owned(), json!(mode));
-    if let BqType::Struct(subfields) = inner_ty {
-        let children: Vec<JsonValue> = subfields
-            .iter()
-            .enumerate()
-            .map(|(i, sf)| {
-                let fname = sf.name.clone().unwrap_or_else(|| format!("f{i}_"));
-                encode_field_schema(&fname, &sf.ty, true)
-            })
-            .collect();
-        obj.insert("fields".to_owned(), JsonValue::Array(children));
-    }
-    JsonValue::Object(obj)
-}
-
-/// Wire formatting options matching `BigQuery` REST v2 `DataFormatOptions`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WireFormatOptions {
-    pub use_int64_timestamp: bool,
-}
-
-/// Encodes rows into `BigQuery` REST v2 `[{"f": [{"v": ...}, ...]}]` format.
-#[must_use]
-pub fn encode_rows(cols: &[QueryColumn], rows: &[Vec<BqValue>]) -> Vec<JsonValue> {
-    encode_rows_with_options(cols, rows, WireFormatOptions::default())
-}
-
-/// Encodes rows into `BigQuery` REST v2 `[{"f": [{"v": ...}, ...]}]` format honoring `opts`.
-#[must_use]
-pub fn encode_rows_with_options(
-    cols: &[QueryColumn],
-    rows: &[Vec<BqValue>],
-    opts: WireFormatOptions,
-) -> Vec<JsonValue> {
-    rows.iter()
-        .map(|row| {
-            let cells: Vec<JsonValue> = row
-                .iter()
-                .enumerate()
-                .map(|(i, val)| {
-                    let ty = cols.get(i).map(|c| &c.ty);
-                    json!({ "v": encode_wire_value_with_options(val, ty, opts) })
-                })
-                .collect();
-            json!({ "f": cells })
-        })
-        .collect()
-}
-
-/// Encodes a single `BqValue` into its `BigQuery` REST v2 `f`/`v` wire JSON representation.
-#[must_use]
-pub fn encode_wire_value(val: &BqValue, ty: Option<&BqType>) -> JsonValue {
-    encode_wire_value_with_options(val, ty, WireFormatOptions::default())
-}
-
-/// Encodes a single `BqValue` into `BigQuery` REST v2 `f`/`v` wire JSON honoring `opts`.
-#[must_use]
-pub fn encode_wire_value_with_options(
-    val: &BqValue,
-    ty: Option<&BqType>,
-    opts: WireFormatOptions,
-) -> JsonValue {
-    match val {
-        BqValue::Null => {
-            if matches!(ty, Some(BqType::Array(_))) {
-                JsonValue::Array(Vec::new())
-            } else {
-                JsonValue::Null
-            }
-        }
-        BqValue::Bool(b) => json!(if *b { "true" } else { "false" }),
-        BqValue::Int64(n) => json!(n.to_string()),
-        BqValue::Float64(f) => {
-            if f.is_nan() {
-                json!("NaN")
-            } else if f.is_infinite() {
-                json!(if f.is_sign_positive() {
-                    "Infinity"
-                } else {
-                    "-Infinity"
-                })
-            } else {
-                json!(f.to_string())
-            }
-        }
-        BqValue::Numeric(n) => json!(n.to_string()),
-        BqValue::BigNumeric(bn) => json!(bn.to_string()),
-        BqValue::String(s) | BqValue::Geography(s) => json!(s),
-        BqValue::Bytes(b) => json!(BASE64.encode(b)),
-        BqValue::Date(d) => json!(d.format("%Y-%m-%d").to_string()),
-        BqValue::Datetime(dt) => json!(dt.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()),
-        BqValue::Time(t) => json!(t.format("%H:%M:%S%.6f").to_string()),
-        BqValue::Timestamp(ts) => {
-            let micros = ts.timestamp_micros();
-            if opts.use_int64_timestamp {
-                return json!(micros.to_string());
-            }
-            let secs = micros.div_euclid(1_000_000);
-            let rem = micros.rem_euclid(1_000_000);
-            if rem == 0 {
-                json!(format!("{secs}"))
-            } else {
-                let s = format!("{secs}.{rem:06}");
-                json!(s.trim_end_matches('0'))
-            }
-        }
-        BqValue::Interval(iv) => json!(iv.to_string()),
-        BqValue::Json(j) => json!(j.to_string()),
-        BqValue::Range(r) => json!({
-            "start": r.start.as_ref().map(|v| encode_wire_value_with_options(v, None, opts)),
-            "end": r.end.as_ref().map(|v| encode_wire_value_with_options(v, None, opts)),
-        }),
-        BqValue::Array(items) => {
-            let elem_ty = match ty {
-                Some(BqType::Array(inner)) => Some(inner.as_ref()),
-                _ => None,
-            };
-            let arr: Vec<JsonValue> = items
-                .iter()
-                .map(|el| json!({ "v": encode_wire_value_with_options(el, elem_ty, opts) }))
-                .collect();
-            JsonValue::Array(arr)
-        }
-        BqValue::Struct(fields) => {
-            let sub_ty = match ty {
-                Some(BqType::Struct(sf)) => Some(sf.as_slice()),
-                _ => None,
-            };
-            let cells: Vec<JsonValue> = fields
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let fty = sub_ty.and_then(|s| s.get(i)).map(|sf| &sf.ty);
-                    json!({ "v": encode_wire_value_with_options(&f.value, fty, opts) })
-                })
-                .collect();
-            json!({ "f": cells })
-        }
-    }
-}
+use serde_json::Value as JsonValue;
 
 /// Decodes a `BigQuery` REST v2 `f`/`v` wire JSON value back into a `BqValue`.
 pub fn decode_wire_fv_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
@@ -217,12 +22,8 @@ pub fn decode_wire_fv_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
         BqType::Bool => decode_bool(val),
         BqType::Int64 => decode_int64(val),
         BqType::Float64 => decode_float64(val),
-        BqType::Numeric => decode_str(val, "NUMERIC")?
-            .parse::<BqNumeric>()
-            .map(BqValue::Numeric),
-        BqType::BigNumeric => decode_str(val, "BIGNUMERIC")?
-            .parse::<BqBigNumeric>()
-            .map(|v| BqValue::BigNumeric(Box::new(v))),
+        BqType::Numeric => decode_numeric(val),
+        BqType::BigNumeric => decode_bignumeric(val),
         BqType::String => Ok(BqValue::String(decode_str(val, "STRING")?)),
         BqType::Geography => Ok(BqValue::Geography(decode_str(val, "GEOGRAPHY")?)),
         BqType::Bytes => {
@@ -242,12 +43,15 @@ pub fn decode_wire_fv_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
             let s = decode_str(val, "DATETIME")?;
             NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f")
                 .or_else(|_| NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.f"))
+                .or_else(|_| NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S"))
+                .or_else(|_| NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S"))
                 .map(BqValue::Datetime)
                 .map_err(|_| BqError::invalid_argument(format!("Invalid DATETIME '{s}'")))
         }
         BqType::Time => {
             let s = decode_str(val, "TIME")?;
             NaiveTime::parse_from_str(&s, "%H:%M:%S%.f")
+                .or_else(|_| NaiveTime::parse_from_str(&s, "%H:%M:%S"))
                 .map(BqValue::Time)
                 .map_err(|_| BqError::invalid_argument(format!("Invalid TIME '{s}'")))
         }
@@ -263,8 +67,9 @@ pub fn decode_wire_fv_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
         }
         BqType::Array(inner) => decode_fv_array(val, inner),
         BqType::Struct(fields) => decode_fv_struct(val, fields),
-        BqType::Interval | BqType::Range(_) => Err(BqError::unimplemented(
-            "Wire decode for INTERVAL/RANGE is not implemented",
+        BqType::Range(elem) => decode_range_value(val, *elem),
+        BqType::Interval => Err(BqError::unimplemented(
+            "Wire decode for INTERVAL is not implemented",
         )),
     }
 }
@@ -284,9 +89,6 @@ pub fn decode_insert_all_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue
     }
     match ty {
         BqType::Array(inner) => {
-            if val.is_null() {
-                return Ok(BqValue::Array(Vec::new()));
-            }
             let arr = val.as_array().ok_or_else(|| {
                 BqError::invalid_argument("Expected JSON array for REPEATED column")
             })?;
@@ -323,6 +125,62 @@ pub fn decode_schema_fields(fields_json: &[JsonValue]) -> BqResult<Vec<ColumnSch
     fields_json.iter().map(decode_single_field_schema).collect()
 }
 
+/// Parses a `BigQuery` `RANGE` literal string `"[lower, upper)"` into a `BqValue::Range`.
+pub fn decode_range_str(s: &str, elem: RangeElementType) -> BqResult<BqValue> {
+    let trimmed = s.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or_else(|| {
+            BqError::invalid_argument(format!(
+                "Invalid RANGE literal '{s}': expected '[start, end)'"
+            ))
+        })?;
+    let (raw_start, raw_end) = inner.split_once(',').ok_or_else(|| {
+        BqError::invalid_argument(format!(
+            "Invalid RANGE literal '{s}': missing comma separator"
+        ))
+    })?;
+    let elem_ty = elem.to_bq_type();
+    let start = decode_range_bound_str(raw_start.trim(), &elem_ty)?;
+    let end = decode_range_bound_str(raw_end.trim(), &elem_ty)?;
+    BqRange::new(elem, start, end).map(|r| BqValue::Range(Box::new(r)))
+}
+
+fn decode_range_bound_str(s: &str, elem_ty: &BqType) -> BqResult<Option<BqValue>> {
+    if s.is_empty() || s.eq_ignore_ascii_case("UNBOUNDED") || s.eq_ignore_ascii_case("NULL") {
+        return Ok(None);
+    }
+    decode_wire_fv_value(&JsonValue::String(s.to_owned()), elem_ty).map(Some)
+}
+
+fn decode_range_value(val: &JsonValue, elem: RangeElementType) -> BqResult<BqValue> {
+    if let Some(s) = val.as_str() {
+        return decode_range_str(s, elem);
+    }
+    let obj = val.as_object().ok_or_else(|| {
+        BqError::invalid_argument("Expected RANGE string '[start, end)' or object {start, end}")
+    })?;
+    let elem_ty = elem.to_bq_type();
+    let parse_bound = |key: &str| -> BqResult<Option<BqValue>> {
+        let Some(v) = obj.get(key) else {
+            return Ok(None);
+        };
+        if v.is_null() {
+            return Ok(None);
+        }
+        if let Some(s) = v.as_str() {
+            if s.eq_ignore_ascii_case("UNBOUNDED") || s.eq_ignore_ascii_case("NULL") {
+                return Ok(None);
+            }
+        }
+        decode_wire_fv_value(v, &elem_ty).map(Some)
+    };
+    let start = parse_bound("start")?;
+    let end = parse_bound("end")?;
+    BqRange::new(elem, start, end).map(|r| BqValue::Range(Box::new(r)))
+}
+
 fn decode_single_field_schema(val: &JsonValue) -> BqResult<ColumnSchema> {
     let obj = val
         .as_object()
@@ -354,6 +212,7 @@ fn decode_single_field_schema(val: &JsonValue) -> BqResult<ColumnSchema> {
         "TIMESTAMP" => BqType::Timestamp,
         "JSON" => BqType::Json,
         "GEOGRAPHY" => BqType::Geography,
+        "RANGE" => BqType::Range(parse_range_element_type(obj)?),
         "RECORD" | "STRUCT" => {
             let sub_json = obj
                 .get("fields")
@@ -382,6 +241,24 @@ fn decode_single_field_schema(val: &JsonValue) -> BqResult<ColumnSchema> {
     let mut col = ColumnSchema::new(name, final_ty);
     col.nullable = !mode.eq_ignore_ascii_case("REQUIRED");
     Ok(col)
+}
+
+fn parse_range_element_type(
+    obj: &serde_json::Map<String, JsonValue>,
+) -> BqResult<RangeElementType> {
+    let elem = obj
+        .get("rangeElementType")
+        .and_then(|v| v.get("type"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| BqError::invalid_argument("RANGE field missing 'rangeElementType.type'"))?;
+    match elem.to_ascii_uppercase().as_str() {
+        "DATE" => Ok(RangeElementType::Date),
+        "DATETIME" => Ok(RangeElementType::Datetime),
+        "TIMESTAMP" => Ok(RangeElementType::Timestamp),
+        other => Err(BqError::invalid_argument(format!(
+            "Unsupported RANGE element type '{other}'"
+        ))),
+    }
 }
 
 fn decode_bool(val: &JsonValue) -> BqResult<BqValue> {
@@ -424,6 +301,35 @@ fn decode_float64(val: &JsonValue) -> BqResult<BqValue> {
     Err(BqError::invalid_argument("Expected FLOAT64"))
 }
 
+fn decode_numeric(val: &JsonValue) -> BqResult<BqValue> {
+    if let Some(s) = val.as_str() {
+        return s.parse::<BqNumeric>().map(BqValue::Numeric);
+    }
+    if val.is_number() {
+        return val.to_string().parse::<BqNumeric>().map(BqValue::Numeric);
+    }
+    Err(BqError::invalid_argument(
+        "Expected string or number for NUMERIC",
+    ))
+}
+
+fn decode_bignumeric(val: &JsonValue) -> BqResult<BqValue> {
+    if let Some(s) = val.as_str() {
+        return s
+            .parse::<BqBigNumeric>()
+            .map(|v| BqValue::BigNumeric(Box::new(v)));
+    }
+    if val.is_number() {
+        return val
+            .to_string()
+            .parse::<BqBigNumeric>()
+            .map(|v| BqValue::BigNumeric(Box::new(v)));
+    }
+    Err(BqError::invalid_argument(
+        "Expected string or number for BIGNUMERIC",
+    ))
+}
+
 fn decode_str(val: &JsonValue, label: &str) -> BqResult<String> {
     val.as_str()
         .map(str::to_owned)
@@ -447,13 +353,27 @@ fn decode_timestamp(val: &JsonValue) -> BqResult<BqValue> {
             .ok_or_else(|| BqError::invalid_argument("TIMESTAMP out of range"));
     }
     let s = decode_str(val, "TIMESTAMP")?;
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
+    let trimmed = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(BqValue::Timestamp(dt.with_timezone(&Utc)));
     }
-    let trimmed = s.trim();
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%#z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%#z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return Ok(BqValue::Timestamp(dt.with_timezone(&Utc)));
+        }
+    }
     let no_utc = trimmed
         .strip_suffix(" UTC")
         .or_else(|| trimmed.strip_suffix(" utc"))
+        .or_else(|| trimmed.strip_suffix('Z'))
+        .or_else(|| trimmed.strip_suffix('z'))
         .unwrap_or(trimmed);
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
@@ -467,7 +387,7 @@ fn decode_timestamp(val: &JsonValue) -> BqResult<BqValue> {
             ));
         }
     }
-    let f = s
+    let f = trimmed
         .parse::<f64>()
         .map_err(|_| BqError::invalid_argument(format!("Invalid TIMESTAMP '{s}'")))?;
     #[expect(

@@ -22,8 +22,16 @@ pub(super) fn apply_pivot(
     alias: Option<&str>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<EvalRow>> {
-    let pivot_vals = eval_pivot_values(spec, ctx)?;
-    let group_cols = collect_pivot_group_cols(rows.first().or(schema_row), spec);
+    validate_pivot_aggregates(spec)?;
+    let sample = rows.first().or(schema_row);
+    let for_ty = infer_pivot_for_type(sample, spec, ctx)?;
+    if is_ungroupable_type(&for_ty) {
+        return Err(BqError::query(format!(
+            "Type {for_ty} cannot be used as a FOR expression because it is not groupable"
+        )));
+    }
+    let pivot_vals = eval_pivot_values(spec, &for_ty, ctx)?;
+    let group_cols = collect_pivot_group_cols(sample, spec);
     let mut buckets = bucket_pivot_rows(rows, &group_cols);
     if buckets.is_empty() && group_cols.is_empty() && schema_row.is_some() {
         buckets.push((Vec::new(), Vec::new()));
@@ -42,13 +50,69 @@ pub(super) fn apply_pivot(
     Ok(out)
 }
 
+fn validate_pivot_aggregates(spec: &PivotSpec) -> BqResult<()> {
+    for (agg_expr, _) in &spec.aggregates {
+        let Expr::Function(call) = agg_expr else {
+            return Err(BqError::query(
+                "PIVOT expression must be an aggregate function call",
+            ));
+        };
+        let name = call.name.normalized_parts().join(".");
+        if call.over.is_some() || !super::agg_builtins::is_aggregate_name(&name) {
+            return Err(BqError::query(
+                "PIVOT expression must be an aggregate function call",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn infer_pivot_for_type(
+    sample: Option<&EvalRow>,
+    spec: &PivotSpec,
+    ctx: &ExecContext<'_>,
+) -> BqResult<BqType> {
+    let Some(row) = sample else {
+        return Ok(BqType::UntypedNull);
+    };
+    let inferred = super::type_infer::infer_expr_type(&spec.for_expr, row, ctx);
+    if !matches!(inferred, BqType::UntypedNull) {
+        return Ok(inferred);
+    }
+    let val = eval_expr(&spec.for_expr, row, ctx)?;
+    val.infer_type()
+}
+
+fn is_ungroupable_type(ty: &BqType) -> bool {
+    match ty {
+        BqType::Geography | BqType::Array(_) | BqType::Json => true,
+        BqType::Struct(fields) => fields.iter().any(|f| is_ungroupable_type(&f.ty)),
+        BqType::UntypedNull
+        | BqType::Bool
+        | BqType::Int64
+        | BqType::Float64
+        | BqType::Numeric
+        | BqType::BigNumeric
+        | BqType::String
+        | BqType::Bytes
+        | BqType::Date
+        | BqType::Datetime
+        | BqType::Time
+        | BqType::Timestamp
+        | BqType::Interval
+        | BqType::Range(_) => false,
+    }
+}
+
 fn eval_pivot_values(
     spec: &PivotSpec,
+    for_ty: &BqType,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<(BqValue, String, bool)>> {
     let mut out = Vec::with_capacity(spec.in_values.len());
     for (expr, col_alias) in &spec.in_values {
-        let val = eval_expr(expr, &EvalRow::default(), ctx)?;
+        let raw_val = eval_expr(expr, &EvalRow::default(), ctx)?;
+        let val = coerce_pivot_in_value(raw_val, for_ty)?;
         let has_alias = col_alias.is_some();
         let label = col_alias
             .as_ref()
@@ -56,6 +120,35 @@ fn eval_pivot_values(
         out.push((val, label, has_alias));
     }
     Ok(out)
+}
+
+fn coerce_pivot_in_value(val: BqValue, for_ty: &BqType) -> BqResult<BqValue> {
+    if val.is_null() || matches!(for_ty, BqType::UntypedNull) {
+        return Ok(val);
+    }
+    let val_ty = val.infer_type()?;
+    if val_ty == *for_ty {
+        return Ok(val);
+    }
+    if matches!(val, BqValue::String(_))
+        && matches!(
+            for_ty,
+            BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
+        )
+    {
+        return crate::types::coercion::cast_value(val, for_ty);
+    }
+    let super_ty =
+        crate::types::coercion::common_supertype(&[for_ty.clone(), val_ty]).map_err(|_| {
+            BqError::query(format!(
+                "PIVOT IN list item must be type {for_ty} to match the PIVOT FOR expression"
+            ))
+        })?;
+    if super_ty == *for_ty {
+        crate::types::coercion::cast_value(val, for_ty)
+    } else {
+        Ok(val)
+    }
 }
 
 fn collect_pivot_group_cols(sample: Option<&EvalRow>, spec: &PivotSpec) -> Vec<String> {
@@ -305,26 +398,136 @@ pub(super) fn apply_unpivot(
     rows: Vec<EvalRow>,
     spec: &UnpivotSpec,
     alias: Option<&str>,
+    ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<EvalRow>> {
     let mut unpivoted_names: BTreeSet<String> = BTreeSet::new();
     for (cols, _) in &spec.in_cols {
-        for c in cols {
-            unpivoted_names.insert(c.value.to_ascii_lowercase());
+        if cols.len() != spec.value_cols.len() {
+            return Err(BqError::query("UNPIVOT IN column count mismatch"));
         }
+        for c in cols {
+            if !unpivoted_names.insert(c.value.to_ascii_lowercase()) {
+                return Err(BqError::query(
+                    "Column names in UNPIVOT IN clause cannot be repeated",
+                ));
+            }
+        }
+    }
+    let label_vals = eval_unpivot_labels(spec, ctx)?;
+    if let Some(sample) = rows.first() {
+        validate_unpivot_column_types(sample, spec)?;
     }
 
     let mut out = Vec::new();
     for row in rows {
         let base_cols = base_unpivot_cols(&row, &unpivoted_names, alias);
-        for (src_cols, label_expr) in &spec.in_cols {
-            if let Some(unpivoted) =
-                build_unpivot_row(&row, &base_cols, src_cols, label_expr.as_ref(), spec, alias)?
-            {
+        for ((src_cols, _), (label_val, label_ty)) in spec.in_cols.iter().zip(&label_vals) {
+            if let Some(unpivoted) = build_unpivot_row(
+                &row,
+                &base_cols,
+                src_cols,
+                (label_val, label_ty),
+                spec,
+                alias,
+            )? {
                 out.push(unpivoted);
             }
         }
     }
     Ok(out)
+}
+
+fn eval_unpivot_labels(
+    spec: &UnpivotSpec,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<(BqValue, BqType)>> {
+    let mut raw = Vec::with_capacity(spec.in_cols.len());
+    let mut common_ty = BqType::UntypedNull;
+    for (src_cols, label_expr) in &spec.in_cols {
+        let val = match label_expr {
+            Some(expr) => eval_expr(expr, &EvalRow::default(), ctx)?,
+            None => BqValue::String(
+                src_cols
+                    .iter()
+                    .map(|c| c.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join("_"),
+            ),
+        };
+        let vty = val.infer_type()?;
+        if !matches!(vty, BqType::UntypedNull) {
+            common_ty = if matches!(common_ty, BqType::UntypedNull) {
+                vty
+            } else {
+                crate::types::coercion::common_supertype(&[common_ty, vty])?
+            };
+        }
+        raw.push(val);
+    }
+    let final_ty = if matches!(common_ty, BqType::UntypedNull) {
+        BqType::String
+    } else {
+        common_ty
+    };
+    raw.into_iter()
+        .map(|v| {
+            let coerced = if v.is_null() {
+                v
+            } else {
+                crate::types::coercion::cast_value(v, &final_ty)?
+            };
+            Ok((coerced, final_ty.clone()))
+        })
+        .collect()
+}
+
+fn validate_unpivot_column_types(sample: &EvalRow, spec: &UnpivotSpec) -> BqResult<()> {
+    for pos in 0..spec.value_cols.len() {
+        let mut expected_ty: Option<BqType> = None;
+        for (src_cols, _) in &spec.in_cols {
+            let Some(col_ident) = src_cols.get(pos) else {
+                continue;
+            };
+            let b = sample.resolve_ident(&col_ident.value)?.ok_or_else(|| {
+                BqError::query(format!("Column '{}' not found in UNPIVOT", col_ident.value))
+            })?;
+            let ty = b.ty.clone();
+            if matches!(ty, BqType::UntypedNull) {
+                continue;
+            }
+            if let Some(ref prev) = expected_ty {
+                if !unpivot_types_compatible(prev, &ty) {
+                    return Err(BqError::query(format!(
+                        "The datatype of column '{}' ({ty}) does not match other datatypes ({prev}) in the IN clause",
+                        col_ident.value
+                    )));
+                }
+            } else {
+                expected_ty = Some(ty);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpivot_types_compatible(a: &BqType, b: &BqType) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (BqType::Struct(fa), BqType::Struct(fb)) => {
+            fa.len() == fb.len()
+                && fa.iter().zip(fb.iter()).all(|(x, y)| {
+                    let names_ok = match (&x.name, &y.name) {
+                        (Some(na), Some(nb)) => na.eq_ignore_ascii_case(nb),
+                        _ => true,
+                    };
+                    names_ok && unpivot_types_compatible(&x.ty, &y.ty)
+                })
+        }
+        (BqType::Array(ea), BqType::Array(eb)) => unpivot_types_compatible(ea, eb),
+        _ => crate::types::coercion::common_supertype(&[a.clone(), b.clone()]).is_ok(),
+    }
 }
 
 fn base_unpivot_cols(
@@ -348,10 +551,11 @@ fn build_unpivot_row(
     row: &EvalRow,
     base_cols: &[RowBinding],
     src_cols: &[crate::ast::Ident],
-    label_expr: Option<&Expr>,
+    label: (&BqValue, &BqType),
     spec: &UnpivotSpec,
     alias: Option<&str>,
 ) -> BqResult<Option<EvalRow>> {
+    let (label_val, label_ty) = label;
     if src_cols.len() != spec.value_cols.len() {
         return Err(BqError::query("UNPIVOT IN column count mismatch"));
     }
@@ -375,20 +579,11 @@ fn build_unpivot_row(
             value: src_binding.value.clone(),
         });
     }
-    let label = match label_expr {
-        Some(Expr::Literal(crate::ast::Literal::String(s))) => s.clone(),
-        Some(_) => return Err(BqError::query("UNPIVOT AS alias must be a string literal")),
-        None => src_cols
-            .iter()
-            .map(|c| c.value.as_str())
-            .collect::<Vec<_>>()
-            .join("_"),
-    };
     new_cols.push(RowBinding {
         qualifier: qual_arc,
         name: std::sync::Arc::from(spec.name_col.value.as_str()),
-        ty: BqType::String,
-        value: BqValue::String(label),
+        ty: label_ty.clone(),
+        value: label_val.clone(),
     });
     Ok(Some(EvalRow::new(new_cols)))
 }

@@ -19,14 +19,37 @@ pub(super) struct PaginationParams {
     pub page_token: Option<String>,
     pub start_index: Option<usize>,
     pub filter: Option<String>,
-    #[serde(rename = "formatOptions.useInt64Timestamp")]
+    #[serde(
+        default,
+        rename = "formatOptions.useInt64Timestamp",
+        deserialize_with = "deserialize_lenient_opt_bool"
+    )]
     pub use_int64_timestamp: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct DeleteDatasetQuery {
-    #[serde(rename = "deleteContents")]
+    #[serde(
+        default,
+        rename = "deleteContents",
+        deserialize_with = "deserialize_lenient_opt_bool"
+    )]
     pub delete_contents: Option<bool>,
+}
+
+fn deserialize_lenient_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt.as_deref() {
+        None | Some("") => Ok(None),
+        Some(s) if s.eq_ignore_ascii_case("true") || s == "1" => Ok(Some(true)),
+        Some(s) if s.eq_ignore_ascii_case("false") || s == "0" => Ok(Some(false)),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid boolean query parameter '{other}'"
+        ))),
+    }
 }
 
 pub(super) async fn list_projects(State(state): State<ServerState>) -> Response {

@@ -221,6 +221,7 @@ fn eval_binary_expr(
             | crate::ast::BinaryOp::Lte
             | crate::ast::BinaryOp::Gt
             | crate::ast::BinaryOp::Gte
+            | crate::ast::BinaryOp::Sub
     ) {
         let is_lit_str = |e: &Expr| matches!(e, Expr::Literal(crate::ast::Literal::String(_)));
         let is_temporal = |v: &BqValue| {
@@ -277,13 +278,25 @@ fn eval_interval_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
+    let is_str_literal = matches!(value, Expr::Literal(crate::ast::Literal::String(_)))
+        || matches!(value, Expr::Ident(id) if ctx.catalog.get_constant(&id.value).is_some());
     let val = eval_expr_ref(value, row, ctx)?;
     if val.is_null() {
         return Ok(BqValue::Null);
     }
     if let BqValue::String(s) = val {
+        if !is_str_literal {
+            return Err(BqError::query(
+                "Invalid interval literal. Expected INTERVAL keyword to be followed by string literal or integer expression",
+            ));
+        }
         let iv = crate::executor::scalar::parse_compound_interval(&s, unit, end_unit)?;
         return Ok(BqValue::Interval(iv));
+    }
+    if end_unit.is_some() {
+        return Err(BqError::query(
+            "The INTERVAL keyword followed by an integer expression can only specify a single datetime part",
+        ));
     }
     let BqValue::Int64(n) = val else {
         return Err(BqError::query("INTERVAL quantity must be INT64 or STRING"));

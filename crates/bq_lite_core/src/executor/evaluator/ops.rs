@@ -182,7 +182,14 @@ fn eval_arith(op: BinaryOp, left: BqValue, right: BqValue) -> BqResult<BqValue> 
     if op == BinaryOp::Div {
         return eval_div(left, right);
     }
-    if matches!(left, BqValue::Interval(_)) || matches!(right, BqValue::Interval(_)) {
+    if matches!(left, BqValue::Interval(_))
+        || matches!(right, BqValue::Interval(_))
+        || (op == BinaryOp::Sub
+            && matches!(
+                left,
+                BqValue::Date(_) | BqValue::Datetime(_) | BqValue::Time(_) | BqValue::Timestamp(_)
+            ))
+    {
         return crate::executor::scalar::eval_temporal_interval_arith(op, &left, &right);
     }
     let supertype = common_supertype(&[left.infer_type()?, right.infer_type()?]);
@@ -330,6 +337,11 @@ fn eval_bitwise(op: BinaryOp, left: BqValue, right: BqValue) -> BqResult<BqValue
 }
 
 fn eval_cmp(op: BinaryOp, left: &BqValue, right: &BqValue) -> BqResult<BqValue> {
+    if matches!(left, BqValue::Json(_)) || matches!(right, BqValue::Json(_)) {
+        return Err(BqError::query(
+            "Equality is not defined for arguments of type JSON",
+        ));
+    }
     if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
         return Ok(sql_values_equal(left, right)?.map_or(BqValue::Null, |eq| {
             BqValue::Bool(if op == BinaryOp::Eq { eq } else { !eq })

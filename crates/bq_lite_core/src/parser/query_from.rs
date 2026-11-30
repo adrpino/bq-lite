@@ -369,7 +369,7 @@ pub(super) fn parse_pivot_spec(p: &mut Parser) -> BqResult<PivotSpec> {
         Ok((expr, alias))
     })?;
     p.expect_kw("FOR")?;
-    let for_expr = super::expr_primary::parse_primary(p)?;
+    let for_expr = super::expr_postfix::parse_postfix(p)?;
     p.expect_kw("IN")?;
     p.expect(&TokenKind::LParen, "'('")?;
     let in_values = p.parse_comma_list(|p| {

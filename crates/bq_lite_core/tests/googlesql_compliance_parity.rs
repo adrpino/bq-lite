@@ -298,7 +298,7 @@ fn grouping_sets_recursive_depth_pivot_constants_and_pk_dml_parity() {
     e.exec("CREATE TEMP CONSTANT C10 = 10").unwrap();
     let piv = e
         .query(
-            "SELECT _10 FROM (SELECT 10 AS k, 5 AS v WHERE FALSE)
+            "SELECT _10 FROM (SELECT 10 AS k, 5 AS v FROM UNNEST([1]) WHERE FALSE)
              PIVOT(ANY_VALUE(v) FOR (k) IN (C10))",
         )
         .unwrap();
@@ -504,9 +504,13 @@ fn compliance_batch_numeric_overflow_stats_and_trig_parity() {
     assert!(e
         .query("SELECT SUM(x) FROM (SELECT 1.1e308 AS x UNION ALL SELECT 1.2e308)")
         .is_err());
-    assert!(e.query("SELECT STRING_AGG('a', NULL)").is_err());
+    assert!(e
+        .query("SELECT STRING_AGG('a', NULL) FROM UNNEST([1])")
+        .is_err());
     assert_eq!(
-        e.query("SELECT SAFE.STRING_AGG('a', NULL)").unwrap().rows[0][0],
+        e.query("SELECT SAFE.STRING_AGG('a', NULL) FROM UNNEST([1])")
+            .unwrap()
+            .rows[0][0],
         BqValue::Null
     );
     let avg_big = e

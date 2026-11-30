@@ -320,8 +320,8 @@
     "skipped": 1
   },
   "pipe_pivot.test": {
-    "passed": 11,
-    "failed": 1,
+    "passed": 12,
+    "failed": 0,
     "skipped": 0
   },
   "pipe_query.test": {

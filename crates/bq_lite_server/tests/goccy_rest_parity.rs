@@ -23,7 +23,7 @@ async fn rest_query_parameters_numeric_array_struct_and_dml() {
     let q_resp: JsonValue = client
         .post(format!("{base}/bigquery/v2/projects/test-proj/queries"))
         .json(&json!({
-            "query": "SELECT @num + NUMERIC '1.5' AS total, ARRAY_LENGTH(@ids) AS cnt, @st.label AS lbl WHERE 2 IN UNNEST(@ids)",
+            "query": "SELECT @num + NUMERIC '1.5' AS total, ARRAY_LENGTH(@ids) AS cnt, @st.label AS lbl FROM UNNEST([1]) WHERE 2 IN UNNEST(@ids)",
             "useLegacySql": false,
             "queryParameters": [
                 {

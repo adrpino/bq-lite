@@ -46,7 +46,7 @@ fn milestone_k_zero_row_type_inference_and_grouped_eval() {
              UNION ALL \
              SELECT 1, 1.0, TRUE, 1.0, '1', [1], STRUCT(1, 'z'), 1, 1, 2024, INTERVAL 1 DAY, \
                     RANGE<DATE> '[2024-01-01, 2024-02-01)', 1, 1, [1], 1, [1] \
-             WHERE FALSE",
+             FROM UNNEST([1]) WHERE FALSE",
         )
         .unwrap();
     assert_eq!(zero_qr.rows.len(), 0);

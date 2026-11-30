@@ -36,7 +36,9 @@ pub(super) fn expr_has_window(expr: &Expr) -> bool {
         | Expr::Grouped(inner)
         | Expr::Cast { expr: inner, .. }
         | Expr::Is { expr: inner, .. }
-        | Expr::FieldAccess { expr: inner, .. } => expr_has_window(inner),
+        | Expr::FieldAccess { expr: inner, .. }
+        | Expr::ExprStar(inner)
+        | Expr::Extract { expr: inner, .. } => expr_has_window(inner),
         Expr::Case {
             operand,
             whens,
@@ -51,6 +53,29 @@ pub(super) fn expr_has_window(expr: &Expr) -> bool {
         Expr::Between {
             expr: e, low, high, ..
         } => expr_has_window(e) || expr_has_window(low) || expr_has_window(high),
+        Expr::Like {
+            expr: e, pattern, ..
+        } => expr_has_window(e) || expr_has_window(pattern),
+        Expr::LikeQuantified {
+            expr: e, target, ..
+        }
+        | Expr::In {
+            expr: e, target, ..
+        } => {
+            expr_has_window(e)
+                || match target {
+                    crate::ast::InTarget::List(list) => list.iter().any(expr_has_window),
+                    crate::ast::InTarget::Unnest(u) => expr_has_window(u),
+                    crate::ast::InTarget::Subquery(_) => false,
+                }
+        }
+        Expr::ArrayLiteral { elements, .. } => elements.iter().any(expr_has_window),
+        Expr::StructLiteral { fields, .. } => fields.iter().any(|f| expr_has_window(&f.expr)),
+        Expr::Subscript { expr: e, index, .. } => expr_has_window(e) || expr_has_window(index),
+        Expr::WithExpr { bindings, body } => {
+            bindings.iter().any(|(_, e)| expr_has_window(e)) || expr_has_window(body)
+        }
+        Expr::RangeLiteral { start, end, .. } => expr_has_window(start) || expr_has_window(end),
         Expr::Literal(_)
         | Expr::Ident(_)
         | Expr::CompoundIdent(_)
@@ -59,18 +84,8 @@ pub(super) fn expr_has_window(expr: &Expr) -> bool {
         | Expr::SystemVar(_)
         | Expr::Star
         | Expr::QualifiedStar(_)
-        | Expr::ExprStar(_)
-        | Expr::WithExpr { .. }
-        | Expr::Like { .. }
-        | Expr::LikeQuantified { .. }
-        | Expr::In { .. }
-        | Expr::ArrayLiteral { .. }
         | Expr::ArraySubquery(_)
-        | Expr::StructLiteral { .. }
-        | Expr::Subscript { .. }
-        | Expr::Extract { .. }
         | Expr::Interval { .. }
-        | Expr::RangeLiteral { .. }
         | Expr::Lambda { .. }
         | Expr::Exists(_)
         | Expr::Subquery(_) => false,
@@ -152,7 +167,7 @@ pub(super) fn execute_grouped_with_windows(
     }
 
     for (win_idx, call) in calls.iter().enumerate() {
-        let vals = eval_grouped_window_call(call, &buckets, &select.window, ctx)?;
+        let vals = eval_grouped_window_call(call, &buckets, &select.window, &alias_map, ctx)?;
         let ident = Expr::Ident(crate::ast::Ident::unquoted(format!("__win_{win_idx}")));
         for (bucket, val) in buckets.iter_mut().zip(vals) {
             bucket.active_keys.push((ident.clone(), val));
@@ -212,10 +227,8 @@ fn filter_grouped_qualify(
             direct_select: &bucket.direct_select_keys,
             select_aliases: Some(alias_map),
         };
-        if matches!(
-            eval_grouped_expr(qualify, bucket.rows.as_slice(), &keys, ctx)?,
-            BqValue::Bool(true)
-        ) {
+        let qval = eval_grouped_expr(qualify, bucket.rows.as_slice(), &keys, ctx)?;
+        if super::exec_util::expect_bool_predicate(&qval, "QUALIFY")? {
             out_proj.push(proj_row);
             out_src.push(src_row.clone());
         }
@@ -227,6 +240,7 @@ fn eval_grouped_window_call(
     call: &FunctionCall,
     buckets: &[super::agg::GroupedBucket<'_>],
     named_windows: &[NamedWindowDef],
+    alias_map: &std::collections::BTreeMap<String, Expr>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<BqValue>> {
     let raw_spec = call
@@ -244,10 +258,12 @@ fn eval_grouped_window_call(
         let col_arc: std::sync::Arc<str> = std::sync::Arc::from(col_name.as_str());
         let mut vals = Vec::with_capacity(buckets.len());
         for bucket in buckets {
+            let mut keys = bucket.keys();
+            keys.select_aliases = Some(alias_map);
             vals.push(eval_grouped_expr(
                 &arg.expr,
                 bucket.rows.as_slice(),
-                &bucket.keys(),
+                &keys,
                 ctx,
             )?);
         }
@@ -255,10 +271,16 @@ fn eval_grouped_window_call(
         arg.expr = Expr::Ident(crate::ast::Ident::unquoted(col_name));
     }
     let mut syn_spec = spec.clone();
-    syn_spec.partition_by =
-        rewrite_spec_exprs(&spec.partition_by, buckets, &mut syn_rows, "p", ctx)?;
+    syn_spec.partition_by = rewrite_spec_exprs(
+        &spec.partition_by,
+        buckets,
+        &mut syn_rows,
+        "p",
+        alias_map,
+        ctx,
+    )?;
     let ob_exprs: Vec<Expr> = spec.order_by.iter().map(|o| o.expr.clone()).collect();
-    let rewritten_ob = rewrite_spec_exprs(&ob_exprs, buckets, &mut syn_rows, "o", ctx)?;
+    let rewritten_ob = rewrite_spec_exprs(&ob_exprs, buckets, &mut syn_rows, "o", alias_map, ctx)?;
     for (ob, new_e) in syn_spec.order_by.iter_mut().zip(rewritten_ob) {
         ob.expr = new_e;
     }
@@ -271,6 +293,7 @@ fn rewrite_spec_exprs(
     buckets: &[super::agg::GroupedBucket<'_>],
     syn_rows: &mut [EvalRow],
     prefix: &str,
+    alias_map: &std::collections::BTreeMap<String, Expr>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<Expr>> {
     let mut out = Vec::with_capacity(exprs.len());
@@ -279,12 +302,9 @@ fn rewrite_spec_exprs(
         let col_arc: std::sync::Arc<str> = std::sync::Arc::from(col_name.as_str());
         let mut vals = Vec::with_capacity(buckets.len());
         for bucket in buckets {
-            vals.push(eval_grouped_expr(
-                expr,
-                bucket.rows.as_slice(),
-                &bucket.keys(),
-                ctx,
-            )?);
+            let mut keys = bucket.keys();
+            keys.select_aliases = Some(alias_map);
+            vals.push(eval_grouped_expr(expr, bucket.rows.as_slice(), &keys, ctx)?);
         }
         EvalRow::append_column_batch(syn_rows, &col_arc, vals)?;
         out.push(Expr::Ident(crate::ast::Ident::unquoted(col_name)));
@@ -337,6 +357,17 @@ fn rewrite_expr_windows(expr: &mut Expr, calls: &mut Vec<FunctionCall>) {
             rewrite_expr_windows(low, calls);
             rewrite_expr_windows(high, calls);
         }
+        Expr::ExprStar(inner) | Expr::Extract { expr: inner, .. } => {
+            rewrite_expr_windows(inner, calls);
+        }
+        Expr::Like { .. }
+        | Expr::LikeQuantified { .. }
+        | Expr::In { .. }
+        | Expr::ArrayLiteral { .. }
+        | Expr::StructLiteral { .. }
+        | Expr::Subscript { .. }
+        | Expr::WithExpr { .. }
+        | Expr::RangeLiteral { .. } => rewrite_compound_windows(expr, calls),
         Expr::Literal(_)
         | Expr::Ident(_)
         | Expr::CompoundIdent(_)
@@ -345,21 +376,68 @@ fn rewrite_expr_windows(expr: &mut Expr, calls: &mut Vec<FunctionCall>) {
         | Expr::SystemVar(_)
         | Expr::Star
         | Expr::QualifiedStar(_)
-        | Expr::ExprStar(_)
-        | Expr::WithExpr { .. }
-        | Expr::Like { .. }
-        | Expr::LikeQuantified { .. }
-        | Expr::In { .. }
-        | Expr::ArrayLiteral { .. }
         | Expr::ArraySubquery(_)
-        | Expr::StructLiteral { .. }
-        | Expr::Subscript { .. }
-        | Expr::Extract { .. }
         | Expr::Interval { .. }
-        | Expr::RangeLiteral { .. }
         | Expr::Lambda { .. }
         | Expr::Exists(_)
         | Expr::Subquery(_) => {}
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Helper only handles compound expression variants dispatched from rewrite_expr_windows"
+)]
+fn rewrite_compound_windows(expr: &mut Expr, calls: &mut Vec<FunctionCall>) {
+    match expr {
+        Expr::Like {
+            expr: e, pattern, ..
+        } => {
+            rewrite_expr_windows(e, calls);
+            rewrite_expr_windows(pattern, calls);
+        }
+        Expr::LikeQuantified {
+            expr: e, target, ..
+        }
+        | Expr::In {
+            expr: e, target, ..
+        } => {
+            rewrite_expr_windows(e, calls);
+            match target {
+                crate::ast::InTarget::List(list) => {
+                    for item in list {
+                        rewrite_expr_windows(item, calls);
+                    }
+                }
+                crate::ast::InTarget::Unnest(u) => rewrite_expr_windows(u, calls),
+                crate::ast::InTarget::Subquery(_) => {}
+            }
+        }
+        Expr::ArrayLiteral { elements, .. } => {
+            for el in elements {
+                rewrite_expr_windows(el, calls);
+            }
+        }
+        Expr::StructLiteral { fields, .. } => {
+            for f in fields {
+                rewrite_expr_windows(&mut f.expr, calls);
+            }
+        }
+        Expr::Subscript { expr: e, index, .. } => {
+            rewrite_expr_windows(e, calls);
+            rewrite_expr_windows(index, calls);
+        }
+        Expr::WithExpr { bindings, body } => {
+            for (_, be) in bindings {
+                rewrite_expr_windows(be, calls);
+            }
+            rewrite_expr_windows(body, calls);
+        }
+        Expr::RangeLiteral { start, end, .. } => {
+            rewrite_expr_windows(start, calls);
+            rewrite_expr_windows(end, calls);
+        }
+        _ => {}
     }
 }
 

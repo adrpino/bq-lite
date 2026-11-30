@@ -22,8 +22,14 @@ pub fn bq_type_to_arrow(ty: &BqType) -> DataType {
         | BqType::String
         | BqType::Interval
         | BqType::Json
-        | BqType::Geography
-        | BqType::Range(_) => DataType::Utf8,
+        | BqType::Geography => DataType::Utf8,
+        BqType::Range(elem) => {
+            let elem_arrow = bq_type_to_arrow(&elem.to_bq_type());
+            DataType::Struct(Fields::from(vec![
+                Field::new("start", elem_arrow.clone(), true),
+                Field::new("end", elem_arrow, true),
+            ]))
+        }
         BqType::Bool => DataType::Boolean,
         BqType::Int64 => DataType::Int64,
         BqType::Float64 => DataType::Float64,
@@ -103,12 +109,12 @@ pub(super) fn build_arrow_array(ty: &BqType, vals: &[&BqValue]) -> BqResult<Arra
         BqType::Timestamp => build_ts_array(vals),
         BqType::Array(inner) => build_list_array(inner, vals),
         BqType::Struct(fields) => build_struct_array(fields, vals),
+        BqType::Range(elem) => build_range_array(*elem, vals),
         BqType::UntypedNull
         | BqType::String
         | BqType::Interval
         | BqType::Json
-        | BqType::Geography
-        | BqType::Range(_) => Ok(build_string_array(vals)),
+        | BqType::Geography => Ok(build_string_array(vals)),
     }
 }
 
@@ -376,5 +382,41 @@ fn build_struct_array(fields: &[StructField], vals: &[&BqValue]) -> BqResult<Arr
     let null_buf = NullBuffer::from(validity);
     let arr = StructArray::try_new(Fields::from(arrow_fields), child_arrays, Some(null_buf))
         .map_err(|e| BqError::internal(format!("Arrow StructArray build failed: {e}")))?;
+    Ok(Arc::new(arr))
+}
+
+fn build_range_array(
+    elem: crate::types::RangeElementType,
+    vals: &[&BqValue],
+) -> BqResult<ArrayRef> {
+    let elem_ty = elem.to_bq_type();
+    let elem_arrow = bq_type_to_arrow(&elem_ty);
+    let validity: Vec<bool> = vals
+        .iter()
+        .map(|v| matches!(v, BqValue::Range(_)))
+        .collect();
+    let mut starts = Vec::with_capacity(vals.len());
+    let mut ends = Vec::with_capacity(vals.len());
+    for v in vals {
+        if let BqValue::Range(r) = v {
+            starts.push(r.start.as_ref().unwrap_or(&BqValue::Null));
+            ends.push(r.end.as_ref().unwrap_or(&BqValue::Null));
+        } else {
+            starts.push(&BqValue::Null);
+            ends.push(&BqValue::Null);
+        }
+    }
+    let start_arr = build_arrow_array(&elem_ty, &starts)?;
+    let end_arr = build_arrow_array(&elem_ty, &ends)?;
+    let fields = Fields::from(vec![
+        Field::new("start", elem_arrow.clone(), true),
+        Field::new("end", elem_arrow, true),
+    ]);
+    let arr = StructArray::try_new(
+        fields,
+        vec![start_arr, end_arr],
+        Some(NullBuffer::from(validity)),
+    )
+    .map_err(|e| BqError::internal(format!("Arrow RANGE StructArray build failed: {e}")))?;
     Ok(Arc::new(arr))
 }
