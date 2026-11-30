@@ -8,7 +8,7 @@ Zero C/C++, zero SQLite, zero ZetaSQL/Bazel, zero Docker dependency.
 
 - **Pure-Rust GoogleSQL Engine (`bq-lite-core`):** Hand-rolled lexer, recursive-descent parser, CoW `Engine::fork_isolated()` snapshots, 190+ scalar functions (incl. exact `FARM_FINGERPRINT`, JSON with first-key-wins, raw `BYTES` regex, `FORMAT` dynamic width/precision, timezones + `SET @@time_zone`, `RANGE`, `NET.*`, `ST_*` geography, `SEARCH`), 25 aggregates (incl. `CORR`/`COVAR_POP`/`COVAR_SAMP`, `APPROX_*`), 11 window functions, `QUALIFY`, `PIVOT`/`UNPIVOT`, pipe syntax (`|>`), `MERGE`, `ANY TYPE` / `DEFAULT` UDFs, nested `TABLE tvf()` TVFs, scripting (`DECLARE`/`IF`/`LOOP`/`BEGIN..EXCEPTION`/`EXECUTE IMMEDIATE`), Row Access Policies, column masking, and live `INFORMATION_SCHEMA` (incl. `JOBS`, `VIEWS`, `PARTITIONS`, `ROW_ACCESS_POLICIES`). **3,260/3,343 (97.5%)** on Google's official GoogleSQL Bucket A compliance suite.
 - **BigQuery REST v2 + gRPC Storage API (`bq-lite-server`):** Axum HTTP REST v2 (`/bigquery/v2/...`, lock-free CoW parallel read execution across CPU cores, multipart & resumable CSV/NDJSON/Parquet uploads, `insertAll` dedup, `dryRun`, typed query parameters, `STORAGE_EMULATOR_HOST` `gs://` bridge) plus `tonic` gRPC `BigQueryRead` (`ARROW` IPC + `AVRO`, multi-stream & `SplitReadStream`, `row_restriction`) and `BigQueryWrite` (`_default`, `COMMITTED`, `PENDING`, `BUFFERED`, `proto_rows`, `arrow_rows`).
-- **Optional `js-udf` Feature (`boa_engine`):** Sandboxed pure-Rust JavaScript engine supporting `CREATE FUNCTION ... LANGUAGE js` with ES features (`RegExp`, `Date`, `JSON`, loops, arrow functions, `Uint8Array`), loop/recursion limits, and BigQuery type mapping (`STRUCT`, `ARRAY`, `TIMESTAMP`, `BYTES`, `NUMERIC`).
+- **Sandboxed JavaScript UDFs (`js-udf`, enabled by default in `bq-lite-server`):** Pure-Rust `boa_engine` runtime supporting `CREATE FUNCTION ... LANGUAGE js` with ES features (`RegExp`, `Date`, `JSON`, loops, arrow functions, `Uint8Array`), loop/recursion limits, and BigQuery type mapping (`STRUCT`, `ARRAY`, `TIMESTAMP`, `BYTES`, `NUMERIC`).
 - **Incremental `redb` Persistence:** Optional (`default = ["persistence"]`) multi-key durable storage across server restarts.
 
 ## Workspace Crates
@@ -22,11 +22,11 @@ Zero C/C++, zero SQLite, zero ZetaSQL/Bazel, zero Docker dependency.
 ## Installation & Build
 
 ```bash
-# Default build (REST v2 + gRPC Storage + redb persistence)
+# Default build (REST v2 + gRPC Storage + redb persistence + sandboxed JS UDFs)
 cargo build --release -p bq-lite-server
 
-# With sandboxed JavaScript UDFs (boa_engine)
-cargo build --release -p bq-lite-server --features js-udf
+# Smaller binary without JavaScript UDF runtime
+cargo build --release -p bq-lite-server --no-default-features
 ```
 
 ## Embedded Rust Usage (`bq-lite-core`)

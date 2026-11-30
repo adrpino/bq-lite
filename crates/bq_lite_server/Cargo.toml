@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Standalone BigQuery REST v2 and gRPC Storage API emulator server"
 
 [features]
-default = []
+default = ["js-udf"]
 js-udf = ["bq-lite-core/js-udf"]
 
 [dependencies]
