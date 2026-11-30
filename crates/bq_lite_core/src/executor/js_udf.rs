@@ -20,6 +20,8 @@ const MAX_SAFE_JS_INT_F64: f64 = 9_007_199_254_740_991.0;
 const LOOP_ITERATION_LIMIT: u64 = 1_000_000;
 const RECURSION_LIMIT: usize = 128;
 const MAX_JS_CONVERSION_DEPTH: usize = 64;
+const MAX_JS_ARRAY_LEN: u64 = 100_000;
+const MAX_JS_BYTES_LEN: usize = 16 * 1024 * 1024;
 const MAX_CACHED_JS_FNS: usize = 64;
 const GC_EVERY_CALLS: u32 = 256;
 
@@ -371,12 +373,25 @@ fn js_to_json(val: &JsValue, ctx: &mut Context, depth: usize) -> BqResult<serde_
                 JsArray::from_object(obj.clone()),
             )?;
             let len = js_err("Failed to read JS array length", arr.length(ctx))?;
+            if len > MAX_JS_ARRAY_LEN {
+                return Err(BqError::semantic(format!(
+                    "JavaScript array length ({len}) exceeds maximum allowed ({MAX_JS_ARRAY_LEN})"
+                )));
+            }
             let mut items = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
             for i in 0..len {
                 let elem = js_err("Failed to read JS array item", arr.get(i, ctx))?;
                 items.push(js_to_json(&elem, ctx, depth + 1)?);
             }
             return Ok(serde_json::Value::Array(items));
+        }
+        if obj.is::<boa_engine::builtins::date::Date>() {
+            return Ok(match try_extract_js_date(obj, ctx) {
+                Ok(Some(ts)) => serde_json::Value::String(
+                    ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                ),
+                Ok(None) | Err(_) => serde_json::Value::Null,
+            });
         }
         let keys = js_err(
             "Failed to inspect JS object keys",
@@ -469,6 +484,11 @@ fn js_to_array(
         JsArray::from_object(obj.clone()),
     )?;
     let len = js_err("Failed to read JS array length", arr.length(ctx))?;
+    if len > MAX_JS_ARRAY_LEN {
+        return Err(BqError::semantic(format!(
+            "JavaScript array length ({len}) exceeds maximum allowed ({MAX_JS_ARRAY_LEN})"
+        )));
+    }
     let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     for i in 0..len {
         let item = js_err(
@@ -525,6 +545,11 @@ fn js_to_bytes(val: &JsValue, ctx: &mut Context) -> BqResult<BqValue> {
 
 fn extract_typed_array_bytes(typed: &JsTypedArray, ctx: &mut Context) -> BqResult<BqValue> {
     let len = js_err("Failed to read Uint8Array length", typed.length(ctx))?;
+    if len > MAX_JS_BYTES_LEN {
+        return Err(BqError::semantic(format!(
+            "JavaScript Uint8Array length ({len}) exceeds maximum allowed ({MAX_JS_BYTES_LEN})"
+        )));
+    }
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         let elem = js_err(

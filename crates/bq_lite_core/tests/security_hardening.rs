@@ -101,18 +101,39 @@ fn project_and_filter_table_blocks_sql_injection_and_subqueries() {
         .project_and_filter_table(&tref, &["id` FROM sec.secret_t --".to_owned()], "")
         .is_err());
 
-    // Stacked statement / UNION / subquery in row_restriction are rejected
-    for bad_filter in [
+    // Stacked statement / UNION in row_restriction are rejected as Syntax errors
+    for bad_syntax in [
         "1 = 1 UNION ALL SELECT 99, secret FROM sec.secret_t",
         "1 = 1; DROP TABLE sec.public_t",
+    ] {
+        let err = eng
+            .project_and_filter_table(&tref, &[], bad_syntax)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            bq_lite_core::BqErrorKind::Syntax,
+            "expected Syntax error for row_restriction: {bad_syntax} (got {err:?})"
+        );
+    }
+
+    // Subqueries (including inside FunctionCall clauses) and window functions are rejected with InvalidArgument
+    for bad_filter in [
         "id IN (SELECT 1 FROM sec.secret_t)",
         "EXISTS (SELECT 1 FROM sec.secret_t)",
         "name = (SELECT secret FROM sec.secret_t)",
+        "ARRAY_AGG(id ORDER BY (SELECT 1 FROM sec.secret_t)) IS NOT NULL",
+        "ANY_VALUE(id HAVING MAX (SELECT 1 FROM sec.secret_t)) IS NOT NULL",
+        "ARRAY_AGG(id LIMIT (SELECT 1 FROM sec.secret_t)) IS NOT NULL",
+        "SUM(id) OVER (PARTITION BY (SELECT 1 FROM sec.secret_t)) > 0",
+        "ROW_NUMBER() OVER (ORDER BY id) = 1",
     ] {
-        assert!(
-            eng.project_and_filter_table(&tref, &[], bad_filter)
-                .is_err(),
-            "expected row_restriction to be rejected: {bad_filter}"
+        let err = eng
+            .project_and_filter_table(&tref, &[], bad_filter)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            bq_lite_core::BqErrorKind::InvalidArgument,
+            "expected InvalidArgument for row_restriction: {bad_filter} (got {err:?})"
         );
     }
 }
@@ -195,4 +216,70 @@ fn js_udf_handles_cyclic_objects_and_freezes_prototypes() {
     .unwrap();
     let qr = eng.query("SELECT sec.pollute()").unwrap();
     assert_eq!(qr.rows[0][0], BqValue::String("clean".to_owned()));
+}
+
+#[cfg(feature = "js-udf")]
+#[test]
+fn js_udf_rejects_sparse_huge_arrays_and_serializes_dates_in_json() {
+    let mut eng = Engine::new();
+    eng.exec("CREATE SCHEMA sec").unwrap();
+
+    // Sparse huge array returning ARRAY<INT64> must be rejected cleanly without OOM/hang
+    eng.exec(
+        r#"CREATE FUNCTION sec.sparse_arr()
+           RETURNS ARRAY<INT64>
+           LANGUAGE js AS r"""
+             const a = [];
+             a[100000000] = 1;
+             return a;
+           """;"#,
+    )
+    .unwrap();
+    let err = eng.query("SELECT sec.sparse_arr()").unwrap_err();
+    assert!(
+        err.message.contains("exceeds maximum allowed"),
+        "expected array length cap error, got: {}",
+        err.message
+    );
+
+    // Sparse huge array returning JSON must also be rejected cleanly without OOM/hang
+    eng.exec(
+        r#"CREATE FUNCTION sec.sparse_json()
+           RETURNS JSON
+           LANGUAGE js AS r"""
+             const a = [];
+             a[100000000] = 1;
+             return { items: a };
+           """;"#,
+    )
+    .unwrap();
+    let err = eng.query("SELECT sec.sparse_json()").unwrap_err();
+    assert!(
+        err.message.contains("exceeds maximum allowed"),
+        "expected JSON array length cap error, got: {}",
+        err.message
+    );
+
+    // Date inside RETURNS JSON preserves ISO-8601 Date.prototype.toJSON semantics (and invalid Date -> null)
+    eng.exec(
+        r#"CREATE FUNCTION sec.json_dates()
+           RETURNS JSON
+           LANGUAGE js AS r"""
+             return {
+               ts: new Date('2024-05-19T12:30:45.123Z'),
+               bad: new Date(NaN),
+               arr: [new Date('2024-01-01T00:00:00.000Z')]
+             };
+           """;"#,
+    )
+    .unwrap();
+    let qr = eng.query("SELECT sec.json_dates()").unwrap();
+    assert_eq!(
+        qr.rows[0][0],
+        BqValue::Json(Box::new(serde_json::json!({
+            "ts": "2024-05-19T12:30:45.123Z",
+            "bad": null,
+            "arr": ["2024-01-01T00:00:00.000Z"]
+        })))
+    );
 }

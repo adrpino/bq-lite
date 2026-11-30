@@ -500,10 +500,7 @@ fn validate_row_restriction_expr(expr: &Expr) -> BqResult<()> {
             whens,
             else_result,
         } => validate_case_restriction(operand.as_deref(), whens, else_result.as_deref()),
-        Expr::Function(fc) => fc
-            .args
-            .iter()
-            .try_for_each(|a| validate_row_restriction_expr(&a.expr)),
+        Expr::Function(fc) => validate_fn_restriction(fc),
         Expr::ArrayLiteral { elements, .. } => {
             elements.iter().try_for_each(validate_row_restriction_expr)
         }
@@ -512,6 +509,24 @@ fn validate_row_restriction_expr(expr: &Expr) -> BqResult<()> {
             .try_for_each(|f| validate_row_restriction_expr(&f.expr)),
         Expr::WithExpr { bindings, body } => validate_with_restriction(bindings, body),
     }
+}
+
+fn validate_fn_restriction(fc: &crate::ast::FunctionCall) -> BqResult<()> {
+    if fc.over.is_some() {
+        return Err(BqError::invalid_argument(
+            "Window functions are not allowed in row_restriction",
+        ));
+    }
+    fc.args
+        .iter()
+        .try_for_each(|a| validate_row_restriction_expr(&a.expr))?;
+    fc.order_by
+        .iter()
+        .try_for_each(|ob| validate_row_restriction_expr(&ob.expr))?;
+    if let Some((_, ref having_expr)) = fc.having {
+        validate_row_restriction_expr(having_expr)?;
+    }
+    validate_opt_expr(fc.limit.as_deref())
 }
 
 fn validate_expr_triple(a: &Expr, b: Option<&Expr>, c: Option<&Expr>) -> BqResult<()> {
