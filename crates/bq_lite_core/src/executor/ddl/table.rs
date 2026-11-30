@@ -119,7 +119,11 @@ fn exec_standard_create_table(
     };
     let created = catalog.put_table(tref, meta, stmt.or_replace, stmt.if_not_exists)?;
     if created {
-        storage.replace_rows(tref, initial_rows);
+        if stmt.or_replace {
+            storage.reset_table_rows(tref, initial_rows);
+        } else {
+            storage.replace_rows(tref, initial_rows);
+        }
     }
     Ok(QueryResult::empty())
 }

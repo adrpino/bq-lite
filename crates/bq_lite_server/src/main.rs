@@ -54,6 +54,14 @@ struct Cli {
     /// Suppress startup logs (useful for CI and agent harnesses)
     #[arg(short = 'q', long, global = true)]
     quiet: bool,
+
+    /// Maximum retained jobs in memory (env: `BQ_LITE_MAX_JOBS`, default: 500)
+    #[arg(long, global = true)]
+    max_jobs: Option<usize>,
+
+    /// Maximum retained cached query/read result bytes (env: `BQ_LITE_MAX_RESULT_BYTES`, default: 33554432)
+    #[arg(long, global = true)]
+    max_result_bytes: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -81,6 +89,8 @@ struct ResolvedConfig {
     grpc_port: u16,
     project: String,
     data_dir: Option<PathBuf>,
+    max_jobs: Option<usize>,
+    max_result_bytes: Option<usize>,
 }
 
 fn resolve_config(cli: &Cli) -> ResolvedConfig {
@@ -120,12 +130,24 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
             .clone()
             .or_else(|| std::env::var("BQ_LITE_DATA_DIR").ok().map(PathBuf::from))
     };
+    let max_jobs = cli.max_jobs.or_else(|| {
+        std::env::var("BQ_LITE_MAX_JOBS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+    });
+    let max_result_bytes = cli.max_result_bytes.or_else(|| {
+        std::env::var("BQ_LITE_MAX_RESULT_BYTES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+    });
     ResolvedConfig {
         host,
         port,
         grpc_port,
         project,
         data_dir,
+        max_jobs,
+        max_result_bytes,
     }
 }
 
@@ -157,10 +179,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .init();
     }
 
-    let state = match dir_opt {
+    let mut state = match dir_opt {
         Some(dir) => ServerState::with_data_dir(&cfg.project, dir.to_path_buf())?,
         None => ServerState::new(&cfg.project),
     };
+    if let Some(max_jobs) = cfg.max_jobs {
+        state = state.with_max_retained_jobs(max_jobs);
+    }
+    if let Some(max_bytes) = cfg.max_result_bytes {
+        state = state.with_max_retained_result_bytes(max_bytes);
+    }
     if let Some(ref seed_path) = cli.seed {
         let seed_sql = std::fs::read_to_string(seed_path)?;
         state.engine.write().exec_script(&seed_sql)?;

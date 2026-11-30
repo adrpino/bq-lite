@@ -24,7 +24,7 @@ pub(super) fn exec_merge(
         .as_ref()
         .map_or_else(|| meta.name.clone(), |a| a.value.clone());
 
-    let mut out_rows: Vec<Vec<BqValue>> = Vec::with_capacity(storage.read_rows(&tref).len());
+    let mut out_rows: Vec<Vec<BqValue>> = Vec::with_capacity(storage.row_count(&tref));
     let affected = {
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
         let target_rows = storage.read_rows(&tref);

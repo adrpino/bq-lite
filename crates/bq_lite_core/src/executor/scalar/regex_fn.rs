@@ -7,7 +7,7 @@ use regex::Regex;
 use crate::error::{BqError, BqResult};
 use crate::types::BqValue;
 
-const MAX_REGEX_CACHE_ENTRIES: usize = 128;
+const MAX_REGEX_CACHE_ENTRIES: usize = 32;
 
 thread_local! {
     static STR_REGEX_CACHE: RefCell<HashMap<String, Regex>> = RefCell::new(HashMap::new());

@@ -42,7 +42,7 @@ pub(super) async fn execute_query_parallel(
     let qr = tokio::task::spawn_blocking(move || {
         let mut eng = state_clone.engine.write();
         let mut fork = eng.fork_isolated();
-        let qr = run_sql_on_engine_ref(&mut fork, &sql, default_ds, &named, &pos)?;
+        let qr = run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos)?;
         if let Some((project_id, query_cfg)) = dest {
             apply_query_destination(&mut fork, &project_id, &query_cfg, &qr)?;
         }
@@ -63,46 +63,34 @@ pub(super) async fn dry_run_sql_async(
     pos: Vec<BqValue>,
 ) -> BqResult<QueryResult> {
     let mut fork = state.engine.read().fork_isolated();
-    tokio::task::spawn_blocking(move || {
-        run_sql_on_engine_ref(&mut fork, &sql, default_ds, &named, &pos)
-    })
-    .await
-    .map_err(|e| BqError::internal(format!("Dry-run worker join error: {e}")))?
+    tokio::task::spawn_blocking(move || run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos))
+        .await
+        .map_err(|e| BqError::internal(format!("Dry-run worker join error: {e}")))?
 }
 
-pub(super) fn run_sql_on_engine_ref(
-    eng: &mut Engine,
+fn run_sql_on_fork(
+    fork: &mut Engine,
     sql: &str,
     default_ds: Option<String>,
     named: &BTreeMap<String, BqValue>,
     pos: &[BqValue],
 ) -> BqResult<QueryResult> {
-    let prev_ds = eng.catalog().default_dataset().map(str::to_owned);
+    let prev_ds = fork.catalog().default_dataset().map(str::to_owned);
     let stmts = parse_script(sql)?;
-    if stmts.len() == 1 && matches!(stmts.first(), Some(bq_lite_core::ast::Statement::Query(_))) {
-        if default_ds.is_some() {
-            eng.catalog_mut().set_default_dataset(default_ds);
-        }
-        let res = eng.query_with_params(sql, named, pos);
-        eng.catalog_mut().set_default_dataset(prev_ds);
-        return res;
-    }
-
-    // Execute multi-statement scripts and DDL/DML atomically on an isolated fork.
-    let mut fork = eng.fork_isolated();
     if default_ds.is_some() {
         fork.catalog_mut().set_default_dataset(default_ds);
     }
-    let res = fork.exec_script_with_params(sql, named, pos);
-    fork.clear_temp_objects();
+    let res = if stmts.len() == 1
+        && matches!(stmts.first(), Some(bq_lite_core::ast::Statement::Query(_)))
+    {
+        fork.query_with_params(sql, named, pos)
+    } else {
+        let r = fork.exec_script_with_params(sql, named, pos);
+        fork.clear_temp_objects();
+        r
+    };
     fork.catalog_mut().set_default_dataset(prev_ds);
-    match res {
-        Ok(qr) => {
-            *eng = fork;
-            Ok(qr)
-        }
-        Err(err) => Err(err),
-    }
+    res
 }
 
 pub(super) fn execute_copy_job(
@@ -259,7 +247,7 @@ pub(super) fn write_rows_with_dispositions(
             Ok(())
         }
         "WRITE_EMPTY" => {
-            if !eng.storage().read_rows(&canonical).is_empty() {
+            if eng.storage().row_count(&canonical) > 0 {
                 return Err(BqError::already_exists(
                     "Destination table already has rows with WRITE_EMPTY",
                 ));

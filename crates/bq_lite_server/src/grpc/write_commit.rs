@@ -20,7 +20,8 @@ pub(super) fn handle_finalize(
             Box::new(Status::not_found(format!("WriteStream '{name}' not found")))
         })?;
         rec.finalized = true;
-        let len = i64::try_from(rec.staged_rows.len()).unwrap_or(i64::MAX);
+        let total = rec.flushed_count.saturating_add(rec.staged_rows.len());
+        let len = i64::try_from(total).unwrap_or(i64::MAX);
         drop(streams);
         len
     };
@@ -46,7 +47,7 @@ pub(super) fn handle_flush_rows(
                 "FlushRows is only valid on BUFFERED write streams",
             )));
         }
-        let max_idx = rec.staged_rows.len();
+        let max_idx = rec.flushed_count.saturating_add(rec.staged_rows.len());
         let target_end = req.offset.as_ref().map_or(max_idx, |off| {
             let idx = usize::try_from(off.value.max(0)).unwrap_or(0);
             idx.saturating_add(1).min(max_idx)
@@ -55,11 +56,8 @@ pub(super) fn handle_flush_rows(
             let last_off = i64::try_from(rec.flushed_count.saturating_sub(1)).unwrap_or(0);
             return Ok(Response::new(FlushRowsResponse { offset: last_off }));
         }
-        let rows: Vec<Vec<BqValue>> = rec
-            .staged_rows
-            .get(rec.flushed_count..target_end)
-            .unwrap_or(&[])
-            .to_vec();
+        let to_flush = target_end.saturating_sub(rec.flushed_count);
+        let rows: Vec<Vec<BqValue>> = rec.staged_rows.drain(..to_flush).collect();
         rec.flushed_count = target_end;
         let table = rec.table.clone();
         drop(streams);
@@ -104,15 +102,10 @@ pub(super) fn handle_batch_commit(
                 });
                 continue;
             }
-            if rec.flushed_count < rec.staged_rows.len() {
-                commit_rows.extend(
-                    rec.staged_rows
-                        .get(rec.flushed_count..)
-                        .unwrap_or(&[])
-                        .iter()
-                        .cloned(),
-                );
-                rec.flushed_count = rec.staged_rows.len();
+            if !rec.staged_rows.is_empty() {
+                let drained = std::mem::take(&mut rec.staged_rows);
+                rec.flushed_count = rec.flushed_count.saturating_add(drained.len());
+                commit_rows.extend(drained);
             }
         }
         drop(streams);

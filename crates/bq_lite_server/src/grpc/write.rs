@@ -354,6 +354,32 @@ fn decode_append_rows_payload(
     )))
 }
 
+fn append_default_stream(
+    state: &ServerState,
+    table_path: &str,
+    stream_name: &str,
+    cached: &mut CachedAppendSchemas,
+    req: &AppendRowsRequest,
+) -> Result<AppendRowsResponse, Box<Status>> {
+    let tref = parse_table_resource(table_path)?;
+    let rows = decode_append_rows_payload(state, &tref, cached, req)?;
+    if !rows.is_empty() {
+        {
+            let mut eng = state.engine.write();
+            eng.insert_rows(&tref, rows)
+                .map_err(|e| bq_err_to_status(&e))?;
+        }
+        state.persist_if_enabled();
+    }
+    Ok(AppendRowsResponse {
+        append_result: Some(AppendResult {
+            offset: Some(Int64Value { value: 0 }),
+        }),
+        error: None,
+        write_stream: stream_name.to_owned(),
+    })
+}
+
 fn process_single_append(
     state: &ServerState,
     stream_name: &str,
@@ -361,23 +387,7 @@ fn process_single_append(
     req: AppendRowsRequest,
 ) -> Result<AppendRowsResponse, Box<Status>> {
     if let Some(table_path) = stream_name.strip_suffix("/streams/_default") {
-        let tref = parse_table_resource(table_path)?;
-        let rows = decode_append_rows_payload(state, &tref, cached, &req)?;
-        if !rows.is_empty() {
-            {
-                let mut eng = state.engine.write();
-                eng.insert_rows(&tref, rows)
-                    .map_err(|e| bq_err_to_status(&e))?;
-            }
-            state.persist_if_enabled();
-        }
-        return Ok(AppendRowsResponse {
-            append_result: Some(AppendResult {
-                offset: Some(Int64Value { value: 0 }),
-            }),
-            error: None,
-            write_stream: stream_name.to_owned(),
-        });
+        return append_default_stream(state, table_path, stream_name, cached, &req);
     }
 
     let tref = {
@@ -399,14 +409,14 @@ fn process_single_append(
 
     let rows = decode_append_rows_payload(state, &tref, cached, &req)?;
     let rows_len = rows.len();
-    let (stype, base_offset) = {
+    let (stype, base_offset, commit_rows) = {
         let mut streams = state.write_streams.write();
         let rec = streams.get_mut(stream_name).ok_or_else(|| {
             Box::new(Status::not_found(format!(
                 "WriteStream '{stream_name}' not found"
             )))
         })?;
-        let cur_len = rec.staged_rows.len();
+        let cur_len = rec.flushed_count.saturating_add(rec.staged_rows.len());
         if let Some(off) = req.offset {
             let expected = i64::try_from(cur_len).unwrap_or(i64::MAX);
             if off.value != expected {
@@ -416,21 +426,28 @@ fn process_single_append(
                 ))));
             }
         }
-        rec.staged_rows.extend(rows.clone());
-        let out = (rec.stream_type, cur_len);
+        let stype = rec.stream_type;
+        let to_commit = if stype == WriteStreamType::Committed {
+            Some(rows)
+        } else {
+            rec.staged_rows.extend(rows);
+            None
+        };
         drop(streams);
-        out
+        (stype, cur_len, to_commit)
     };
 
     if stype == WriteStreamType::Committed {
-        {
-            let mut eng = state.engine.write();
-            eng.insert_rows(&tref, rows)
-                .map_err(|e| bq_err_to_status(&e))?;
+        if let Some(rows_to_write) = commit_rows {
+            if !rows_to_write.is_empty() {
+                let mut eng = state.engine.write();
+                eng.insert_rows(&tref, rows_to_write)
+                    .map_err(|e| bq_err_to_status(&e))?;
+            }
         }
         state.persist_if_enabled();
         if let Some(rec) = state.write_streams.write().get_mut(stream_name) {
-            rec.flushed_count += rows_len;
+            rec.flushed_count = rec.flushed_count.saturating_add(rows_len);
         }
     }
 

@@ -361,6 +361,7 @@ async fn seed_durable_server(
         );
     }
     handle.abort();
+    let _ = handle.await;
     Ok(())
 }
 

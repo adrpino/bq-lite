@@ -62,6 +62,8 @@ let test_fork = engine.fork_isolated();
 | `--memory` | — | `false` | Force ephemeral in-memory mode (ignores `--data-dir` / `BQ_LITE_DATA_DIR`) |
 | `--seed <SQL_FILE>` | — | — | Execute a `.sql` script on startup before listening |
 | `-q, --quiet` | — | `false` | Suppress startup tracing logs (useful in CI/agent scripts) |
+| `--max-jobs <N>` | `BQ_LITE_MAX_JOBS` | `500` | Maximum retained jobs in memory |
+| `--max-result-bytes <BYTES>` | `BQ_LITE_MAX_RESULT_BYTES` | `33554432` | Maximum cached query/read-session result bytes in memory (32 MiB) |
 | `-v, --version` | — | — | Print version and exit |
 
 ### Subcommands

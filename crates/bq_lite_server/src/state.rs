@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bq_lite_core::catalog::{JobInfoProvider, JobMetadataEntry, TableRef};
-use bq_lite_core::storage::persist::PersistCache;
+use bq_lite_core::storage::persist::PersistHandle;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, QueryResult};
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 
-pub const MAX_RETAINED_JOBS: usize = 1_000;
-pub const DEFAULT_MAX_RETAINED_RESULT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RETAINED_JOBS: usize = 500;
+pub const DEFAULT_MAX_RETAINED_RESULT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INSERT_DEDUP: usize = 10_000;
 const MAX_EPHEMERAL_ENTRIES: usize = 1_000;
 
@@ -88,7 +88,8 @@ pub struct ServerState {
     read_session_bytes: Arc<Mutex<BTreeMap<String, usize>>>,
     pub write_streams: Arc<RwLock<BTreeMap<String, WriteStreamRecord>>>,
     pub write_stream_order: Arc<RwLock<VecDeque<String>>>,
-    pub persist_cache: Arc<Mutex<PersistCache>>,
+    persist_handle: Option<Arc<Mutex<PersistHandle>>>,
+    pub max_retained_jobs: usize,
     pub max_retained_result_bytes: usize,
 }
 
@@ -127,7 +128,7 @@ impl ServerState {
     #[must_use]
     pub fn new(default_project: impl Into<String>) -> Self {
         let proj = default_project.into();
-        Self::from_engine(proj, None, Engine::with_project)
+        Self::from_engine(proj, None, None, Engine::with_project)
     }
 
     pub fn with_data_dir(default_project: impl Into<String>, dir: PathBuf) -> BqResult<Self> {
@@ -135,13 +136,15 @@ impl ServerState {
         std::fs::create_dir_all(&dir)
             .map_err(|e| BqError::internal(format!("Failed to create data dir: {e}")))?;
         let db_file = dir.join("bq_lite.redb");
-        let eng = Engine::open_persistent(&db_file, proj.clone())?;
-        Ok(Self::from_engine(proj, Some(dir), |_| eng))
+        let mut handle = PersistHandle::open(&db_file)?;
+        let eng = Engine::from_persist_handle(&mut handle, proj.clone())?;
+        Ok(Self::from_engine(proj, Some(dir), Some(handle), |_| eng))
     }
 
     fn from_engine(
         proj: String,
         data_dir: Option<PathBuf>,
+        persist_handle: Option<PersistHandle>,
         make_eng: impl FnOnce(String) -> Engine,
     ) -> Self {
         let jobs = Arc::new(RwLock::new(BTreeMap::new()));
@@ -166,9 +169,16 @@ impl ServerState {
             read_session_bytes: Arc::new(Mutex::new(BTreeMap::new())),
             write_streams: Arc::new(RwLock::new(BTreeMap::new())),
             write_stream_order: Arc::new(RwLock::new(VecDeque::new())),
-            persist_cache: Arc::new(Mutex::new(PersistCache::default())),
+            persist_handle: persist_handle.map(|h| Arc::new(Mutex::new(h))),
+            max_retained_jobs: MAX_RETAINED_JOBS,
             max_retained_result_bytes: DEFAULT_MAX_RETAINED_RESULT_BYTES,
         }
+    }
+
+    #[must_use]
+    pub const fn with_max_retained_jobs(mut self, max_jobs: usize) -> Self {
+        self.max_retained_jobs = max_jobs;
+        self
     }
 
     #[must_use]
@@ -201,7 +211,7 @@ impl ServerState {
         }
         if is_new {
             order.push_back(id.clone());
-            while order.len() > MAX_RETAINED_JOBS {
+            while order.len() > self.max_retained_jobs {
                 if let Some(evicted) = order.pop_front() {
                     jobs.remove(&evicted);
                     byte_map.remove(&evicted);
@@ -296,13 +306,9 @@ impl ServerState {
     }
 
     pub fn persist_if_enabled(&self) {
-        if let Some(ref dir) = self.data_dir {
-            let db_file = dir.join("bq_lite.redb");
-            let mut cache = self.persist_cache.lock();
-            let res = self
-                .engine
-                .read()
-                .save_persistent_incremental(&db_file, &mut cache);
+        if let Some(ref handle_lock) = self.persist_handle {
+            let mut handle = handle_lock.lock();
+            let res = self.engine.read().save_to_persist_handle(&mut handle);
             if let Err(err) = res {
                 tracing::error!(error = %err, "Failed to persist redb snapshot");
             }
@@ -327,7 +333,9 @@ impl ServerState {
         self.read_session_bytes.lock().clear();
         self.write_streams.write().clear();
         self.write_stream_order.write().clear();
-        *self.persist_cache.lock() = PersistCache::default();
+        if let Some(ref handle_lock) = self.persist_handle {
+            handle_lock.lock().clear_cache();
+        }
         self.persist_if_enabled();
     }
 }
@@ -419,5 +427,20 @@ mod tests {
         assert!(!sessions.contains_key("s1"));
         assert!(sessions.contains_key("s3"));
         drop(sessions);
+    }
+
+    #[test]
+    fn max_retained_jobs_cap_is_configurable() {
+        let state = ServerState::new("local").with_max_retained_jobs(2);
+        state.record_job(make_job("j1", 16));
+        state.record_job(make_job("j2", 16));
+        state.record_job(make_job("j3", 16));
+
+        let jobs = state.jobs.read();
+        assert_eq!(jobs.len(), 2);
+        assert!(!jobs.contains_key("j1"));
+        assert!(jobs.contains_key("j2"));
+        assert!(jobs.contains_key("j3"));
+        drop(jobs);
     }
 }

@@ -153,7 +153,7 @@ fn build_tables_meta_row(
     ];
     if !is_summary {
         let tref = TableRef::new(project, dataset, &tbl.name);
-        let row_count = i64::try_from(storage.read_rows(&tref).len()).unwrap_or(i64::MAX);
+        let row_count = i64::try_from(storage.row_count(&tref)).unwrap_or(i64::MAX);
         let size_bytes = row_count.saturating_mul(64);
         cols.push(binding(
             qual,

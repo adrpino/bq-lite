@@ -2,6 +2,7 @@
 pub mod persist;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -13,8 +14,15 @@ use crate::types::BqValue;
 
 pub type Row = Vec<BqValue>;
 
-const MAX_TABLE_HISTORY: usize = 128;
-const MAX_HISTORY_EXTRA_ROWS: usize = 500_000;
+const MAX_TABLE_HISTORY: usize = 16;
+const MAX_HISTORY_EXTRA_ROWS: usize = 50_000;
+const MAX_GLOBAL_HISTORY_EXTRA_ROWS: usize = 25_000;
+
+static NEXT_TABLE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_table_version() -> u64 {
+    NEXT_TABLE_VERSION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// An immutable batch of rows ingested together, shared across `CoW` snapshots via `Arc`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,10 +117,18 @@ pub struct TableVersion {
     pub snapshot: TableSnapshot,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableStorage {
     pub current: TableSnapshot,
     pub history: Vec<TableVersion>,
+    #[serde(skip, default = "next_table_version")]
+    version: u64,
+}
+
+impl PartialEq for TableStorage {
+    fn eq(&self, other: &Self) -> bool {
+        self.current == other.current && self.history == other.history
+    }
 }
 
 impl Default for TableStorage {
@@ -131,7 +147,39 @@ impl TableStorage {
                 timestamp: Utc::now(),
                 snapshot: snap,
             }],
+            version: next_table_version(),
         }
+    }
+
+    #[must_use]
+    pub fn with_rows(rows: Vec<Row>) -> Self {
+        let now = Utc::now();
+        let mut snap = TableSnapshot::default();
+        snap.push_chunk(rows, now);
+        Self {
+            current: snap.clone(),
+            history: vec![TableVersion {
+                timestamp: now,
+                snapshot: snap,
+            }],
+            version: next_table_version(),
+        }
+    }
+
+    #[cfg(feature = "persistence")]
+    #[must_use]
+    pub(crate) fn from_parts(current: TableSnapshot, history: Vec<TableVersion>) -> Self {
+        Self {
+            current,
+            history,
+            version: next_table_version(),
+        }
+    }
+
+    #[cfg(feature = "persistence")]
+    #[must_use]
+    pub(crate) const fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn append(&mut self, new_rows: Vec<Row>) {
@@ -168,12 +216,12 @@ impl TableStorage {
     }
 
     fn record_version(&mut self) {
+        self.version = next_table_version();
         self.history.push(TableVersion {
             timestamp: Utc::now(),
             snapshot: self.current.clone(),
         });
         while self.history.len() > MAX_TABLE_HISTORY {
-            // Preserve the initial version at index 0 and evict the oldest intermediate version.
             self.history.remove(1);
         }
         while self.history.len() > 2
@@ -181,13 +229,33 @@ impl TableStorage {
         {
             self.history.remove(1);
         }
+        while self.history.len() > 1
+            && self.history.first().is_some_and(|v| !v.snapshot.is_empty())
+            && history_extra_rows(&self.history, &self.current) > MAX_HISTORY_EXTRA_ROWS
+        {
+            self.history.remove(0);
+        }
+    }
+
+    fn evict_one_unshared_history(&mut self) -> bool {
+        if self.history.len() > 2 {
+            self.history.remove(1);
+            self.version = next_table_version();
+            return true;
+        }
+        if self.history.len() == 2 && history_extra_rows(&self.history, &self.current) > 0 {
+            self.history.remove(0);
+            self.version = next_table_version();
+            return true;
+        }
+        false
     }
 }
 
 fn history_extra_rows(history: &[TableVersion], current: &TableSnapshot) -> usize {
     let mut seen: HashSet<*const RowChunk> = current.chunks.iter().map(Arc::as_ptr).collect();
     let mut extra = 0_usize;
-    for ver in history.iter().skip(1) {
+    for ver in history {
         for chunk in &ver.snapshot.chunks {
             if seen.insert(Arc::as_ptr(chunk)) {
                 extra = extra.saturating_add(chunk.rows.len());
@@ -229,6 +297,7 @@ impl StorageEngine {
             .entry(tref.storage_key())
             .or_insert_with(|| Arc::new(TableStorage::new()));
         Arc::make_mut(storage_arc).append_at(rows, at);
+        self.enforce_global_history_budget();
         Ok(())
     }
 
@@ -238,6 +307,59 @@ impl StorageEngine {
             .entry(tref.storage_key())
             .or_insert_with(|| Arc::new(TableStorage::new()));
         Arc::make_mut(storage_arc).replace(rows);
+        self.enforce_global_history_budget();
+    }
+
+    /// Replaces the table with a fresh single-version snapshot, dropping prior history.
+    pub fn reset_table_rows(&mut self, tref: &TableRef, rows: Vec<Row>) {
+        self.tables
+            .insert(tref.storage_key(), Arc::new(TableStorage::with_rows(rows)));
+    }
+
+    #[must_use]
+    pub fn row_count(&self, tref: &TableRef) -> usize {
+        self.tables
+            .get(&tref.storage_key())
+            .map_or(0, |s| s.current.len())
+    }
+
+    fn enforce_global_history_budget(&mut self) {
+        let mut total_extra = 0_usize;
+        for ts in self.tables.values() {
+            if ts.history.len() > 1 {
+                total_extra =
+                    total_extra.saturating_add(history_extra_rows(&ts.history, &ts.current));
+            }
+        }
+        while total_extra > MAX_GLOBAL_HISTORY_EXTRA_ROWS {
+            let victim = self
+                .tables
+                .iter()
+                .filter_map(|(k, ts)| {
+                    if ts.history.len() <= 1 {
+                        return None;
+                    }
+                    let extra = history_extra_rows(&ts.history, &ts.current);
+                    if extra == 0 {
+                        return None;
+                    }
+                    let oldest_ts = ts.history.get(1).or_else(|| ts.history.first())?.timestamp;
+                    Some((oldest_ts, extra, k.clone()))
+                })
+                .min_by_key(|(ts, _, _)| *ts);
+            let Some((_, before_extra, key)) = victim else {
+                break;
+            };
+            let Some(arc) = self.tables.get_mut(&key) else {
+                break;
+            };
+            let tbl = Arc::make_mut(arc);
+            if !tbl.evict_one_unshared_history() {
+                break;
+            }
+            let after_extra = history_extra_rows(&tbl.history, &tbl.current);
+            total_extra = total_extra.saturating_sub(before_extra.saturating_sub(after_extra));
+        }
     }
 
     #[must_use]
@@ -321,6 +443,7 @@ impl StorageEngine {
             .entry(dst.storage_key())
             .or_insert_with(|| Arc::new(TableStorage::new()));
         Arc::make_mut(storage_arc).replace_snapshot(snap);
+        self.enforce_global_history_budget();
         Ok(())
     }
 

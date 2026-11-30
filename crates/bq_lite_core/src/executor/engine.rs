@@ -107,6 +107,30 @@ impl Engine {
     }
 
     #[cfg(feature = "persistence")]
+    pub fn from_persist_handle(
+        handle: &mut crate::storage::persist::PersistHandle,
+        default_project: impl Into<String>,
+    ) -> BqResult<Self> {
+        let proj = default_project.into();
+        match handle.load_snapshot()? {
+            Some((catalog, storage)) => Ok(Self {
+                catalog,
+                storage,
+                governance: GovernanceConfig::default(),
+            }),
+            None => Ok(Self::with_project(proj)),
+        }
+    }
+
+    #[cfg(feature = "persistence")]
+    pub fn save_to_persist_handle(
+        &self,
+        handle: &mut crate::storage::persist::PersistHandle,
+    ) -> BqResult<()> {
+        handle.save_incremental(&self.catalog, &self.storage)
+    }
+
+    #[cfg(feature = "persistence")]
     pub fn save_persistent(&self, path: &std::path::Path) -> BqResult<()> {
         crate::storage::persist::save_snapshot(path, &self.catalog, &self.storage)
     }

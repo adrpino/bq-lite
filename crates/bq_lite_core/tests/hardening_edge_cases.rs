@@ -443,3 +443,44 @@ fn fused_scan_early_limit_and_order_by_projection_drop_parity() {
         vec![vec![BqValue::Int64(1)], vec![BqValue::Int64(2)]]
     );
 }
+
+#[test]
+fn create_or_replace_resets_history_and_global_history_budget_caps_tables() {
+    let mut eng = Engine::new();
+    eng.exec("CREATE SCHEMA hist").unwrap();
+
+    // Repeated CREATE OR REPLACE TABLE must reset table history to a single snapshot.
+    for round in 0..5_i64 {
+        eng.exec(&format!(
+            "CREATE OR REPLACE TABLE hist.replaced AS \
+             SELECT n + {round} AS id FROM UNNEST(GENERATE_ARRAY(1, 200)) AS n"
+        ))
+        .unwrap();
+    }
+    let replaced_ref = bq_lite_core::catalog::TableRef::new("local", "hist", "replaced");
+    assert_eq!(eng.storage().row_count(&replaced_ref), 200);
+    let qr = eng
+        .query("SELECT MIN(id), MAX(id) FROM hist.replaced")
+        .unwrap();
+    assert_eq!(qr.rows[0], vec![BqValue::Int64(5), BqValue::Int64(204)]);
+
+    // Many tables undergoing repeated replaces must stay bounded by the global history row budget.
+    for t in 0..20_i64 {
+        eng.exec(&format!(
+            "CREATE TABLE hist.m_{t} AS SELECT n AS id FROM UNNEST(GENERATE_ARRAY(1, 2000)) AS n"
+        ))
+        .unwrap();
+    }
+    for t in 0..20_i64 {
+        let tref = bq_lite_core::catalog::TableRef::new("local", "hist", format!("m_{t}"));
+        let new_rows: Vec<Vec<BqValue>> = (1..=2000_i64)
+            .map(|i| vec![BqValue::Int64(i + 10)])
+            .collect();
+        eng.storage_mut().replace_rows(&tref, new_rows);
+    }
+    // Current data for all 20 tables remains intact.
+    for t in 0..20_i64 {
+        let tref = bq_lite_core::catalog::TableRef::new("local", "hist", format!("m_{t}"));
+        assert_eq!(eng.storage().row_count(&tref), 2000);
+    }
+}

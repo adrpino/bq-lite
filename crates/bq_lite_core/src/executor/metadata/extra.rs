@@ -324,7 +324,7 @@ pub(super) fn build_partitions(
         }
         for tbl in ds.tables.values() {
             let tref = TableRef::new(project, &ds.name, &tbl.name);
-            let rows_len = i64::try_from(storage.read_rows(&tref).len()).unwrap_or(i64::MAX);
+            let rows_len = i64::try_from(storage.row_count(&tref)).unwrap_or(i64::MAX);
             let logical_bytes = rows_len.saturating_mul(64);
             out.push(EvalRow::new(vec![
                 binding(

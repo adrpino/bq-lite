@@ -310,6 +310,15 @@ async fn run_insert_query_job(
     if mutated && error.is_none() {
         state.persist_if_enabled();
     }
+    let mut stored_cfg = body.get("configuration").cloned();
+    if let Some(qobj) = stored_cfg
+        .as_mut()
+        .and_then(|c| c.get_mut("query"))
+        .and_then(JsonValue::as_object_mut)
+    {
+        // Avoid retaining a second copy of the SQL text; build_job_configuration re-attaches rec.query.
+        qobj.remove("query");
+    }
     let rec = JobRecord {
         job_id,
         project_id,
@@ -320,7 +329,7 @@ async fn run_insert_query_job(
         error,
         total_bytes_processed: 0,
         query: Some(sql.to_owned()),
-        configuration: body.get("configuration").cloned(),
+        configuration: stored_cfg,
         load_output_rows: None,
     };
     let resp = job_json(&rec);
@@ -454,6 +463,11 @@ pub(super) fn job_json(rec: &JobRecord) -> JsonValue {
 fn build_job_configuration(rec: &JobRecord) -> JsonValue {
     if let Some(mut cfg) = rec.configuration.clone() {
         if let Some(qobj) = cfg.get_mut("query").and_then(JsonValue::as_object_mut) {
+            if !qobj.contains_key("query") {
+                if let Some(ref sql) = rec.query {
+                    qobj.insert("query".to_owned(), json!(sql));
+                }
+            }
             if !qobj.contains_key("destinationTable") {
                 qobj.insert(
                     "destinationTable".to_owned(),

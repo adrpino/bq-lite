@@ -29,7 +29,7 @@ pub(super) async fn list_tables(
                 .values()
                 .map(|t| {
                     let tref = TableRef::new(&project_id, &dataset_id, &t.name);
-                    let num_rows = eng.storage().read_rows(&tref).len();
+                    let num_rows = eng.storage().row_count(&tref);
                     table_json(&project_id, &dataset_id, t, num_rows)
                 })
                 .collect();
@@ -60,7 +60,7 @@ pub(super) async fn get_table(
         let eng = state.engine.read();
         let canonical = eng.catalog().canonical_table_ref(&tref);
         eng.catalog().get_table(&canonical).map(|meta| {
-            let num_rows = eng.storage().read_rows(&canonical).len();
+            let num_rows = eng.storage().row_count(&canonical);
             table_json(&project_id, &dataset_id, meta, num_rows)
         })
     };
@@ -246,7 +246,7 @@ fn update_table_impl(
                 eng.storage_mut().replace_rows(&canonical, realigned);
             }
         }
-        let cnt = eng.storage().read_rows(&canonical).len();
+        let cnt = eng.storage().row_count(&canonical);
         drop(eng);
         table_json(project_id, dataset_id, &updated, cnt)
     };

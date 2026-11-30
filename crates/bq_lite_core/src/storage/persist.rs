@@ -18,12 +18,95 @@ const CATALOG_V2_TABLE: TableDefinition<'_, &str, &[u8]> =
 const CATALOG_V2_KEY: &str = "catalog";
 const TABLES_V2_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_tables_v2");
 
+const REDB_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const COMPACT_EVERY_WRITES: usize = 256;
+
 pub(crate) type TableEntry = ((String, String, String), TableStorage);
-type DirtyEntry = ((String, String, String), Arc<TableStorage>, Vec<u8>);
+type DirtyEntry = ((String, String, String), u64, Vec<u8>);
 
 #[derive(Debug, Default)]
 pub struct PersistCache {
-    saved: BTreeMap<(String, String, String), Arc<TableStorage>>,
+    saved: BTreeMap<(String, String, String), u64>,
+}
+
+impl PersistCache {
+    /// Seeds the cache with the current table version IDs already persisted on disk so the first
+    /// subsequent mutation only writes dirty tables instead of rewriting every table.
+    pub fn seed_from_storage(&mut self, storage: &StorageEngine) {
+        self.saved.clear();
+        for (k, arc) in storage.tables_map() {
+            self.saved.insert(k.clone(), arc.version());
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.saved.clear();
+    }
+}
+
+/// Long-lived `redb` persistence handle reusing a single bounded-cache database connection.
+#[derive(Debug)]
+pub struct PersistHandle {
+    db: Database,
+    cache: PersistCache,
+    writes_since_compact: usize,
+}
+
+impl PersistHandle {
+    pub fn open(path: &Path) -> BqResult<Self> {
+        let db = open_redb_with_retry(path)?;
+        Ok(Self {
+            db,
+            cache: PersistCache::default(),
+            writes_since_compact: 0,
+        })
+    }
+
+    pub fn load_snapshot(&mut self) -> BqResult<Option<(Catalog, StorageEngine)>> {
+        let loaded = load_from_db(&self.db)?;
+        if let Some((_, ref storage)) = loaded {
+            self.cache.seed_from_storage(storage);
+        }
+        Ok(loaded)
+    }
+
+    pub fn save_incremental(&mut self, catalog: &Catalog, storage: &StorageEngine) -> BqResult<()> {
+        save_to_db(&self.db, catalog, storage, &mut self.cache)?;
+        self.writes_since_compact = self.writes_since_compact.saturating_add(1);
+        if self.writes_since_compact >= COMPACT_EVERY_WRITES {
+            self.writes_since_compact = 0;
+            let _ = self.db.compact();
+        }
+        Ok(())
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.writes_since_compact = 0;
+    }
+}
+
+fn open_redb(path: &Path) -> Result<Database, redb::DatabaseError> {
+    Database::builder()
+        .set_cache_size(REDB_CACHE_SIZE_BYTES)
+        .create(path)
+}
+
+fn open_redb_with_retry(path: &Path) -> BqResult<Database> {
+    for attempt in 0..10_u8 {
+        match open_redb(path) {
+            Ok(db) => return Ok(db),
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) if attempt < 9 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(BqError::internal(format!(
+                    "Failed to open redb database: {e}"
+                )))
+            }
+        }
+    }
+    Err(BqError::internal("Failed to open redb database"))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -110,7 +193,7 @@ fn decode_table_storage(raw: &[u8]) -> BqResult<TableStorage> {
                 snapshot: rebuild(&idxs),
             })
             .collect();
-        return Ok(TableStorage { current, history });
+        return Ok(TableStorage::from_parts(current, history));
     }
     if let Ok(ts) = serde_json::from_slice::<TableStorage>(raw) {
         return Ok(ts);
@@ -143,7 +226,7 @@ fn decode_table_storage(raw: &[u8]) -> BqResult<TableStorage> {
             })
             .collect()
     };
-    Ok(TableStorage { current, history })
+    Ok(TableStorage::from_parts(current, history))
 }
 
 fn encode_table_key((p, d, t): &(String, String, String)) -> String {
@@ -171,8 +254,16 @@ pub fn save_snapshot_incremental(
     storage: &StorageEngine,
     cache: &mut PersistCache,
 ) -> BqResult<()> {
-    let db = Database::create(path)
-        .map_err(|e| BqError::internal(format!("Failed to open redb database: {e}")))?;
+    let db = open_redb_with_retry(path)?;
+    save_to_db(&db, catalog, storage, cache)
+}
+
+fn save_to_db(
+    db: &Database,
+    catalog: &Catalog,
+    storage: &StorageEngine,
+    cache: &mut PersistCache,
+) -> BqResult<()> {
     let cat_bytes = serde_json::to_vec(catalog)
         .map_err(|e| BqError::internal(format!("Failed to serialize catalog: {e}")))?;
 
@@ -186,15 +277,13 @@ pub fn save_snapshot_incremental(
 
     let mut dirty: Vec<DirtyEntry> = Vec::new();
     for (k, arc) in live_tables {
-        let unchanged = cache
-            .saved
-            .get(k)
-            .is_some_and(|prev| Arc::ptr_eq(prev, arc));
+        let ver = arc.version();
+        let unchanged = cache.saved.get(k).is_some_and(|&prev| prev == ver);
         if !unchanged {
             let encoded = encode_table_storage(arc.as_ref());
             let bytes = serde_json::to_vec(&encoded)
                 .map_err(|e| BqError::internal(format!("Failed to serialize table: {e}")))?;
-            dirty.push((k.clone(), Arc::clone(arc), bytes));
+            dirty.push((k.clone(), ver, bytes));
         }
     }
 
@@ -217,12 +306,12 @@ pub fn save_snapshot_incremental(
             let _ = data_tbl.remove(encoded.as_str());
             cache.saved.remove(rk);
         }
-        for (k, arc, bytes) in dirty {
+        for (k, ver, bytes) in dirty {
             let encoded = encode_table_key(&k);
             data_tbl
                 .insert(encoded.as_str(), bytes.as_slice())
                 .map_err(|e| BqError::internal(format!("redb table insert failed: {e}")))?;
-            cache.saved.insert(k, arc);
+            cache.saved.insert(k, ver);
         }
     }
     write_txn
@@ -236,8 +325,11 @@ pub fn load_snapshot(path: &Path) -> BqResult<Option<(Catalog, StorageEngine)>> 
     if !path.exists() {
         return Ok(None);
     }
-    let db = Database::create(path)
-        .map_err(|e| BqError::internal(format!("Failed to open redb database: {e}")))?;
+    let db = open_redb_with_retry(path)?;
+    load_from_db(&db)
+}
+
+fn load_from_db(db: &Database) -> BqResult<Option<(Catalog, StorageEngine)>> {
     let read_txn = db
         .begin_read()
         .map_err(|e| BqError::internal(format!("redb read txn failed: {e}")))?;
@@ -324,5 +416,33 @@ mod tests {
         assert_eq!(decoded.current.len(), 1);
         assert_eq!(decoded.current.to_rows(), vec![vec![BqValue::Int64(42)]]);
         let _ = TableRef::new("p", "d", "t");
+    }
+
+    #[test]
+    fn persist_handle_seeds_cache_on_load_and_saves_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("handle.redb");
+        let tref = TableRef::new("local", "ds", "t");
+        {
+            let mut handle = PersistHandle::open(&db_path).unwrap();
+            let mut cat = Catalog::new("local");
+            cat.create_dataset("local", crate::catalog::DatasetMeta::new("ds", "US"), false)
+                .unwrap();
+            let mut store = StorageEngine::new();
+            store.reset_table_rows(&tref, vec![vec![BqValue::Int64(1)]]);
+            handle.save_incremental(&cat, &store).unwrap();
+        }
+        let mut handle = PersistHandle::open(&db_path).unwrap();
+        let (cat, mut store) = handle.load_snapshot().unwrap().unwrap();
+        // Loaded table version is seeded into cache so unchanged tables are skipped.
+        assert_eq!(handle.cache.saved.len(), 1);
+        store
+            .insert_rows(&tref, vec![vec![BqValue::Int64(2)]])
+            .unwrap();
+        handle.save_incremental(&cat, &store).unwrap();
+        drop(handle);
+
+        let (_, reloaded) = load_snapshot(&db_path).unwrap().unwrap();
+        assert_eq!(reloaded.row_count(&tref), 2);
     }
 }

@@ -408,7 +408,7 @@ fn exec_truncate(
 ) -> BqResult<QueryResult> {
     let tref = catalog.resolve_table_name(&stmt.table)?;
     let _ = catalog.get_table(&tref)?;
-    let count = u64::try_from(storage.read_rows(&tref).len()).unwrap_or(u64::MAX);
+    let count = u64::try_from(storage.row_count(&tref)).unwrap_or(u64::MAX);
     storage.replace_rows(&tref, Vec::new());
     Ok(QueryResult::affected(count))
 }

@@ -1,5 +1,5 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, OnceLock};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -8,6 +8,7 @@ use boa_engine::object::ObjectInitializer;
 use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{js_string, Context, JsObject, JsString, JsValue, Source};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use parking_lot::Mutex;
 
 use crate::ast::{DataTypeAst, RoutineParam};
 use crate::error::{BqError, BqResult};
@@ -18,16 +19,51 @@ const MAX_SAFE_JS_INT: i64 = 9_007_199_254_740_991;
 const MAX_SAFE_JS_INT_F64: f64 = 9_007_199_254_740_991.0;
 const LOOP_ITERATION_LIMIT: u64 = 1_000_000;
 const RECURSION_LIMIT: usize = 128;
-const MAX_CACHED_JS_FNS: usize = 256;
+const MAX_CACHED_JS_FNS: usize = 64;
+const GC_EVERY_CALLS: u32 = 256;
 
 struct JsRuntime {
     ctx: Context,
     initial_global_keys: HashSet<String>,
     compiled_fns: HashMap<(String, String), JsObject>,
+    calls_since_gc: u32,
 }
 
-thread_local! {
-    static JS_RUNTIME: RefCell<JsRuntime> = RefCell::new(new_sandboxed_runtime());
+struct JsRequest {
+    param_list: String,
+    param_count: usize,
+    args: Vec<BqValue>,
+    code: String,
+    target_ty: Option<BqType>,
+    reply: mpsc::SyncSender<BqResult<BqValue>>,
+}
+
+static JS_WORKER: OnceLock<Option<Mutex<mpsc::Sender<JsRequest>>>> = OnceLock::new();
+
+fn js_worker() -> BqResult<&'static Mutex<mpsc::Sender<JsRequest>>> {
+    let opt = JS_WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<JsRequest>();
+        std::thread::Builder::new()
+            .name("bq-js-udf".to_owned())
+            .spawn(move || {
+                let mut rt = new_sandboxed_runtime();
+                while let Ok(req) = rx.recv() {
+                    let res = eval_in_runtime(
+                        &mut rt,
+                        &req.param_list,
+                        req.param_count,
+                        &req.args,
+                        &req.code,
+                        req.target_ty.as_ref(),
+                    );
+                    let _ = req.reply.send(res);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(tx))
+    });
+    opt.as_ref()
+        .ok_or_else(|| BqError::internal("Failed to start JavaScript UDF worker thread"))
 }
 
 fn new_sandboxed_runtime() -> JsRuntime {
@@ -46,10 +82,11 @@ fn new_sandboxed_runtime() -> JsRuntime {
         ctx,
         initial_global_keys,
         compiled_fns: HashMap::new(),
+        calls_since_gc: 0,
     }
 }
 
-/// Evaluates a `BigQuery` JavaScript UDF body in a sandboxed `boa_engine` runtime.
+/// Evaluates a `BigQuery` JavaScript UDF body in a shared sandboxed `boa_engine` worker.
 pub(super) fn eval_js_udf(
     params: &[RoutineParam],
     args: &[BqValue],
@@ -57,12 +94,28 @@ pub(super) fn eval_js_udf(
     returns: Option<&DataTypeAst>,
 ) -> BqResult<BqValue> {
     let target_ty = returns.map(DataTypeAst::to_bq_type).transpose()?;
-    JS_RUNTIME.with(|cell| {
-        let mut guard = cell.try_borrow_mut().map_err(|_| {
-            BqError::semantic("Re-entrant JavaScript UDF invocation is not supported")
-        })?;
-        eval_in_runtime(&mut guard, params, args, code, target_ty.as_ref())
-    })
+    let param_list = params
+        .iter()
+        .map(|p| p.name.value.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let req = JsRequest {
+        param_list,
+        param_count: params.len(),
+        args: args.to_vec(),
+        code: code.to_owned(),
+        target_ty,
+        reply: reply_tx,
+    };
+    let tx_guard = js_worker()?.lock();
+    tx_guard
+        .send(req)
+        .map_err(|_| BqError::internal("JavaScript UDF worker channel closed"))?;
+    drop(tx_guard);
+    reply_rx
+        .recv()
+        .map_err(|_| BqError::internal("JavaScript UDF worker disconnected"))?
 }
 
 fn get_or_compile_js_fn(rt: &mut JsRuntime, param_list: &str, code: &str) -> BqResult<JsObject> {
@@ -81,6 +134,7 @@ fn get_or_compile_js_fn(rt: &mut JsRuntime, param_list: &str, code: &str) -> BqR
         .clone();
     if rt.compiled_fns.len() >= MAX_CACHED_JS_FNS {
         rt.compiled_fns.clear();
+        boa_engine::gc::force_collect();
     }
     rt.compiled_fns.insert(cache_key, fn_obj.clone());
     Ok(fn_obj)
@@ -102,20 +156,16 @@ fn cleanup_global_props(rt: &mut JsRuntime) {
 
 fn eval_in_runtime(
     rt: &mut JsRuntime,
-    params: &[RoutineParam],
+    param_list: &str,
+    param_count: usize,
     args: &[BqValue],
     code: &str,
     target_ty: Option<&BqType>,
 ) -> BqResult<BqValue> {
-    let param_list = params
-        .iter()
-        .map(|p| p.name.value.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let fn_obj = get_or_compile_js_fn(rt, &param_list, code)?;
+    let fn_obj = get_or_compile_js_fn(rt, param_list, code)?;
 
-    let mut js_args = Vec::with_capacity(params.len());
-    for (idx, _) in params.iter().enumerate() {
+    let mut js_args = Vec::with_capacity(param_count);
+    for idx in 0..param_count {
         let val = args.get(idx).unwrap_or(&BqValue::Null);
         js_args.push(bq_to_js(val, &mut rt.ctx)?);
     }
@@ -128,6 +178,11 @@ fn eval_in_runtime(
         Err(err) => Err(err),
     };
     cleanup_global_props(rt);
+    rt.calls_since_gc = rt.calls_since_gc.saturating_add(1);
+    if rt.calls_since_gc >= GC_EVERY_CALLS {
+        rt.calls_since_gc = 0;
+        boa_engine::gc::force_collect();
+    }
     out
 }
 
