@@ -5,8 +5,12 @@ use bq_lite_server::grpc::serve_grpc_with_listener;
 use bq_lite_server::repl::{run_exec, run_repl, OutputFormat};
 use bq_lite_server::{build_router, ServerState};
 use clap::{Parser, Subcommand};
+use mimalloc::MiMalloc;
 use tokio::net::TcpListener;
 use tracing::info;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 #[derive(Debug, Parser)]
 #[command(

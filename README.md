@@ -2,7 +2,7 @@
 
 A pure-Rust, embedded **GoogleSQL (BigQuery) engine** and **BigQuery REST API v2 + gRPC Storage Read/Write server** for fast local development, CI, dbt pipelines, and AI coding agents.
 
-Zero C/C++, zero SQLite, zero ZetaSQL/Bazel, zero Docker dependency.
+Zero SQLite, zero ZetaSQL/Bazel, zero Docker dependency (`bq-lite-core` is 100% pure Rust; `bq-lite-server` uses `mimalloc` as its global allocator for low-RSS multi-threaded workloads).
 
 ## Highlights
 

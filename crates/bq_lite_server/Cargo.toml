@@ -17,6 +17,7 @@ base64 = "0.22"
 bq-lite-core = { path = "../bq_lite_core" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
 parking_lot = "0.12"
 prost = "0.13"
 serde = { version = "1", features = ["derive"] }
