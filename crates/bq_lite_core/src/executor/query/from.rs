@@ -348,6 +348,9 @@ pub(super) fn eval_table_factor(
             spec,
             alias,
         } => {
+            if is_value_table_factor(source) {
+                return Err(BqError::query("PIVOT is not allowed on value tables"));
+            }
             let src = eval_table_factor(source, corr_row, ctx)?;
             let schema = src
                 .is_empty()
@@ -366,8 +369,11 @@ pub(super) fn eval_table_factor(
             spec,
             alias,
         } => {
+            if is_value_table_factor(source) {
+                return Err(BqError::query("UNPIVOT is not allowed on value tables"));
+            }
             let src = eval_table_factor(source, corr_row, ctx)?;
-            apply_unpivot(src, spec, alias.as_ref().map(|a| a.value.as_str()))
+            apply_unpivot(src, spec, alias.as_ref().map(|a| a.value.as_str()), ctx)
         }
         TableFactor::TableSample {
             source,
@@ -375,6 +381,11 @@ pub(super) fn eval_table_factor(
             is_percent,
             ..
         } => {
+            if matches!(source.as_ref(), TableFactor::TableSample { .. }) {
+                return Err(BqError::query(
+                    "Unsupported combination of table operators: repeated TABLESAMPLE",
+                ));
+            }
             let src = eval_table_factor(source, corr_row, ctx)?;
             super::pivot::apply_tablesample(src, amount, *is_percent, ctx)
         }
@@ -385,6 +396,14 @@ pub(super) fn eval_table_factor(
             Ok(eval_table_with_joins_first(Some(twj), None, None, ctx)?.0)
         }
     }
+}
+
+fn is_value_table_factor(factor: &TableFactor) -> bool {
+    matches!(
+        factor,
+        TableFactor::Derived { query, .. }
+            if matches!(&query.body, crate::ast::SetExpr::Select(sel) if sel.as_kind.is_some())
+    )
 }
 
 fn eval_table_factor_table(
@@ -401,7 +420,8 @@ fn eval_table_factor_table(
         if let Ok(BqValue::Array(_) | BqValue::Null) =
             eval_expr(&path_expr, corr_row.unwrap_or(&empty), ctx)
         {
-            return eval_unnest(&path_expr, alias, None, corr_row, ctx);
+            let eff_alias = alias.or_else(|| name.parts.last());
+            return eval_unnest(&path_expr, eff_alias, None, corr_row, ctx);
         }
     }
     let rows = eval_table_ref(name, alias.map(|a| a.value.as_str()), system_time, ctx)?;
@@ -425,6 +445,14 @@ fn eval_table_ref(
         ctx.governance.job_provider.as_deref(),
     )? {
         return Ok(info_rows);
+    }
+    if let [single_part] = name.parts.as_slice() {
+        if let Some(cte_res) = ctx.ctes.get(&single_part.value.to_ascii_lowercase()) {
+            return Ok(EvalRow::from_query_result(
+                Some(alias.unwrap_or(&single_part.value)),
+                cte_res,
+            ));
+        }
     }
     let parts = name.normalized_parts();
     if let [single] = parts.as_slice() {

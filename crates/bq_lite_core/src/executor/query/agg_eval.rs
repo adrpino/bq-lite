@@ -171,6 +171,11 @@ fn eval_grouped_ident(
             "SELECT/HAVING expression references column {name} which is neither grouped nor aggregated"
         )));
     }
+    if sample.resolve_range_var_struct(name).is_some() {
+        return Err(BqError::query(format!(
+            "SELECT/HAVING expression references table alias {name} which is neither grouped nor aggregated"
+        )));
+    }
     eval_expr(expr, sample, ctx)
 }
 
@@ -448,10 +453,12 @@ fn eval_grouped_struct(
     let mut out = Vec::with_capacity(fields.len());
     for f in fields {
         let value = eval_grouped_expr(&f.expr, bucket, keys, ctx)?;
-        out.push(BqStructFieldValue {
-            name: f.name.as_ref().map(|n| n.value.clone()),
-            value,
-        });
+        let name = f
+            .name
+            .as_ref()
+            .map(|n| n.value.clone())
+            .or_else(|| crate::executor::evaluator::infer_expr_col_name(&f.expr));
+        out.push(BqStructFieldValue { name, value });
     }
     Ok(BqValue::Struct(out))
 }
@@ -616,6 +623,15 @@ fn eval_grouping_fn(call: &crate::ast::FunctionCall, keys: &GroupedKeys<'_>) -> 
         .active
         .iter()
         .any(|(k, _)| expr_eq_gb(k, &arg.expr) || expr_eq_gb(k, target));
+    let is_rolled_up = keys
+        .rolled_up
+        .iter()
+        .any(|k| expr_eq_gb(k, &arg.expr) || expr_eq_gb(k, target));
+    if !is_active && !is_rolled_up {
+        return Err(BqError::query(
+            "GROUPING must have an argument that exists within the group-by expression list",
+        ));
+    }
     Ok(BqValue::Int64(i64::from(!is_active)))
 }
 

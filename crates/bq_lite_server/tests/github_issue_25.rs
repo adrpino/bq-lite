@@ -75,8 +75,11 @@ async fn issue_25_use_int64_timestamp_jobs_and_sync_queries() {
     assert_eq!(cells[4]["v"][1]["v"], JsonValue::Null);
     assert_eq!(cells[5]["v"]["f"][0]["v"], "1796040000123456");
     assert_eq!(cells[5]["v"]["f"][1]["v"][0]["v"], "1000005");
-    assert_eq!(cells[6]["v"]["start"], "1796040000000000");
-    assert_eq!(cells[6]["v"]["end"], "1796040001500000");
+    assert_eq!(cells[6]["v"], "[1796040000000000, 1796040001500000)");
+    assert_eq!(
+        int64_res["schema"]["fields"][6]["rangeElementType"]["type"],
+        "TIMESTAMP"
+    );
 
     // jobs.query (POST /queries) with formatOptions.useInt64Timestamp in JSON body
     let sync_int64: JsonValue = client

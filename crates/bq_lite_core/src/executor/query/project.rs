@@ -196,6 +196,11 @@ pub(super) fn expand_struct_star_value(
     let BqValue::Struct(fields) = val else {
         return Err(BqError::query("Expression.* requires a STRUCT value"));
     };
+    if fields.is_empty() {
+        return Err(BqError::query(
+            "Star expansion is not allowed on a struct with zero fields",
+        ));
+    }
     for field in fields {
         let ty = field.value.infer_type()?;
         let name = field.name.unwrap_or_else(|| {
@@ -302,6 +307,8 @@ fn expand_wildcard(
     if !matched_any {
         if let Some(q) = qualifier {
             expand_struct_wildcard(row, q, except, replace, ctx, out)?;
+        } else {
+            return Err(BqError::query("SELECT * would expand to zero columns"));
         }
     }
     Ok(())
@@ -325,11 +332,14 @@ fn expand_struct_wildcard(
         ),
         _ => return Ok(()),
     };
-    let Ok(val) = eval_expr(&struct_expr, row, ctx) else {
-        return Ok(());
-    };
+    let val = eval_expr(&struct_expr, row, ctx)?;
     match val {
         BqValue::Struct(fields) => {
+            if fields.is_empty() {
+                return Err(BqError::query(
+                    "Star expansion is not allowed on a struct with zero fields",
+                ));
+            }
             let struct_row = build_struct_eval_row(row, &fields)?;
             for (i, sf) in fields.iter().enumerate() {
                 let fname = sf.name.clone().unwrap_or_else(|| format!("f{i}_"));
@@ -378,7 +388,9 @@ fn expand_struct_wildcard(
         | BqValue::Json(_)
         | BqValue::Geography(_)
         | BqValue::Range(_)
-        | BqValue::Array(_) => {}
+        | BqValue::Array(_) => {
+            return Err(BqError::query("Cannot expand '*' on non-STRUCT value"));
+        }
     }
     Ok(())
 }

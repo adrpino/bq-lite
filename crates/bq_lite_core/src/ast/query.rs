@@ -239,6 +239,8 @@ pub struct PipeGroupByItem {
 pub enum PipeOp {
     Where(Box<Expr>),
     Select {
+        distinct: bool,
+        as_kind: Option<SelectAsKind>,
         items: Vec<SelectItem>,
         window: Vec<NamedWindowDef>,
     },

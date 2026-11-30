@@ -21,6 +21,16 @@ pub(super) fn eval_with_clause(
     enclosing_query: Option<&Query>,
     ctx: &mut ExecContext<'_>,
 ) -> BqResult<()> {
+    let mut seen_names = BTreeSet::new();
+    for cte in &with.ctes {
+        let lower = cte.name.value.to_ascii_lowercase();
+        if !seen_names.insert(lower) {
+            return Err(BqError::query(format!(
+                "Duplicate alias {} for WITH subquery",
+                cte.name.value
+            )));
+        }
+    }
     let needed = enclosing_query
         .filter(|_| !with.recursive)
         .map(|q| compute_referenced_ctes(with, q));
@@ -29,15 +39,24 @@ pub(super) fn eval_with_clause(
     } else {
         (0..with.ctes.len()).collect()
     };
+    let mut visible_ctes: BTreeSet<String> = ctx.ctes.keys().cloned().collect();
     for idx in order {
         let Some(cte) = with.ctes.get(idx) else {
             continue;
         };
         let key = cte.name.value.to_ascii_lowercase();
         if needed.as_ref().is_some_and(|set| !set.contains(&key)) {
+            validate_unused_cte_tables(&cte.query, &visible_ctes, ctx)?;
+            visible_ctes.insert(key);
             continue;
         }
         let is_self_rec = with.recursive && query_references_table(&cte.query, &key);
+        if !is_self_rec && cte.depth_spec.is_some() {
+            return Err(BqError::query(format!(
+                "Recursion depth modifier is not allowed for non-recursive CTE named {}",
+                cte.name.value
+            )));
+        }
         let mut qr = if is_self_rec {
             eval_recursive_cte(cte, ctx)?
         } else {
@@ -54,7 +73,46 @@ pub(super) fn eval_with_clause(
                 col.name.clone_from(&alias.value);
             }
         }
+        visible_ctes.insert(key.clone());
         ctx.ctes.insert(key, std::sync::Arc::new(qr));
+    }
+    Ok(())
+}
+
+fn validate_unused_cte_tables(
+    query: &Query,
+    visible_ctes: &BTreeSet<String>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<()> {
+    let mut inner_visible = visible_ctes.clone();
+    if let Some(ref inner_with) = query.with {
+        for c in &inner_with.ctes {
+            inner_visible.insert(c.name.value.to_ascii_lowercase());
+        }
+    }
+    let mut refs = BTreeSet::new();
+    collect_query_table_refs(query, &mut refs);
+    for tname in refs {
+        if inner_visible.contains(&tname) {
+            continue;
+        }
+        let temp_ref =
+            crate::catalog::TableRef::new(ctx.catalog.default_project(), "__temp", &tname);
+        if ctx.catalog.get_table(&temp_ref).is_ok() {
+            continue;
+        }
+        let obj = crate::ast::ObjectName {
+            parts: tname.split('.').map(crate::ast::Ident::unquoted).collect(),
+        };
+        if let Ok(tref) = ctx.catalog.resolve_table_name(&obj) {
+            if tref.table.ends_with('*') || ctx.catalog.get_table(&tref).is_ok() {
+                continue;
+            }
+        }
+        if tname.contains("information_schema") || tname.contains("__tables__") {
+            continue;
+        }
+        return Err(BqError::not_found(format!("Table not found: {tname}")));
     }
     Ok(())
 }
@@ -198,13 +256,28 @@ fn split_recursive_query<'a>(
     cte_key: &str,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Option<RecursiveParts<'a>>> {
-    if let Some((quantifier, by_name, base_expr, rec_expr)) =
+    if query.pipe_ops.is_empty()
+        && query.order_by.is_empty()
+        && query.limit.is_none()
+        && query.offset.is_none()
+    {
+        if let SetExpr::Query(inner) = &query.body {
+            return split_recursive_query(inner, cte_key, ctx);
+        }
+    }
+    if let Some((quantifier, correspondence, base_expr, rec_expr)) =
         split_recursive_union(&query.body, cte_key)
     {
+        if !query.pipe_ops.is_empty() {
+            return Err(BqError::query(
+                "Recursive query does not have the form <non-recursive-term> UNION [ALL|DISTINCT] <recursive-term>",
+            ));
+        }
+        validate_recursive_correspondence(correspondence)?;
         let base_qr = execute_set_expr(base_expr, ctx)?;
         return Ok(Some(RecursiveParts {
             quantifier,
-            by_name,
+            by_name: !matches!(correspondence, crate::ast::SetCorrespondence::Positional),
             base_qr,
             rec_term: RecTerm::SetExpr(rec_expr),
         }));
@@ -218,6 +291,7 @@ fn split_recursive_query<'a>(
     {
         if let [rec_q] = queries.as_slice() {
             if query_references_table(rec_q, cte_key) {
+                validate_recursive_correspondence(correspondence)?;
                 let base_q = Query {
                     with: None,
                     body: query.body.clone(),
@@ -244,6 +318,19 @@ fn split_recursive_query<'a>(
     Ok(None)
 }
 
+fn validate_recursive_correspondence(
+    correspondence: &crate::ast::SetCorrespondence,
+) -> BqResult<()> {
+    if let crate::ast::SetCorrespondence::ByName { mode, .. } = correspondence {
+        if !matches!(mode, crate::ast::SetColumnMatchMode::Strict) {
+            return Err(BqError::query(
+                "Only STRICT CORRESPONDING is supported in recursive queries",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_depth_bounds(cte: &Cte, ctx: &ExecContext<'_>) -> BqResult<DepthBounds> {
     let Some(ref ds) = cte.depth_spec else {
         return Ok(DepthBounds {
@@ -261,6 +348,13 @@ fn resolve_depth_bounds(cte: &Cte, ctx: &ExecContext<'_>) -> BqResult<DepthBound
     };
     let min_depth = ds.min_depth.as_deref().map(eval_i64).transpose()?;
     let max_depth = ds.max_depth.as_deref().map(eval_i64).transpose()?;
+    if let (Some(lo), Some(hi)) = (min_depth, max_depth) {
+        if lo > hi {
+            return Err(BqError::query(format!(
+                "WITH DEPTH expects lower bound ({lo}) no larger than upper bound ({hi})"
+            )));
+        }
+    }
     let alias = ds.alias.as_ref().map(|a| a.value.clone());
     Ok(DepthBounds {
         alias,
@@ -296,7 +390,12 @@ fn apply_depth_filter(mut qr: QueryResult, depths: &[i64], bounds: &DepthBounds)
 fn split_recursive_union<'a>(
     expr: &'a SetExpr,
     cte_key: &str,
-) -> Option<(SetQuantifier, bool, &'a SetExpr, &'a SetExpr)> {
+) -> Option<(
+    SetQuantifier,
+    &'a crate::ast::SetCorrespondence,
+    &'a SetExpr,
+    &'a SetExpr,
+)> {
     match expr {
         SetExpr::SetOperation {
             op: SetOpKind::Union,
@@ -304,14 +403,14 @@ fn split_recursive_union<'a>(
             correspondence,
             left,
             right,
-        } if set_expr_references_table(right, cte_key) => Some((
-            *quantifier,
-            !matches!(correspondence, crate::ast::SetCorrespondence::Positional),
-            left.as_ref(),
-            right.as_ref(),
-        )),
-        SetExpr::Query(q) => split_recursive_union(&q.body, cte_key),
-        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::SetOperation { .. } => None,
+        } if set_expr_references_table(right, cte_key) => {
+            Some((*quantifier, correspondence, left.as_ref(), right.as_ref()))
+        }
+        SetExpr::Query(q) if q.pipe_ops.is_empty() => split_recursive_union(&q.body, cte_key),
+        SetExpr::Select(_)
+        | SetExpr::Values(_)
+        | SetExpr::Query(_)
+        | SetExpr::SetOperation { .. } => None,
     }
 }
 

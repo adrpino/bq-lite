@@ -134,6 +134,24 @@ impl<'a> ExecContext<'a> {
     }
 
     #[must_use]
+    pub(super) fn without_outer(&self) -> ExecContext<'_> {
+        ExecContext {
+            catalog: self.catalog,
+            storage: self.storage,
+            ctes: self.ctes.clone(),
+            params: self.params.clone(),
+            positional_params: self.positional_params.clone(),
+            vars: self.vars.clone(),
+            sys_vars: self.sys_vars.clone(),
+            outer_rows: Vec::new(),
+            now: self.now,
+            governance: self.governance.clone(),
+            impure: self.impure,
+            subquery_cache: RefCell::new(SubqueryCache::default()),
+        }
+    }
+
+    #[must_use]
     pub(super) fn with_outer<'b>(&'b self, outer: &'b EvalRow) -> ExecContext<'b> {
         let mut outer_rows = self.outer_rows.clone();
         outer_rows.push(OuterRow {

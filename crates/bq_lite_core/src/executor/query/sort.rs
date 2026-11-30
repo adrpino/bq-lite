@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::ast::{Expr, OrderByExpr};
+use crate::ast::{Expr, Literal, OrderByExpr, UnaryOp};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowSchema};
 use crate::executor::evaluator::{compare_values, eval_expr};
@@ -143,24 +143,8 @@ pub(super) fn apply_order_by_with_source(
         let mut merged_cache: Option<EvalRow> = None;
         let mut keys = Vec::with_capacity(order_by.len());
         for ob in order_by {
-            let val = if let Expr::Literal(crate::ast::Literal::Int(pos)) = ob.expr {
-                let col_idx = usize::try_from(pos - 1).map_err(|_| {
-                    BqError::query(format!("ORDER BY position {pos} is out of range"))
-                })?;
-                proj_row.values.get(col_idx).cloned().ok_or_else(|| {
-                    BqError::query(format!("ORDER BY position {pos} out of range"))
-                })?
-            } else if let Ok(v) = eval_expr(&ob.expr, proj_row, ctx) {
-                v
-            } else {
-                let fallback = merged_cache.get_or_insert_with(|| {
-                    source_rows.get(idx).map_or_else(
-                        || proj_row.clone(),
-                        |src| merge_proj_and_source(proj_row, src),
-                    )
-                });
-                eval_expr(&ob.expr, fallback, ctx)?
-            };
+            let val =
+                eval_order_by_expr(ob, proj_row, source_rows.get(idx), &mut merged_cache, ctx)?;
             keys.push(val);
         }
         keyed.push((idx, keys));
@@ -170,6 +154,77 @@ pub(super) fn apply_order_by_with_source(
     for (slot, (orig_idx, _)) in projected.iter_mut().zip(keyed) {
         if let Some(row) = moved.get_mut(orig_idx) {
             *slot = std::mem::take(row);
+        }
+    }
+    Ok(())
+}
+
+fn eval_order_by_expr(
+    ob: &OrderByExpr,
+    proj_row: &EvalRow,
+    src_row: Option<&EvalRow>,
+    merged_cache: &mut Option<EvalRow>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<BqValue> {
+    if let Expr::Literal(lit) = &ob.expr {
+        if let Literal::Int(pos) = lit {
+            let col_idx = usize::try_from(*pos - 1)
+                .map_err(|_| BqError::query(format!("ORDER BY position {pos} is out of range")))?;
+            return proj_row
+                .values
+                .get(col_idx)
+                .cloned()
+                .ok_or_else(|| BqError::query(format!("ORDER BY position {pos} out of range")));
+        }
+        return Err(BqError::query("Cannot ORDER BY literal values"));
+    }
+    if let Expr::Unary {
+        op: UnaryOp::Minus,
+        expr,
+    } = &ob.expr
+    {
+        if matches!(expr.as_ref(), Expr::Literal(Literal::Int(_))) {
+            return Err(BqError::query(
+                "ORDER BY column number item is out of range",
+            ));
+        }
+    }
+    check_order_by_select_ambiguity(&ob.expr, proj_row)?;
+    if let Ok(v) = eval_expr(&ob.expr, proj_row, ctx) {
+        return Ok(v);
+    }
+    let fallback = merged_cache.get_or_insert_with(|| {
+        src_row.map_or_else(
+            || proj_row.clone(),
+            |src| merge_proj_and_source(proj_row, src),
+        )
+    });
+    eval_expr(&ob.expr, fallback, ctx)
+}
+
+fn check_order_by_select_ambiguity(expr: &Expr, proj_row: &EvalRow) -> BqResult<()> {
+    let lead_name = if let Expr::Ident(id) = expr {
+        Some(id.value.as_str())
+    } else if let Expr::CompoundIdent(parts) = expr {
+        parts.first().map(|p| p.value.as_str())
+    } else if let Expr::FieldAccess { expr: base, .. } = expr {
+        if let Expr::Ident(id) = base.as_ref() {
+            Some(id.value.as_str())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(name) = lead_name {
+        let count = proj_row
+            .schema
+            .cols
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(name))
+            .count();
+        if count > 1 {
+            return Err(BqError::query(format!("Column name {name} is ambiguous")));
         }
     }
     Ok(())
@@ -214,8 +269,9 @@ pub(super) fn eval_limit_offset_bounds(
     ctx: &ExecContext<'_>,
 ) -> BqResult<(usize, Option<usize>)> {
     let empty = EvalRow::default();
+    let const_ctx = ctx.without_outer();
     let skip = if let Some(off_expr) = offset {
-        let BqValue::Int64(n) = eval_expr(off_expr, &empty, ctx)? else {
+        let BqValue::Int64(n) = eval_expr(off_expr, &empty, &const_ctx)? else {
             return Err(BqError::query("OFFSET must evaluate to INT64"));
         };
         if n < 0 {
@@ -226,7 +282,7 @@ pub(super) fn eval_limit_offset_bounds(
         0
     };
     let take = if let Some(lim_expr) = limit {
-        let BqValue::Int64(n) = eval_expr(lim_expr, &empty, ctx)? else {
+        let BqValue::Int64(n) = eval_expr(lim_expr, &empty, &const_ctx)? else {
             return Err(BqError::query("LIMIT must evaluate to INT64"));
         };
         if n < 0 {

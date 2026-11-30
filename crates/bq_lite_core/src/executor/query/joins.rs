@@ -345,7 +345,9 @@ pub(super) fn try_eval_correlated_array_ref(
     let empty = EvalRow::default();
     match eval_expr(&expr, &empty, ctx) {
         Ok(BqValue::Array(_) | BqValue::Null) => {
-            let alias_id = alias.map(crate::ast::Ident::unquoted);
+            let alias_id = alias
+                .map(crate::ast::Ident::unquoted)
+                .or_else(|| name.parts.last().cloned());
             let rows = super::from::eval_unnest(&expr, alias_id.as_ref(), None, None, ctx)?;
             Ok(Some(rows))
         }

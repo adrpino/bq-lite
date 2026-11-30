@@ -11,7 +11,7 @@ use crate::executor::context::{EvalRow, ExecContext};
 use crate::executor::evaluator::{eval_expr, values_distinct_eq};
 use crate::types::BqValue;
 
-use super::agg::{execute_grouped_select_with_order, expr_has_aggregate};
+use super::agg::{execute_pipe_grouped_select_with_order, expr_has_aggregate};
 use super::agg_grouping::expr_eq_gb;
 use super::exec_util::hash_value_slice;
 use super::execute_query;
@@ -32,6 +32,7 @@ pub(super) fn pipe_aggregate(
     group_and_order_by: bool,
     ctx: &ExecContext<'_>,
 ) -> BqResult<PipeState> {
+    validate_pipe_group_by(aggs, group_by)?;
     let mut projection = Vec::with_capacity(group_by.len() + aggs.len());
     let mut gb_items = Vec::with_capacity(group_by.len());
     let mut order_by = Vec::new();
@@ -80,8 +81,13 @@ pub(super) fn pipe_aggregate(
         qualify: None,
         window: Vec::new(),
     };
-    let (mut out_rows, _, _) =
-        execute_grouped_select_with_order(&dummy_sel, &order_by, &state.rows, &state.schema, ctx)?;
+    let (mut out_rows, _, _) = execute_pipe_grouped_select_with_order(
+        &dummy_sel,
+        &order_by,
+        &state.rows,
+        &state.schema,
+        ctx,
+    )?;
     if !order_by.is_empty() {
         apply_order_by(&mut out_rows, &order_by, ctx)?;
     }
@@ -90,6 +96,69 @@ pub(super) fn pipe_aggregate(
         rows: out_rows,
         schema: out_schema,
     })
+}
+
+fn validate_pipe_group_by(aggs: &[PipeOrderedItem], group_by: &[PipeGroupByItem]) -> BqResult<()> {
+    let has_empty_tuple = group_by
+        .iter()
+        .any(|g| matches!(&g.item, GroupByItem::Tuple(v) if v.is_empty()));
+    let all_empty_tuples = !group_by.is_empty()
+        && group_by
+            .iter()
+            .all(|g| matches!(&g.item, GroupByItem::Tuple(v) if v.is_empty()));
+    if aggs.is_empty() && (group_by.is_empty() || all_empty_tuples) {
+        return Err(BqError::query(
+            "Pipe AGGREGATE cannot have both an empty aggregate list and an empty GROUP BY",
+        ));
+    }
+    if has_empty_tuple && group_by.len() > 1 {
+        return Err(BqError::query(
+            "GROUP BY () is only allowed when there are no other grouping items",
+        ));
+    }
+    for gb in group_by {
+        validate_pipe_gb_item(&gb.item)?;
+    }
+    Ok(())
+}
+
+fn validate_pipe_gb_item(item: &GroupByItem) -> BqResult<()> {
+    match item {
+        GroupByItem::Expr(e) => validate_pipe_gb_expr(e),
+        GroupByItem::Tuple(exprs) => {
+            for e in exprs {
+                validate_pipe_gb_expr(e)?;
+            }
+            Ok(())
+        }
+        GroupByItem::Rollup(groups) | GroupByItem::Cube(groups) => {
+            for g in groups {
+                for e in g {
+                    validate_pipe_gb_expr(e)?;
+                }
+            }
+            Ok(())
+        }
+        GroupByItem::GroupingSets(subs) => {
+            for s in subs {
+                validate_pipe_gb_item(s)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_pipe_gb_expr(expr: &Expr) -> BqResult<()> {
+    if let Expr::Literal(lit) = super::agg_grouping::unwrap_grouped(expr) {
+        return if matches!(lit, Literal::Int(_)) {
+            Err(BqError::query(
+                "GROUP BY ordinal not allowed in pipe AGGREGATE",
+            ))
+        } else {
+            Err(BqError::query("Cannot GROUP BY literal values"))
+        };
+    }
+    Ok(())
 }
 
 pub(super) fn pipe_order_by(
@@ -362,8 +431,9 @@ pub(super) fn pipe_unpivot(
     state: PipeState,
     spec: &UnpivotSpec,
     alias: Option<&Ident>,
+    ctx: &ExecContext<'_>,
 ) -> BqResult<PipeState> {
-    let rows = apply_unpivot(state.rows, spec, alias.map(|a| a.value.as_str()))?;
+    let rows = apply_unpivot(state.rows, spec, alias.map(|a| a.value.as_str()), ctx)?;
     let schema = rows.first().map(null_out_eval_row).unwrap_or_default();
     Ok(PipeState { rows, schema })
 }

@@ -25,7 +25,7 @@ mod window;
 mod window_fns;
 mod window_frames;
 
-use crate::ast::{Expr, OrderByExpr, Query, Select, SelectAsKind, SetExpr};
+use crate::ast::{Expr, OrderByExpr, Query, Select, SelectAsKind, SelectItem, SetExpr};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext};
 use crate::executor::evaluator::eval_expr;
@@ -178,6 +178,68 @@ fn compute_early_scan_limit(
     Ok(take.map(|t| skip.saturating_add(t)))
 }
 
+fn validate_select_clauses(
+    select: &Select,
+    order_by: &[OrderByExpr],
+    has_grouping: bool,
+    has_windows: bool,
+) -> BqResult<()> {
+    for item in &select.projection {
+        if let SelectItem::Wildcard { replace, .. } = item {
+            if replace.iter().any(|r| window::expr_has_window(&r.expr)) {
+                return Err(BqError::query(
+                    "Cannot use analytic functions inside SELECT * REPLACE",
+                ));
+            }
+        }
+    }
+    if select.from.is_empty() {
+        if select.where_clause.is_some() {
+            return Err(BqError::query(
+                "Query without FROM clause cannot have a WHERE clause",
+            ));
+        }
+        if select.qualify.is_some() {
+            return Err(BqError::query(
+                "Query without FROM clause cannot have a QUALIFY clause",
+            ));
+        }
+        if !order_by.is_empty() {
+            return Err(BqError::query(
+                "Query without FROM clause cannot have an ORDER BY clause",
+            ));
+        }
+        if has_grouping {
+            return Err(BqError::query(
+                "Aggregate function not allowed in SELECT without FROM clause",
+            ));
+        }
+        if has_windows {
+            return Err(BqError::query(
+                "Analytic function not allowed in SELECT without FROM clause",
+            ));
+        }
+    }
+    if select.qualify.is_some() && !has_windows {
+        return Err(BqError::query(
+            "The QUALIFY clause requires analytic function to be present",
+        ));
+    }
+    if select.distinct {
+        if order_by.iter().any(|ob| window::expr_has_window(&ob.expr)) {
+            return Err(BqError::query(
+                "Analytic function not allowed in ORDER BY clause after SELECT DISTINCT",
+            ));
+        }
+        if order_by.iter().any(|ob| agg::expr_has_aggregate(&ob.expr)) {
+            return Err(BqError::query(
+                "Aggregate function not allowed in ORDER BY clause after SELECT DISTINCT",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn execute_select_full(
     select: &Select,
     order_by: &[OrderByExpr],
@@ -186,7 +248,9 @@ fn execute_select_full(
     ctx: &ExecContext<'_>,
 ) -> BqResult<QueryResult> {
     let has_grouping = select_uses_grouping(select);
-    let has_windows = select_has_windows(select);
+    let order_has_windows = order_by.iter().any(|ob| window::expr_has_window(&ob.expr));
+    let has_windows = select_has_windows(select) || order_has_windows;
+    validate_select_clauses(select, order_by, has_grouping, has_windows)?;
     let scan_limit = compute_early_scan_limit(select, order_by, limit, offset, ctx)?;
     let (mut rows, schema_row, remaining_where) =
         eval_from_clause_with_filter(&select.from, select.where_clause.as_ref(), scan_limit, ctx)?;
@@ -214,17 +278,7 @@ fn execute_select_full(
             execute_grouped_select_with_order(select, order_by, &rows, &schema_row, ctx)?
         }
     } else if has_windows {
-        let (rewritten, aug_rows) = apply_windows(select, rows, ctx)?;
-        let out = project_eval_rows(&rewritten, &aug_rows, ctx)?;
-        let keep_src = rewritten.qualify.is_some()
-            || (!order_by.is_empty() && !order_by_resolved_by_projection(order_by, &out));
-        let (p, s) = if keep_src {
-            filter_qualify_with_src(&rewritten, out, aug_rows, ctx)?
-        } else {
-            drop(aug_rows);
-            (out, Vec::new())
-        };
-        (p, s, order_by.to_vec())
+        execute_windowed_select(select, order_by, order_has_windows, rows, ctx)?
     } else {
         let out = project_eval_rows(select, &rows, ctx)?;
         let keep_src = select.qualify.is_some()
@@ -239,9 +293,9 @@ fn execute_select_full(
     };
 
     if select.distinct {
-        let (deduped_proj, deduped_src) = dedup_eval_rows_with_sources(projected, qualify_src)?;
+        let (deduped_proj, _) = dedup_eval_rows_with_sources(projected, qualify_src)?;
         projected = deduped_proj;
-        qualify_src = deduped_src;
+        qualify_src = Vec::new();
     }
 
     if effective_order.is_empty() {
@@ -262,6 +316,34 @@ fn execute_select_full(
     }
 
     build_select_result(select, projected, &schema_row, ctx)
+}
+
+fn execute_windowed_select(
+    select: &Select,
+    order_by: &[OrderByExpr],
+    order_has_windows: bool,
+    rows: Vec<EvalRow>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<agg::GroupedSelectOut> {
+    let (rewritten, mut aug_rows) = apply_windows(select, rows, ctx)?;
+    let mut eff_order = order_by.to_vec();
+    if order_has_windows {
+        let mut ob_exprs: Vec<Expr> = eff_order.iter().map(|o| o.expr.clone()).collect();
+        window::apply_windows_to_exprs(&mut ob_exprs, &select.window, &mut aug_rows, ctx)?;
+        for (o, e) in eff_order.iter_mut().zip(ob_exprs) {
+            o.expr = e;
+        }
+    }
+    let out = project_eval_rows(&rewritten, &aug_rows, ctx)?;
+    let keep_src = rewritten.qualify.is_some()
+        || (!eff_order.is_empty() && !order_by_resolved_by_projection(&eff_order, &out));
+    let (p, s) = if keep_src {
+        filter_qualify_with_src(&rewritten, out, aug_rows, ctx)?
+    } else {
+        drop(aug_rows);
+        (out, Vec::new())
+    };
+    Ok((p, s, eff_order))
 }
 
 fn dedup_eval_rows_with_sources(
@@ -328,7 +410,8 @@ pub(super) fn filter_qualify_with_src(
     let mut out_src = Vec::new();
     for (proj_row, src_row) in projected.into_iter().zip(source_rows) {
         let combined = merge_proj_and_source(&proj_row, &src_row);
-        if matches!(eval_expr(qualify, &combined, ctx)?, BqValue::Bool(true)) {
+        let qval = eval_expr(qualify, &combined, ctx)?;
+        if exec_util::expect_bool_predicate(&qval, "QUALIFY")? {
             out_proj.push(proj_row);
             out_src.push(src_row);
         }

@@ -88,7 +88,7 @@ fn covers_subqueries_operators_numeric_and_remaining_scalars() {
     let res = e
         .query(
             "SELECT
-                EXISTS(SELECT 1 WHERE TRUE),
+                EXISTS(SELECT 1 FROM UNNEST([1]) WHERE TRUE),
                 2 IN (SELECT x FROM UNNEST([1, 2, 3]) AS x),
                 2 IN UNNEST([1, 2, 3]),
                 5 BETWEEN 1 AND 10,

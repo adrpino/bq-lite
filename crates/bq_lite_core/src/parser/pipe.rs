@@ -1,5 +1,5 @@
 use crate::ast::{
-    Join, PipeGroupByItem, PipeOp, PipeOrderDir, PipeOrderedItem, SetColumnMatchMode,
+    Join, PipeGroupByItem, PipeOp, PipeOrderDir, PipeOrderedItem, SelectAsKind, SetColumnMatchMode,
     SetCorrespondence, SetOpKind, SetQuantifier,
 };
 use crate::error::{BqError, BqResult};
@@ -35,9 +35,34 @@ fn try_parse_pipe_basic(p: &mut Parser) -> BqResult<Option<PipeOp>> {
         return Ok(Some(PipeOp::Where(Box::new(parse_expr(p)?))));
     }
     if p.eat_kw("SELECT") {
+        let distinct = if p.eat_kw("DISTINCT") {
+            true
+        } else {
+            p.eat_kw("ALL");
+            false
+        };
+        let as_kind = if p.eat_kw("AS") {
+            if p.eat_kw("STRUCT") {
+                Some(SelectAsKind::Struct)
+            } else if p.eat_kw("VALUE") {
+                Some(SelectAsKind::Value)
+            } else {
+                return Err(BqError::syntax(
+                    "Expected STRUCT or VALUE after SELECT AS",
+                    p.current_span(),
+                ));
+            }
+        } else {
+            None
+        };
         let items = p.parse_comma_list(parse_select_item)?;
         let window = parse_optional_window_clause(p)?;
-        return Ok(Some(PipeOp::Select { items, window }));
+        return Ok(Some(PipeOp::Select {
+            distinct,
+            as_kind,
+            items,
+            window,
+        }));
     }
     if p.eat_kw("EXTEND") {
         let items = p.parse_comma_list(parse_select_item)?;

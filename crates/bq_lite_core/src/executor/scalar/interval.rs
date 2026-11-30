@@ -320,6 +320,11 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
         }
         _ => {}
     }
+    if op == BinaryOp::Sub {
+        if let Some(iv) = try_eval_temporal_diff(left, right)? {
+            return Ok(BqValue::Interval(iv));
+        }
+    }
     let add = match op {
         BinaryOp::Add => true,
         BinaryOp::Sub => false,
@@ -339,14 +344,10 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
     match base {
         BqValue::Date(d) => {
             let shifted_d = super::datetime_calc::add_interval_to_date(*d, iv, add)?;
-            if iv.micros != 0 {
-                let dt = shifted_d.and_hms_opt(0, 0, 0).unwrap_or_default();
-                let micros = if add { iv.micros } else { -iv.micros };
-                let out = dt + chrono::Duration::microseconds(micros);
-                validate_bq_datetime(out).map(BqValue::Datetime)
-            } else {
-                Ok(BqValue::Date(shifted_d))
-            }
+            let dt = shifted_d.and_hms_opt(0, 0, 0).unwrap_or_default();
+            let micros = if add { iv.micros } else { -iv.micros };
+            let out = dt + chrono::Duration::microseconds(micros);
+            validate_bq_datetime(out).map(BqValue::Datetime)
         }
         BqValue::Datetime(dt) => {
             let d = super::datetime_calc::add_interval_to_date(dt.date(), iv, add)?;
@@ -367,4 +368,37 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
             right.infer_type()?
         ))),
     }
+}
+
+fn try_eval_temporal_diff(left: &BqValue, right: &BqValue) -> BqResult<Option<BqInterval>> {
+    match (left, right) {
+        (BqValue::Date(a), BqValue::Date(b)) => {
+            let days = i32::try_from((*a - *b).num_days())
+                .map_err(|_| BqError::semantic("DATE subtraction overflow"))?;
+            Ok(Some(BqInterval::new(0, days, 0)))
+        }
+        (BqValue::Datetime(a), BqValue::Datetime(b)) => Ok(Some(diff_to_interval(*a - *b))),
+        (BqValue::Date(a), BqValue::Datetime(b)) => {
+            let adt = a.and_hms_opt(0, 0, 0).unwrap_or_default();
+            Ok(Some(diff_to_interval(adt - *b)))
+        }
+        (BqValue::Datetime(a), BqValue::Date(b)) => {
+            let bdt = b.and_hms_opt(0, 0, 0).unwrap_or_default();
+            Ok(Some(diff_to_interval(*a - bdt)))
+        }
+        (BqValue::Timestamp(a), BqValue::Timestamp(b)) => Ok(Some(diff_to_interval(*a - *b))),
+        (BqValue::Time(a), BqValue::Time(b)) => {
+            let micros = (*a - *b).num_microseconds().unwrap_or(0);
+            Ok(Some(BqInterval::new(0, 0, micros)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn diff_to_interval(delta: chrono::Duration) -> BqInterval {
+    let total_micros = delta.num_microseconds().unwrap_or(0);
+    let micros_per_day = 86_400_i64 * 1_000_000;
+    let days = i32::try_from(total_micros / micros_per_day).unwrap_or(0);
+    let rem_micros = total_micros % micros_per_day;
+    BqInterval::new(0, days, rem_micros)
 }

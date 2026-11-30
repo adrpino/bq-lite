@@ -2,9 +2,13 @@ use std::collections::BTreeMap;
 
 use bq_lite_core::catalog::ColumnSchema;
 use bq_lite_core::types::coercion::cast_value;
-use bq_lite_core::{BqError, BqResult, BqStructFieldValue, BqType, BqValue, StructField};
-use chrono::{DateTime, Duration, NaiveDate};
+use bq_lite_core::{
+    BqError, BqRange, BqResult, BqStructFieldValue, BqType, BqValue, RangeElementType, StructField,
+};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime};
 use prost::encoding::{decode_key, decode_varint, WireType};
+
+use crate::wire_json::decode_range_str;
 
 use super::proto::{DescriptorProto, FieldDescriptorProto};
 
@@ -286,6 +290,23 @@ fn coerce_proto_value(val: BqValue, target: &BqType) -> BqResult<BqValue> {
         (BqType::Timestamp, BqValue::Int64(micros)) => DateTime::from_timestamp_micros(*micros)
             .map(BqValue::Timestamp)
             .ok_or_else(|| BqError::semantic("Proto TIMESTAMP out of range")),
+        (BqType::Time, BqValue::Int64(micros)) => {
+            let secs = u32::try_from(micros.div_euclid(1_000_000))
+                .map_err(|_| BqError::semantic("Proto TIME out of range"))?;
+            let sub_micros = u32::try_from(micros.rem_euclid(1_000_000))
+                .map_err(|_| BqError::semantic("Proto TIME out of range"))?;
+            NaiveTime::from_num_seconds_from_midnight_opt(secs, sub_micros * 1_000)
+                .map(BqValue::Time)
+                .ok_or_else(|| BqError::semantic("Proto TIME out of range"))
+        }
+        (BqType::Json, BqValue::String(s)) => {
+            let j: serde_json::Value = serde_json::from_str(s)
+                .map_err(|e| BqError::invalid_argument(format!("Invalid proto JSON: {e}")))?;
+            Ok(BqValue::Json(Box::new(j)))
+        }
+        (BqType::Geography, BqValue::String(s)) => Ok(BqValue::Geography(s.clone())),
+        (BqType::Range(elem), BqValue::String(s)) => decode_range_str(s, *elem),
+        (BqType::Range(elem), BqValue::Struct(svals)) => coerce_proto_range(*elem, svals),
         (BqType::Array(inner), BqValue::Array(items)) => {
             let coerced = items
                 .iter()
@@ -296,6 +317,25 @@ fn coerce_proto_value(val: BqValue, target: &BqType) -> BqResult<BqValue> {
         (BqType::Struct(fields), BqValue::Struct(svals)) => coerce_proto_struct(fields, svals),
         _ => cast_value(val, target),
     }
+}
+
+fn coerce_proto_range(elem: RangeElementType, svals: &[BqStructFieldValue]) -> BqResult<BqValue> {
+    let elem_ty = elem.to_bq_type();
+    let get_bound = |name: &str| -> BqResult<Option<BqValue>> {
+        let found = svals.iter().find(|fv| {
+            fv.name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        });
+        match found {
+            None => Ok(None),
+            Some(fv) if fv.value.is_null() => Ok(None),
+            Some(fv) => coerce_proto_value(fv.value.clone(), &elem_ty).map(Some),
+        }
+    };
+    let start = get_bound("start")?;
+    let end = get_bound("end")?;
+    BqRange::new(elem, start, end).map(|r| BqValue::Range(Box::new(r)))
 }
 
 fn coerce_proto_struct(fields: &[StructField], svals: &[BqStructFieldValue]) -> BqResult<BqValue> {
