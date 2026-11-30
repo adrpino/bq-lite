@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bq_lite_core::io::csv_json::{export_csv, export_ndjson};
 use bq_lite_core::io::parquet_codec::export_parquet;
+use bq_lite_core::io::uri::{default_gcs_base_dir, resolve_safe_uri_path};
 use bq_lite_core::{BqError, BqResult, QueryColumn, QueryResult};
 use chrono::Utc;
 use serde_json::{json, Value as JsonValue};
@@ -13,24 +15,33 @@ use crate::state::{JobRecord, JobStatus, ServerState};
 use super::jobs_copy::{parse_table_ref, write_rows_with_dispositions};
 use super::load_arrow::decode_load_payload;
 
+const GCS_EMU_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_GCS_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
+
 pub(super) fn resolve_uri_path(state: &ServerState, uri: &str) -> BqResult<PathBuf> {
-    let base = state.data_dir.as_ref().map_or_else(
-        || {
-            std::env::var("BQ_LITE_GCS_DIR")
-                .map_or_else(|_| std::env::temp_dir().join("bq-lite-gcs"), PathBuf::from)
-        },
-        |d| d.join("gcs"),
-    );
-    let Some(rel) = uri.strip_prefix("gs://") else {
-        if let Some(file) = uri.strip_prefix("file://") {
-            return Ok(PathBuf::from(file));
+    let base = state
+        .data_dir
+        .as_ref()
+        .map_or_else(default_gcs_base_dir, |d| d.join("gcs"));
+    resolve_safe_uri_path(uri, &base, state.allow_local_file_uris)
+}
+
+fn has_control_or_space(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
         }
-        return Ok(PathBuf::from(uri));
-    };
-    if rel.contains("..") || rel.is_empty() {
-        return Err(BqError::invalid_argument(format!("Invalid URI: '{uri}'")));
     }
-    Ok(base.join(rel))
+    out
 }
 
 async fn emulator_http_request(
@@ -39,6 +50,9 @@ async fn emulator_http_request(
     path_and_query: &str,
     body: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
+    if has_control_or_space(method) || has_control_or_space(path_and_query) {
+        return None;
+    }
     let trimmed = emu_host.trim().trim_end_matches('/');
     let host_and_prefix = if let Some(rest) = trimmed.strip_prefix("http://") {
         rest
@@ -51,11 +65,29 @@ async fn emulator_http_request(
         Some((auth, p)) => (auth, format!("/{}", p.trim_matches('/'))),
         None => (host_and_prefix, String::new()),
     };
+    if authority.is_empty() || has_control_or_space(authority) || has_control_or_space(&prefix) {
+        return None;
+    }
     let full_path = if prefix.is_empty() || prefix == "/" {
         path_and_query.to_owned()
     } else {
         format!("{prefix}{path_and_query}")
     };
+    let raw = tokio::time::timeout(
+        GCS_EMU_TIMEOUT,
+        send_http_request(authority, method, &full_path, body),
+    )
+    .await
+    .ok()??;
+    parse_http_response(&raw)
+}
+
+async fn send_http_request(
+    authority: &str,
+    method: &str,
+    full_path: &str,
+    body: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let mut stream = TcpStream::connect(authority).await.ok()?;
     let payload = body.unwrap_or(&[]);
     let mut req =
@@ -71,7 +103,18 @@ async fn emulator_http_request(
     }
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.ok()?;
+    stream
+        .take(MAX_GCS_RESPONSE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await
+        .ok()?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_GCS_RESPONSE_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> Option<Vec<u8>> {
     let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(raw.get(..header_end)?).ok()?;
     let status_line = head.lines().next()?;
@@ -110,7 +153,9 @@ async fn read_uri_bytes(state: &ServerState, uri: &str) -> BqResult<Vec<u8>> {
     if let Some(rel) = uri.strip_prefix("gs://") {
         if let Some(ref emu_host) = state.storage_emulator_host {
             if let Some((bucket, obj)) = rel.split_once('/') {
-                let path = format!("/download/storage/v1/b/{bucket}/o/{obj}?alt=media");
+                let enc_bucket = percent_encode_path_segment(bucket);
+                let enc_obj = percent_encode_path_segment(obj);
+                let path = format!("/download/storage/v1/b/{enc_bucket}/o/{enc_obj}?alt=media");
                 if let Some(bytes) = emulator_http_request(emu_host, "GET", &path, None).await {
                     return Ok(bytes);
                 }
@@ -126,7 +171,10 @@ async fn write_uri_bytes(state: &ServerState, uri: &str, payload: &[u8]) -> BqRe
     if let Some(rel) = uri.strip_prefix("gs://") {
         if let Some(ref emu_host) = state.storage_emulator_host {
             if let Some((bucket, obj)) = rel.split_once('/') {
-                let path = format!("/upload/storage/v1/b/{bucket}/o?uploadType=media&name={obj}");
+                let enc_bucket = percent_encode_path_segment(bucket);
+                let enc_obj = percent_encode_path_segment(obj);
+                let path =
+                    format!("/upload/storage/v1/b/{enc_bucket}/o?uploadType=media&name={enc_obj}");
                 if emulator_http_request(emu_host, "POST", &path, Some(payload))
                     .await
                     .is_some()

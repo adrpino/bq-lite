@@ -54,7 +54,7 @@ let test_fork = engine.fork_isolated();
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--host <IP>` | `BQ_LITE_HOST` | `0.0.0.0` | Bind host for HTTP REST and gRPC listeners |
+| `--host <IP>` | `BQ_LITE_HOST` | `127.0.0.1` | Bind host for HTTP REST and gRPC listeners |
 | `--port <PORT>` | `BQ_LITE_PORT` | `9050` | Port for the HTTP REST v2 API |
 | `--grpc-port <PORT>` | `BQ_LITE_GRPC_PORT` | `9060` | Port for the gRPC Storage Read/Write API |
 | `--project <PROJECT>` | `BQ_LITE_PROJECT` | `local` | Default GCP project ID |
@@ -64,6 +64,8 @@ let test_fork = engine.fork_isolated();
 | `-q, --quiet` | — | `false` | Suppress startup tracing logs (useful in CI/agent scripts) |
 | `--max-jobs <N>` | `BQ_LITE_MAX_JOBS` | `500` | Maximum retained jobs in memory |
 | `--max-result-bytes <BYTES>` | `BQ_LITE_MAX_RESULT_BYTES` | `33554432` | Maximum cached query/read-session result bytes in memory (32 MiB) |
+| `--allow-local-files` | `BQ_LITE_ALLOW_LOCAL_FILES` | `false` | Allow `file://` and bare local paths in load/export/external-table URIs |
+| `--cors-origin <ORIGIN>` | `BQ_LITE_CORS_ORIGIN` | *(none)* | Optional `Access-Control-Allow-Origin` header value (CORS disabled when unset) |
 | `-v, --version` | — | — | Print version and exit |
 
 ### Subcommands

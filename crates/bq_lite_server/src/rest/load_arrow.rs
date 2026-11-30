@@ -26,6 +26,13 @@ pub(super) struct UploadQuery {
     pub upload_id: Option<String>,
 }
 
+fn is_valid_host_header(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
 pub(super) async fn download_arrow_ipc(
     State(state): State<ServerState>,
     Path(job_id): Path<String>,
@@ -71,21 +78,37 @@ pub(super) async fn upload_load_job(
         let host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
+            .filter(|h| is_valid_host_header(h))
             .unwrap_or("127.0.0.1:9050");
         let scheme = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("http");
+            .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+            .map_or("http", |s| {
+                if s.eq_ignore_ascii_case("https") {
+                    "https"
+                } else {
+                    "http"
+                }
+            });
         let loc = format!(
             "{scheme}://{host}/upload/bigquery/v2/projects/{project_id}/jobs?uploadType=resumable&upload_id={upload_id}"
         );
+        let Ok(loc_val) = axum::http::HeaderValue::from_str(&loc) else {
+            return bq_error_response(&BqError::invalid_argument(
+                "Invalid characters in resumable upload location",
+            ));
+        };
+        let Ok(uid_val) = axum::http::HeaderValue::from_str(&upload_id) else {
+            return bq_error_response(&BqError::internal("Invalid upload ID"));
+        };
         return (
             StatusCode::OK,
             [
-                (header::LOCATION, loc),
+                (header::LOCATION, loc_val),
                 (
                     header::HeaderName::from_static("x-guploader-uploadid"),
-                    upload_id,
+                    uid_val,
                 ),
             ],
         )

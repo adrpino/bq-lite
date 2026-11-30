@@ -307,27 +307,7 @@ fn resolve_read_query_result(
     }
 
     let eng = state.engine.read();
-    let canonical = eng.catalog().canonical_table_ref(tref);
-    let _ = eng.catalog().get_table(&canonical)?;
-    let cols_sql = if selected_fields.is_empty() {
-        "*".to_owned()
-    } else {
-        selected_fields
-            .iter()
-            .map(|f| format!("`{f}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let where_sql = if row_restriction.trim().is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {row_restriction}")
-    };
-    let sql = format!(
-        "SELECT {cols_sql} FROM `{}`.`{}`.`{}`{where_sql}",
-        canonical.project, canonical.dataset, canonical.table
-    );
-    eng.query(&sql)
+    eng.project_and_filter_table(tref, selected_fields, row_restriction)
 }
 
 async fn handle_read_rows(

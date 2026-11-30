@@ -19,8 +19,34 @@ const MAX_SAFE_JS_INT: i64 = 9_007_199_254_740_991;
 const MAX_SAFE_JS_INT_F64: f64 = 9_007_199_254_740_991.0;
 const LOOP_ITERATION_LIMIT: u64 = 1_000_000;
 const RECURSION_LIMIT: usize = 128;
+const MAX_JS_CONVERSION_DEPTH: usize = 64;
+const MAX_JS_ARRAY_LEN: u64 = 100_000;
+const MAX_JS_BYTES_LEN: usize = 16 * 1024 * 1024;
 const MAX_CACHED_JS_FNS: usize = 64;
 const GC_EVERY_CALLS: u32 = 256;
+
+const FREEZE_INTRINSICS_JS: &str = r"
+(function() {
+  const targets = [
+    Object, Object.prototype,
+    Array, Array.prototype,
+    String, String.prototype,
+    Number, Number.prototype,
+    Boolean, Boolean.prototype,
+    Date, Date.prototype,
+    RegExp, RegExp.prototype,
+    Function, Function.prototype,
+    Error, Error.prototype,
+    Uint8Array, Uint8Array.prototype,
+    JSON, Math
+  ];
+  for (const t of targets) {
+    if (t) {
+      try { Object.freeze(t); } catch (_) {}
+    }
+  }
+})();
+";
 
 struct JsRuntime {
     ctx: Context,
@@ -71,6 +97,7 @@ fn new_sandboxed_runtime() -> JsRuntime {
     let limits = ctx.runtime_limits_mut();
     limits.set_loop_iteration_limit(LOOP_ITERATION_LIMIT);
     limits.set_recursion_limit(RECURSION_LIMIT);
+    let _ = ctx.eval(Source::from_bytes(FREEZE_INTRINSICS_JS.as_bytes()));
     let global = ctx.global_object();
     let initial_global_keys = global
         .own_property_keys(&mut ctx)
@@ -174,7 +201,7 @@ fn eval_in_runtime(
         .call(&JsValue::undefined(), &js_args, &mut rt.ctx)
         .map_err(|e| BqError::semantic(format!("JavaScript UDF runtime error: {e}")));
     let out = match call_res {
-        Ok(val) => js_to_bq(&val, target_ty, &mut rt.ctx),
+        Ok(val) => js_to_bq(&val, target_ty, &mut rt.ctx, 0),
         Err(err) => Err(err),
     };
     cleanup_global_props(rt);
@@ -266,27 +293,42 @@ fn bq_to_js(val: &BqValue, ctx: &mut Context) -> BqResult<JsValue> {
     }
 }
 
-fn js_to_bq(val: &JsValue, target_ty: Option<&BqType>, ctx: &mut Context) -> BqResult<BqValue> {
+fn js_to_bq(
+    val: &JsValue,
+    target_ty: Option<&BqType>,
+    ctx: &mut Context,
+    depth: usize,
+) -> BqResult<BqValue> {
+    if depth >= MAX_JS_CONVERSION_DEPTH {
+        return Err(BqError::semantic(format!(
+            "JavaScript return value exceeds maximum nesting depth ({MAX_JS_CONVERSION_DEPTH})"
+        )));
+    }
     if val.is_null_or_undefined() {
         return Ok(BqValue::Null);
     }
     if let Some(ty) = target_ty {
-        return js_to_bq_typed(val, ty, ctx);
+        return js_to_bq_typed(val, ty, ctx, depth);
     }
-    js_to_bq_dynamic(val, ctx)
+    js_to_bq_dynamic(val, ctx, depth)
 }
 
-fn js_to_bq_typed(val: &JsValue, ty: &BqType, ctx: &mut Context) -> BqResult<BqValue> {
+fn js_to_bq_typed(
+    val: &JsValue,
+    ty: &BqType,
+    ctx: &mut Context,
+    depth: usize,
+) -> BqResult<BqValue> {
     match ty {
         BqType::Json => {
-            let j = js_err("Failed to convert JS value to JSON", val.to_json(ctx))?;
+            let j = js_to_json(val, ctx, depth)?;
             Ok(BqValue::Json(Box::new(j)))
         }
         BqType::Bytes => js_to_bytes(val, ctx),
-        BqType::Timestamp => js_to_timestamp(val, ctx),
-        BqType::Date => js_to_date(val, ctx),
-        BqType::Array(elem_ty) => js_to_array(val, Some(elem_ty.as_ref()), ctx),
-        BqType::Struct(fields) => js_to_typed_struct(val, fields, ctx),
+        BqType::Timestamp => js_to_timestamp(val, ctx, depth),
+        BqType::Date => js_to_date(val, ctx, depth),
+        BqType::Array(elem_ty) => js_to_array(val, Some(elem_ty.as_ref()), ctx, depth),
+        BqType::Struct(fields) => js_to_typed_struct(val, fields, ctx, depth),
         BqType::UntypedNull
         | BqType::Bool
         | BqType::Int64
@@ -299,17 +341,80 @@ fn js_to_bq_typed(val: &JsValue, ty: &BqType, ctx: &mut Context) -> BqResult<BqV
         | BqType::Interval
         | BqType::Geography
         | BqType::Range(_) => {
-            let raw = js_to_bq_dynamic(val, ctx)?;
+            let raw = js_to_bq_dynamic(val, ctx, depth)?;
             coerce_value(raw, ty)
         }
     }
+}
+
+fn js_to_json(val: &JsValue, ctx: &mut Context, depth: usize) -> BqResult<serde_json::Value> {
+    if depth >= MAX_JS_CONVERSION_DEPTH {
+        return Err(BqError::semantic(format!(
+            "JavaScript return value exceeds maximum nesting depth ({MAX_JS_CONVERSION_DEPTH})"
+        )));
+    }
+    if val.is_null_or_undefined() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Some(b) = val.as_boolean() {
+        return Ok(serde_json::Value::Bool(b));
+    }
+    if let Some(n) = val.as_number() {
+        return Ok(serde_json::Number::from_f64(n)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number));
+    }
+    if let Some(s) = val.as_string() {
+        return Ok(serde_json::Value::String(s.to_std_string_escaped()));
+    }
+    if let Some(obj) = val.as_object() {
+        if obj.is_array() {
+            let arr = js_err(
+                "Expected JavaScript Array",
+                JsArray::from_object(obj.clone()),
+            )?;
+            let len = js_err("Failed to read JS array length", arr.length(ctx))?;
+            if len > MAX_JS_ARRAY_LEN {
+                return Err(BqError::semantic(format!(
+                    "JavaScript array length ({len}) exceeds maximum allowed ({MAX_JS_ARRAY_LEN})"
+                )));
+            }
+            let mut items = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+            for i in 0..len {
+                let elem = js_err("Failed to read JS array item", arr.get(i, ctx))?;
+                items.push(js_to_json(&elem, ctx, depth + 1)?);
+            }
+            return Ok(serde_json::Value::Array(items));
+        }
+        if obj.is::<boa_engine::builtins::date::Date>() {
+            return Ok(match try_extract_js_date(obj, ctx) {
+                Ok(Some(ts)) => serde_json::Value::String(
+                    ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                ),
+                Ok(None) | Err(_) => serde_json::Value::Null,
+            });
+        }
+        let keys = js_err(
+            "Failed to inspect JS object keys",
+            obj.own_property_keys(ctx),
+        )?;
+        let mut map = serde_json::Map::with_capacity(keys.len());
+        for key in keys {
+            let name = key.to_string();
+            let prop = js_err("Failed to read JS object property", obj.get(key, ctx))?;
+            if !prop.is_undefined() {
+                map.insert(name, js_to_json(&prop, ctx, depth + 1)?);
+            }
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    Err(BqError::semantic("Failed to convert JS value to JSON"))
 }
 
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Exact integer JS numbers in i64 range are checked before cast"
 )]
-fn js_to_bq_dynamic(val: &JsValue, ctx: &mut Context) -> BqResult<BqValue> {
+fn js_to_bq_dynamic(val: &JsValue, ctx: &mut Context, depth: usize) -> BqResult<BqValue> {
     if val.is_null_or_undefined() {
         return Ok(BqValue::Null);
     }
@@ -333,14 +438,14 @@ fn js_to_bq_dynamic(val: &JsValue, ctx: &mut Context) -> BqResult<BqValue> {
             .map_err(|_| BqError::semantic(format!("JavaScript BigInt '{s}' out of INT64 range")));
     }
     if let Some(obj) = val.as_object() {
-        return js_object_to_bq(obj, ctx);
+        return js_object_to_bq(obj, ctx, depth);
     }
     Err(BqError::semantic("Unsupported JavaScript return value"))
 }
 
-fn js_object_to_bq(obj: &JsObject, ctx: &mut Context) -> BqResult<BqValue> {
+fn js_object_to_bq(obj: &JsObject, ctx: &mut Context, depth: usize) -> BqResult<BqValue> {
     if obj.is_array() {
-        return js_to_array(&JsValue::from(obj.clone()), None, ctx);
+        return js_to_array(&JsValue::from(obj.clone()), None, ctx, depth);
     }
     if let Ok(typed) = JsTypedArray::from_object(obj.clone()) {
         return extract_typed_array_bytes(&typed, ctx);
@@ -356,7 +461,7 @@ fn js_object_to_bq(obj: &JsObject, ctx: &mut Context) -> BqResult<BqValue> {
     for key in keys {
         let name = key.to_string();
         let prop = js_err("Failed to read JS object property", obj.get(key, ctx))?;
-        let bv = js_to_bq(&prop, None, ctx)?;
+        let bv = js_to_bq(&prop, None, ctx, depth + 1)?;
         fields.push(BqStructFieldValue {
             name: Some(name),
             value: bv,
@@ -365,7 +470,12 @@ fn js_object_to_bq(obj: &JsObject, ctx: &mut Context) -> BqResult<BqValue> {
     Ok(BqValue::Struct(fields))
 }
 
-fn js_to_array(val: &JsValue, elem_ty: Option<&BqType>, ctx: &mut Context) -> BqResult<BqValue> {
+fn js_to_array(
+    val: &JsValue,
+    elem_ty: Option<&BqType>,
+    ctx: &mut Context,
+    depth: usize,
+) -> BqResult<BqValue> {
     let obj = val
         .as_object()
         .ok_or_else(|| BqError::semantic("Expected JavaScript Array for BigQuery ARRAY"))?;
@@ -374,13 +484,18 @@ fn js_to_array(val: &JsValue, elem_ty: Option<&BqType>, ctx: &mut Context) -> Bq
         JsArray::from_object(obj.clone()),
     )?;
     let len = js_err("Failed to read JS array length", arr.length(ctx))?;
+    if len > MAX_JS_ARRAY_LEN {
+        return Err(BqError::semantic(format!(
+            "JavaScript array length ({len}) exceeds maximum allowed ({MAX_JS_ARRAY_LEN})"
+        )));
+    }
     let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     for i in 0..len {
         let item = js_err(
             "Failed to read JS array element",
             arr.at(i64::try_from(i).unwrap_or(0), ctx),
         )?;
-        out.push(js_to_bq(&item, elem_ty, ctx)?);
+        out.push(js_to_bq(&item, elem_ty, ctx, depth + 1)?);
     }
     Ok(BqValue::Array(out))
 }
@@ -389,6 +504,7 @@ fn js_to_typed_struct(
     val: &JsValue,
     fields: &[StructField],
     ctx: &mut Context,
+    depth: usize,
 ) -> BqResult<BqValue> {
     let obj = val
         .as_object()
@@ -400,7 +516,7 @@ fn js_to_typed_struct(
             "Failed to read JS STRUCT field",
             obj.get(JsString::from(key_name), ctx),
         )?;
-        let bv = js_to_bq(&prop, Some(&field.ty), ctx)?;
+        let bv = js_to_bq(&prop, Some(&field.ty), ctx, depth + 1)?;
         out.push(BqStructFieldValue {
             name: field.name.clone(),
             value: bv,
@@ -429,6 +545,11 @@ fn js_to_bytes(val: &JsValue, ctx: &mut Context) -> BqResult<BqValue> {
 
 fn extract_typed_array_bytes(typed: &JsTypedArray, ctx: &mut Context) -> BqResult<BqValue> {
     let len = js_err("Failed to read Uint8Array length", typed.length(ctx))?;
+    if len > MAX_JS_BYTES_LEN {
+        return Err(BqError::semantic(format!(
+            "JavaScript Uint8Array length ({len}) exceeds maximum allowed ({MAX_JS_BYTES_LEN})"
+        )));
+    }
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         let elem = js_err(
@@ -471,17 +592,17 @@ fn try_extract_js_date(obj: &JsObject, ctx: &mut Context) -> BqResult<Option<Dat
     Ok(Some(dt))
 }
 
-fn js_to_timestamp(val: &JsValue, ctx: &mut Context) -> BqResult<BqValue> {
+fn js_to_timestamp(val: &JsValue, ctx: &mut Context, depth: usize) -> BqResult<BqValue> {
     if let Some(obj) = val.as_object() {
         if let Some(ts) = try_extract_js_date(obj, ctx)? {
             return Ok(BqValue::Timestamp(ts));
         }
     }
-    let raw = js_to_bq_dynamic(val, ctx)?;
+    let raw = js_to_bq_dynamic(val, ctx, depth)?;
     coerce_value(raw, &BqType::Timestamp)
 }
 
-fn js_to_date(val: &JsValue, ctx: &mut Context) -> BqResult<BqValue> {
+fn js_to_date(val: &JsValue, ctx: &mut Context, depth: usize) -> BqResult<BqValue> {
     if let Some(obj) = val.as_object() {
         if let Some(ts) = try_extract_js_date(obj, ctx)? {
             return Ok(BqValue::Date(ts.date_naive()));
@@ -493,6 +614,6 @@ fn js_to_date(val: &JsValue, ctx: &mut Context) -> BqResult<BqValue> {
             return Ok(BqValue::Date(d));
         }
     }
-    let raw = js_to_bq_dynamic(val, ctx)?;
+    let raw = js_to_bq_dynamic(val, ctx, depth)?;
     coerce_value(raw, &BqType::Date)
 }

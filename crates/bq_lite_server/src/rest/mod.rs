@@ -41,32 +41,38 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/_bqlite/reset", post(reset_state))
-        .layer(middleware::from_fn(cors_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            cors_middleware,
+        ))
         .with_state(state)
 }
 
-async fn cors_middleware(req: Request, next: Next) -> Response {
+async fn cors_middleware(State(state): State<ServerState>, req: Request, next: Next) -> Response {
+    let Some(ref origin) = state.cors_origin else {
+        return next.run(req).await;
+    };
+    let Ok(origin_hdr) = HeaderValue::from_str(origin) else {
+        return next.run(req).await;
+    };
     let mut resp = if req.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
         next.run(req).await
     };
     let headers = resp.headers_mut();
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_hdr);
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static("Authorization, Content-Type, X-Upload-Content-Type"),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static("Location, X-GUploader-UploadID"),
     );
     resp
 }

@@ -91,6 +91,8 @@ pub struct ServerState {
     persist_handle: Option<Arc<Mutex<PersistHandle>>>,
     pub max_retained_jobs: usize,
     pub max_retained_result_bytes: usize,
+    pub allow_local_file_uris: bool,
+    pub cors_origin: Option<String>,
 }
 
 #[derive(Debug)]
@@ -149,6 +151,7 @@ impl ServerState {
     ) -> Self {
         let jobs = Arc::new(RwLock::new(BTreeMap::new()));
         let mut eng = make_eng(proj.clone());
+        eng.set_allow_local_file_uris(false);
         eng.set_job_provider(Arc::new(ServerJobProvider {
             jobs: Arc::clone(&jobs),
         }));
@@ -172,6 +175,8 @@ impl ServerState {
             persist_handle: persist_handle.map(|h| Arc::new(Mutex::new(h))),
             max_retained_jobs: MAX_RETAINED_JOBS,
             max_retained_result_bytes: DEFAULT_MAX_RETAINED_RESULT_BYTES,
+            allow_local_file_uris: false,
+            cors_origin: None,
         }
     }
 
@@ -184,6 +189,19 @@ impl ServerState {
     #[must_use]
     pub const fn with_max_retained_result_bytes(mut self, max_bytes: usize) -> Self {
         self.max_retained_result_bytes = max_bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_local_file_uris(mut self, allow: bool) -> Self {
+        self.allow_local_file_uris = allow;
+        self.engine.write().set_allow_local_file_uris(allow);
+        self
+    }
+
+    #[must_use]
+    pub fn with_cors_origin(mut self, origin: Option<String>) -> Self {
+        self.cors_origin = origin;
         self
     }
 
@@ -317,6 +335,7 @@ impl ServerState {
 
     pub fn reset(&self) {
         let mut eng = Engine::with_project(self.default_project.clone());
+        eng.set_allow_local_file_uris(self.allow_local_file_uris);
         eng.set_job_provider(Arc::new(ServerJobProvider {
             jobs: Arc::clone(&self.jobs),
         }));
