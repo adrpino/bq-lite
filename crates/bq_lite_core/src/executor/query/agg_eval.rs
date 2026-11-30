@@ -87,6 +87,7 @@ pub(super) fn eval_grouped_expr(
         }
         Expr::Between { .. }
         | Expr::Like { .. }
+        | Expr::LikeQuantified { .. }
         | Expr::In { .. }
         | Expr::Extract { .. }
         | Expr::ArrayLiteral { .. }
@@ -95,6 +96,7 @@ pub(super) fn eval_grouped_expr(
             eval_grouped_with_expr(bindings, body, bucket, keys, ctx)
         }
         Expr::Ident(id) => eval_grouped_ident(expr, &id.value, bucket, keys, ctx),
+        Expr::CompoundIdent(parts) => eval_grouped_compound_ident(expr, parts, bucket, keys, ctx),
         _ => {
             let empty_row = EvalRow::default();
             let sample = bucket.first().unwrap_or(&empty_row);
@@ -152,7 +154,138 @@ fn eval_grouped_ident(
     }
     let empty_row = EvalRow::default();
     let sample = bucket.first().unwrap_or(&empty_row);
+    if let Some(binding) = sample.resolve_ident(name)? {
+        if let Some(q) = binding.qualifier {
+            let qual_expr = Expr::CompoundIdent(vec![
+                crate::ast::Ident::unquoted(q.as_ref()),
+                crate::ast::Ident::unquoted(binding.name.as_ref()),
+            ]);
+            if let Some((_, val)) = keys.active.iter().find(|(k, _)| expr_eq_gb(k, &qual_expr)) {
+                return Ok(val.clone());
+            }
+            if keys.rolled_up.iter().any(|k| expr_eq_gb(k, &qual_expr)) {
+                return Ok(BqValue::Null);
+            }
+        }
+        return Err(BqError::query(format!(
+            "SELECT/HAVING expression references column {name} which is neither grouped nor aggregated"
+        )));
+    }
     eval_expr(expr, sample, ctx)
+}
+
+fn eval_grouped_compound_ident(
+    expr: &Expr,
+    parts: &[crate::ast::Ident],
+    bucket: RowSlice<'_>,
+    keys: &GroupedKeys<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<BqValue> {
+    let empty_row = EvalRow::default();
+    let sample = bucket.first().unwrap_or(&empty_row);
+    // Match any grouped prefix of `parts` (either directly, with a table qualifier stripped when
+    // unambiguous, or with the column's table qualifier prepended).
+    if let Some(val) = match_grouped_path_prefix(parts, sample, keys)? {
+        return Ok(val);
+    }
+    if let [first, rest @ ..] = parts {
+        if let Some(second) = rest.first() {
+            if sample
+                .resolve_qualified(&first.value, &second.value)
+                .is_some()
+            {
+                return Err(BqError::query(format!(
+                    "SELECT/HAVING expression references column {}.{} which is neither grouped nor aggregated",
+                    first.value, second.value
+                )));
+            }
+        }
+        if sample.resolve_ident(&first.value)?.is_some() {
+            return Err(BqError::query(format!(
+                "SELECT/HAVING expression references column {} which is neither grouped nor aggregated",
+                first.value
+            )));
+        }
+    }
+    eval_expr(expr, sample, ctx)
+}
+
+fn match_grouped_path_prefix(
+    parts: &[crate::ast::Ident],
+    sample: &EvalRow,
+    keys: &GroupedKeys<'_>,
+) -> BqResult<Option<BqValue>> {
+    for prefix_len in (1..=parts.len()).rev() {
+        let Some(prefix) = parts.get(..prefix_len) else {
+            continue;
+        };
+        let tail = parts.get(prefix_len..).unwrap_or(&[]);
+        if let Some(val) = lookup_grouped_key_path(prefix, tail, keys)? {
+            return Ok(Some(val));
+        }
+        // If `parts[0]` is a table qualifier for `parts[1]`, also try matching the unqualified
+        // path `parts[1..prefix_len]` when `parts[1]` is unambiguous in `sample`.
+        if let [first, second, ..] = prefix {
+            if let Some(qbind) = sample.resolve_qualified(&first.value, &second.value) {
+                if let Ok(Some(ubind)) = sample.resolve_ident(&second.value) {
+                    if let Some(unqual_prefix) = prefix.get(1..) {
+                        if let Some(val) = lookup_grouped_key_path(unqual_prefix, tail, keys)? {
+                            if ubind
+                                .qualifier
+                                .is_some_and(|q| q.eq_ignore_ascii_case(&first.value))
+                            {
+                                return Ok(Some(val));
+                            }
+                            // In `LEFT/RIGHT/FULL JOIN ... USING (col)`, `t2.col` differs from
+                            // the coalesced `col` on unmatched outer rows: preserve `t2.col`.
+                            let mut cur = qbind.value.clone();
+                            for field in tail {
+                                cur = access_struct_field(&cur, &field.value)?;
+                            }
+                            return Ok(Some(cur));
+                        }
+                    }
+                }
+            }
+        }
+        // Conversely, if `parts[0]` is an unambiguous column with table qualifier `q`, also try
+        // matching `[q, parts[0..prefix_len]]`.
+        if let Some(first) = prefix.first() {
+            if let Ok(Some(binding)) = sample.resolve_ident(&first.value) {
+                if let Some(q) = binding.qualifier {
+                    let mut qualified = Vec::with_capacity(prefix.len() + 1);
+                    qualified.push(crate::ast::Ident::unquoted(q.as_ref()));
+                    qualified.extend_from_slice(prefix);
+                    if let Some(val) = lookup_grouped_key_path(&qualified, tail, keys)? {
+                        return Ok(Some(val));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn lookup_grouped_key_path(
+    prefix: &[crate::ast::Ident],
+    tail: &[crate::ast::Ident],
+    keys: &GroupedKeys<'_>,
+) -> BqResult<Option<BqValue>> {
+    let key_expr = match prefix {
+        [single] => Expr::Ident(single.clone()),
+        many => Expr::CompoundIdent(many.to_vec()),
+    };
+    if let Some((_, val)) = keys.active.iter().find(|(k, _)| expr_eq_gb(k, &key_expr)) {
+        let mut cur = val.clone();
+        for field in tail {
+            cur = access_struct_field(&cur, &field.value)?;
+        }
+        return Ok(Some(cur));
+    }
+    if keys.rolled_up.iter().any(|k| expr_eq_gb(k, &key_expr)) {
+        return Ok(Some(BqValue::Null));
+    }
+    Ok(None)
 }
 
 #[expect(
@@ -189,6 +322,21 @@ fn eval_grouped_compound(
             negated,
             pattern,
         } => eval_grouped_like(inner, *negated, pattern, bucket, keys, ctx),
+        Expr::LikeQuantified {
+            expr: inner,
+            negated,
+            quantifier,
+            target,
+        } => {
+            let lhs = eval_grouped_expr(inner, bucket, keys, ctx)?;
+            let patterns = eval_grouped_in_target(target, bucket, keys, ctx)?;
+            crate::executor::evaluator::eval_like_quantified_values(
+                &lhs,
+                *negated,
+                *quantifier,
+                &patterns,
+            )
+        }
         Expr::In {
             expr: inner,
             negated,
@@ -238,10 +386,6 @@ fn eval_grouped_like(
     Ok(BqValue::Bool(if negated { !matched } else { matched }))
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "UNNEST target must be Null or Array"
-)]
 fn eval_grouped_in(
     inner: &Expr,
     negated: bool,
@@ -251,20 +395,32 @@ fn eval_grouped_in(
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let lhs = eval_grouped_expr(inner, bucket, keys, ctx)?;
-    let candidates = match target {
+    let candidates = eval_grouped_in_target(target, bucket, keys, ctx)?;
+    eval_in_values(&lhs, negated, &candidates)
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "UNNEST target must be Null or Array"
+)]
+fn eval_grouped_in_target(
+    target: &InTarget,
+    bucket: RowSlice<'_>,
+    keys: &GroupedKeys<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<BqValue>> {
+    match target {
         InTarget::List(exprs) => exprs
             .iter()
             .map(|e| eval_grouped_expr(e, bucket, keys, ctx))
-            .collect::<BqResult<Vec<_>>>()?,
+            .collect(),
         InTarget::Unnest(arr_expr) => match eval_grouped_expr(arr_expr, bucket, keys, ctx)? {
-            BqValue::Null => Vec::new(),
-            BqValue::Array(items) => items,
-            other => {
-                return Err(BqError::query(format!(
-                    "UNNEST expects ARRAY, got {}",
-                    other.infer_type()?
-                )))
-            }
+            BqValue::Null => Ok(Vec::new()),
+            BqValue::Array(items) => Ok(items),
+            other => Err(BqError::query(format!(
+                "UNNEST expects ARRAY, got {}",
+                other.infer_type()?
+            ))),
         },
         InTarget::Subquery(q) => {
             let empty_row = EvalRow::default();
@@ -274,13 +430,13 @@ fn eval_grouped_in(
             if res.columns.len() != 1 {
                 return Err(BqError::query("IN subquery must return exactly 1 column"));
             }
-            res.rows
+            Ok(res
+                .rows
                 .into_iter()
                 .filter_map(|r| r.into_iter().next())
-                .collect()
+                .collect())
         }
-    };
-    eval_in_values(&lhs, negated, &candidates)
+    }
 }
 
 fn eval_grouped_struct(
@@ -334,6 +490,23 @@ fn eval_grouped_fn(
         return eval_grouping_fn(call, keys);
     }
     if is_aggregate_name(&name) {
+        let nested_agg = call
+            .args
+            .iter()
+            .any(|a| super::agg::expr_has_aggregate(&a.expr))
+            || call
+                .order_by
+                .iter()
+                .any(|o| super::agg::expr_has_aggregate(&o.expr))
+            || call
+                .having
+                .as_ref()
+                .is_some_and(|(_, e)| super::agg::expr_has_aggregate(e));
+        if nested_agg {
+            return Err(BqError::query(
+                "Aggregations of aggregations are not allowed",
+            ));
+        }
         return eval_aggregate_call(call, bucket, ctx);
     }
     let upper = name.to_ascii_uppercase();

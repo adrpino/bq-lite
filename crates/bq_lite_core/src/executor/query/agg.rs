@@ -70,18 +70,28 @@ pub(super) fn select_uses_grouping(select: &Select) -> bool {
     if select.group_by.is_some() || select.having.is_some() {
         return true;
     }
-    select.projection.iter().any(|item| match item {
+    select_has_any_aggregate(select)
+}
+
+#[must_use]
+fn select_has_any_aggregate(select: &Select) -> bool {
+    let proj_agg = select.projection.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => expr_has_aggregate(expr),
         SelectItem::Wildcard { replace, .. } => replace.iter().any(|r| expr_has_aggregate(&r.expr)),
-    })
+    });
+    proj_agg
+        || select.having.as_ref().is_some_and(expr_has_aggregate)
+        || select.qualify.as_ref().is_some_and(expr_has_aggregate)
 }
 
 #[must_use]
 pub(super) fn expr_has_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Function(call) => {
-            if call.over.is_some() {
-                return false;
+            if let Some(ref over) = call.over {
+                return call.args.iter().any(|a| expr_has_aggregate(&a.expr))
+                    || over.partition_by.iter().any(expr_has_aggregate)
+                    || over.order_by.iter().any(|o| expr_has_aggregate(&o.expr));
             }
             let name = call.name.normalized_parts().join(".");
             name.eq_ignore_ascii_case("GROUPING")
@@ -122,6 +132,9 @@ pub(super) fn expr_has_aggregate(expr: &Expr) -> bool {
             expr_has_aggregate(e) || expr_has_aggregate(index)
         }
         Expr::In {
+            expr: e, target, ..
+        }
+        | Expr::LikeQuantified {
             expr: e, target, ..
         } => {
             expr_has_aggregate(e)
@@ -194,6 +207,11 @@ pub(super) fn execute_grouped_buckets<'a>(
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<GroupedBucket<'a>>> {
     let alias_map = build_select_alias_map(select);
+    if select.having.is_some() && select.group_by.is_none() && !select_has_any_aggregate(select) {
+        return Err(BqError::query(
+            "The HAVING clause requires GROUP BY or aggregation to be present",
+        ));
+    }
     let effective_schema = rows.first().unwrap_or(schema_row);
     let (grouping_sets, direct_select_keys) = match &select.group_by {
         Some(gb) => expand_group_by(gb, select, &alias_map, effective_schema)?,
@@ -239,7 +257,7 @@ pub(super) fn execute_grouped_buckets<'a>(
                     select_aliases: Some(&alias_map),
                 };
                 let hval = eval_grouped_expr(having, bucket.as_slice(), &keys, ctx)?;
-                if !matches!(hval, BqValue::Bool(true)) {
+                if !super::exec_util::expect_bool_predicate(&hval, "HAVING")? {
                     continue;
                 }
             }

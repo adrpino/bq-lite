@@ -115,6 +115,12 @@ pub struct WhenBranch {
     pub result: Expr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LikeQuantifier {
+    Any,
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InTarget {
     List(Vec<Expr>),
@@ -160,6 +166,12 @@ pub enum Expr {
         expr: Box<Self>,
         negated: bool,
         pattern: Box<Self>,
+    },
+    LikeQuantified {
+        expr: Box<Self>,
+        negated: bool,
+        quantifier: LikeQuantifier,
+        target: InTarget,
     },
     In {
         expr: Box<Self>,

@@ -62,6 +62,7 @@ pub(super) fn expr_has_window(expr: &Expr) -> bool {
         | Expr::ExprStar(_)
         | Expr::WithExpr { .. }
         | Expr::Like { .. }
+        | Expr::LikeQuantified { .. }
         | Expr::In { .. }
         | Expr::ArrayLiteral { .. }
         | Expr::ArraySubquery(_)
@@ -347,6 +348,7 @@ fn rewrite_expr_windows(expr: &mut Expr, calls: &mut Vec<FunctionCall>) {
         | Expr::ExprStar(_)
         | Expr::WithExpr { .. }
         | Expr::Like { .. }
+        | Expr::LikeQuantified { .. }
         | Expr::In { .. }
         | Expr::ArrayLiteral { .. }
         | Expr::ArraySubquery(_)

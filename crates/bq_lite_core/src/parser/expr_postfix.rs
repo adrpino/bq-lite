@@ -103,7 +103,7 @@ pub(super) fn parse_function_call(
         p.parse_comma_list(parse_function_arg)?
     };
     let null_handling = parse_null_handling(p)?;
-    let mut having = parse_agg_having(p)?;
+    let having = parse_agg_having(p)?;
     let order_by = if p.eat_kw("ORDER") {
         p.expect_kw("BY")?;
         p.parse_comma_list(parse_order_by_expr)?
@@ -115,15 +115,7 @@ pub(super) fn parse_function_call(
     } else {
         None
     };
-    if having.is_none() {
-        having = parse_agg_having(p)?;
-    }
     p.expect(&TokenKind::RParen, "')'")?;
-    let null_handling = if null_handling.is_none() {
-        parse_null_handling(p)?
-    } else {
-        null_handling
-    };
     let over = if p.eat_kw("OVER") {
         Some(parse_window_spec(p)?)
     } else {

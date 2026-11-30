@@ -375,37 +375,90 @@ pub(super) fn expand_proj_exprs_for_group_by(
         match item {
             SelectItem::Expr { expr, .. } => out.push(Some((**expr).clone())),
             SelectItem::Wildcard {
-                qualifier, except, ..
-            } => {
-                if let Some(q) = qualifier {
-                    if q.parts.len() == 1 {
-                        if let Some(first) = q.parts.first() {
-                            if let Ok(Some(binding)) = schema_row.resolve_ident(&first.value) {
-                                if let BqType::Struct(fields) = &binding.ty {
-                                    for f in fields {
-                                        if let Some(ref fname) = f.name {
-                                            if !except
-                                                .iter()
-                                                .any(|e| e.value.eq_ignore_ascii_case(fname))
-                                            {
-                                                out.push(Some(Expr::CompoundIdent(vec![
-                                                    first.clone(),
-                                                    Ident::unquoted(fname.clone()),
-                                                ])));
-                                            }
-                                        }
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-                out.push(None);
-            }
+                qualifier,
+                except,
+                replace,
+            } => expand_wildcard_for_group_by(
+                qualifier.as_ref(),
+                except,
+                replace,
+                schema_row,
+                &mut out,
+            ),
         }
     }
     out
+}
+
+fn expand_wildcard_for_group_by(
+    qualifier: Option<&crate::ast::ObjectName>,
+    except: &[Ident],
+    replace: &[crate::ast::ReplaceItem],
+    schema_row: &EvalRow,
+    out: &mut Vec<Option<Expr>>,
+) {
+    let qual_str = qualifier
+        .and_then(|q| q.parts.last())
+        .map(|i| i.value.as_str());
+
+    let matched_table_cols: Vec<_> = schema_row
+        .schema
+        .cols
+        .iter()
+        .filter(|col| {
+            !col.name.starts_with("__win_")
+                && qual_str.is_none_or(|qs| {
+                    col.qualifier
+                        .as_deref()
+                        .is_some_and(|cq| cq.eq_ignore_ascii_case(qs))
+                })
+                && !except
+                    .iter()
+                    .any(|e| e.value.eq_ignore_ascii_case(&col.name))
+        })
+        .collect();
+
+    if !matched_table_cols.is_empty() {
+        for col in matched_table_cols {
+            if let Some(rep) = replace
+                .iter()
+                .find(|r| r.alias.value.eq_ignore_ascii_case(&col.name))
+            {
+                out.push(Some(rep.expr.clone()));
+            } else if let Some(ref cq) = col.qualifier {
+                out.push(Some(Expr::CompoundIdent(vec![
+                    Ident::unquoted(cq.as_ref()),
+                    Ident::unquoted(col.name.as_ref()),
+                ])));
+            } else {
+                out.push(Some(Expr::Ident(Ident::unquoted(col.name.as_ref()))));
+            }
+        }
+        return;
+    }
+
+    if let Some(q) = qualifier {
+        if q.parts.len() == 1 {
+            if let Some(first) = q.parts.first() {
+                if let Ok(Some(binding)) = schema_row.resolve_ident(&first.value) {
+                    if let BqType::Struct(fields) = &binding.ty {
+                        for f in fields {
+                            if let Some(ref fname) = f.name {
+                                if !except.iter().any(|e| e.value.eq_ignore_ascii_case(fname)) {
+                                    out.push(Some(Expr::CompoundIdent(vec![
+                                        first.clone(),
+                                        Ident::unquoted(fname.clone()),
+                                    ])));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    out.push(None);
 }
 
 /// Evaluates grouped `ORDER BY` expressions against each `GroupedBucket`, storing the results

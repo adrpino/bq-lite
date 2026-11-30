@@ -227,6 +227,11 @@ fn collect_expr_table_refs(expr: &Expr, out: &mut BTreeSet<String>) {
             expr: inner,
             target,
             ..
+        }
+        | Expr::LikeQuantified {
+            expr: inner,
+            target,
+            ..
         } => {
             collect_expr_table_refs(inner, out);
             match target {

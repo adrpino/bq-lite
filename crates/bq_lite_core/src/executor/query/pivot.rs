@@ -266,7 +266,7 @@ fn expr_mentions(expr: &Expr, col: &str) -> bool {
         Expr::Like {
             expr: e, pattern, ..
         } => expr_mentions(e, col) || expr_mentions(pattern, col),
-        Expr::In { expr: e, .. } => expr_mentions(e, col),
+        Expr::In { expr: e, .. } | Expr::LikeQuantified { expr: e, .. } => expr_mentions(e, col),
         Expr::Case {
             operand,
             whens,

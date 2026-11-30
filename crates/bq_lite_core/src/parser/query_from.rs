@@ -12,7 +12,18 @@ use super::token::TokenKind;
 pub(super) fn parse_from_list(p: &mut Parser) -> BqResult<Vec<TableWithJoins>> {
     let mut list = vec![parse_table_with_joins(p)?];
     while p.eat(&TokenKind::Comma) {
-        list.push(parse_table_with_joins(p)?);
+        let twj = parse_table_with_joins(p)?;
+        if twj
+            .joins
+            .iter()
+            .any(|j| matches!(j.kind, JoinKind::Right | JoinKind::Full))
+        {
+            return Err(BqError::syntax(
+                "RIGHT/FULL JOIN must be parenthesized when following a comma join",
+                p.current_span(),
+            ));
+        }
+        list.push(twj);
     }
     Ok(list)
 }
@@ -185,6 +196,9 @@ fn parse_base_table_factor(p: &mut Parser) -> BqResult<TableFactor> {
         }
         p.restore_pos(saved);
         let twj = parse_table_with_joins(p)?;
+        if twj.joins.is_empty() {
+            return Err(BqError::syntax("Expected keyword JOIN", p.current_span()));
+        }
         p.expect(&TokenKind::RParen, "')'")?;
         return Ok(TableFactor::NestedJoin(Box::new(twj)));
     }

@@ -166,7 +166,7 @@ fn apply_single_pipe_op(
             pipe_extend(state, items, window, ctx)
         }
         PipeOp::Set(assignments) => pipe_set(state, assignments, ctx),
-        PipeOp::Drop(cols) => Ok(pipe_drop(state, cols)),
+        PipeOp::Drop(cols) => pipe_drop(state, cols),
         PipeOp::Rename(pairs) => pipe_rename(state, pairs),
         PipeOp::Aggregate {
             aggs,
@@ -233,7 +233,7 @@ fn pipe_where(mut state: PipeState, pred: &Expr, ctx: &ExecContext<'_>) -> BqRes
     }
     let mut kept = Vec::new();
     for row in state.rows {
-        if matches!(eval_expr(&pred_expr, &row, ctx)?, BqValue::Bool(true)) {
+        if super::exec_util::expect_bool_predicate(&eval_expr(&pred_expr, &row, ctx)?, "WHERE")? {
             kept.push(row);
         }
     }
@@ -392,7 +392,58 @@ fn pipe_set(
     Ok(state)
 }
 
-fn pipe_drop(mut state: PipeState, drops: &[Ident]) -> PipeState {
+fn pipe_drop(mut state: PipeState, drops: &[Ident]) -> BqResult<PipeState> {
+    let mut seen: Vec<String> = Vec::new();
+    for d in drops {
+        if d.value.starts_with('$') {
+            return Err(BqError::query(format!(
+                "Cannot use pipe DROP with internal alias `{}`",
+                d.value
+            )));
+        }
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(&d.value)) {
+            return Err(BqError::query(format!(
+                "Duplicate column name in pipe DROP: {}",
+                d.value
+            )));
+        }
+        seen.push(d.value.clone());
+        let matches = state
+            .schema
+            .schema
+            .cols
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(&d.value))
+            .count();
+        if matches > 1 {
+            return Err(BqError::query(format!(
+                "Name in pipe DROP is ambiguous; DROP can only drop columns: {}",
+                d.value
+            )));
+        }
+        if matches == 0 {
+            let is_alias = state.schema.schema.cols.iter().any(|c| {
+                c.qualifier
+                    .as_deref()
+                    .is_some_and(|q| q.eq_ignore_ascii_case(&d.value))
+            });
+            if is_alias {
+                return Err(BqError::query(format!(
+                    "Name in pipe DROP is a table alias; DROP can only drop columns: {}",
+                    d.value
+                )));
+            }
+            return Err(BqError::query(format!(
+                "Column name in pipe DROP not found in input table: {}",
+                d.value
+            )));
+        }
+    }
+    if !state.schema.schema.cols.is_empty() && seen.len() >= state.schema.schema.cols.len() {
+        return Err(BqError::query(
+            "Pipe DROP dropped all columns in the input table",
+        ));
+    }
     let retain_row = |row: &mut EvalRow| {
         let keep_idx: Vec<usize> = row
             .schema
@@ -418,7 +469,7 @@ fn pipe_drop(mut state: PipeState, drops: &[Ident]) -> PipeState {
         retain_row(row);
     }
     retain_row(&mut state.schema);
-    state
+    Ok(state)
 }
 
 fn pipe_rename(mut state: PipeState, pairs: &[(Ident, Ident)]) -> BqResult<PipeState> {

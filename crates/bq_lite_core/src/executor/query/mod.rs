@@ -195,7 +195,7 @@ fn execute_select_full(
         for row in rows {
             let mut keep = true;
             for pred in &remaining_where {
-                if !matches!(eval_expr(pred, &row, ctx)?, BqValue::Bool(true)) {
+                if !exec_util::expect_bool_predicate(&eval_expr(pred, &row, ctx)?, "WHERE")? {
                     keep = false;
                     break;
                 }

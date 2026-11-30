@@ -11,9 +11,11 @@ use crate::executor::context::{EvalRow, ExecContext};
 use crate::executor::evaluator::{eval_expr, values_distinct_eq};
 use crate::types::BqValue;
 
-use super::agg::execute_grouped_select_with_order;
+use super::agg::{execute_grouped_select_with_order, expr_has_aggregate};
+use super::agg_grouping::expr_eq_gb;
 use super::exec_util::hash_value_slice;
 use super::execute_query;
+use super::from_unnest::validate_pipe_join_alias;
 use super::governance::apply_tablesample;
 use super::joins::eval_join_with_schema;
 use super::pipe::{strip_synthetic_win_cols, PipeState};
@@ -33,31 +35,25 @@ pub(super) fn pipe_aggregate(
     let mut projection = Vec::with_capacity(group_by.len() + aggs.len());
     let mut gb_items = Vec::with_capacity(group_by.len());
     let mut order_by = Vec::new();
+    append_pipe_group_by_items(
+        group_by,
+        group_and_order_by,
+        &mut gb_items,
+        &mut projection,
+        &mut order_by,
+    );
 
-    for (idx, gb) in group_by.iter().enumerate() {
-        gb_items.push(gb.item.clone());
-        let GroupByItem::Expr(ref gb_expr) = gb.item else {
-            return Err(BqError::query(
-                "Pipe AGGREGATE GROUP BY currently supports expression items",
-            ));
-        };
-        projection.push(SelectItem::Expr {
-            expr: gb_expr.clone(),
-            alias: gb.alias.clone(),
-        });
-        if group_and_order_by || gb.order.is_some() {
-            let dir = gb.order;
-            let ord = i64::try_from(idx + 1).unwrap_or(i64::MAX);
-            order_by.push(OrderByExpr {
-                expr: Expr::Literal(Literal::Int(ord)),
-                asc: Some(dir.is_none_or(|d| d.asc)),
-                nulls_first: dir.and_then(|d| d.nulls_first),
-            });
-        }
-    }
-
-    let gb_len = group_by.len();
+    let gb_len = projection.len();
     for (idx, agg) in aggs.iter().enumerate() {
+        let is_agg = match &agg.item {
+            SelectItem::Expr { expr, .. } => expr_has_aggregate(expr),
+            SelectItem::Wildcard { .. } => false,
+        };
+        if !is_agg {
+            return Err(BqError::query(
+                "Pipe AGGREGATE cannot include non-aggregate expressions",
+            ));
+        }
         projection.push(agg.item.clone());
         if let Some(dir) = agg.order {
             let ord = i64::try_from(gb_len + idx + 1).unwrap_or(i64::MAX);
@@ -244,8 +240,88 @@ pub(super) fn pipe_join(
     join: &Join,
     ctx: &ExecContext<'_>,
 ) -> BqResult<PipeState> {
+    validate_pipe_join_alias(&state.schema, &join.relation)?;
     let (rows, schema) = eval_join_with_schema(&state.rows, &state.schema, join, ctx)?;
     Ok(PipeState { rows, schema })
+}
+
+fn append_pipe_group_by_items(
+    group_by: &[PipeGroupByItem],
+    group_and_order_by: bool,
+    gb_items: &mut Vec<GroupByItem>,
+    projection: &mut Vec<SelectItem>,
+    order_by: &mut Vec<OrderByExpr>,
+) {
+    for gb in group_by {
+        gb_items.push(gb.item.clone());
+        match &gb.item {
+            GroupByItem::Expr(gb_expr) => {
+                let ord_idx = projection.len();
+                projection.push(SelectItem::Expr {
+                    expr: gb_expr.clone(),
+                    alias: gb.alias.clone(),
+                });
+                if group_and_order_by || gb.order.is_some() {
+                    let dir = gb.order;
+                    let ord = i64::try_from(ord_idx + 1).unwrap_or(i64::MAX);
+                    order_by.push(OrderByExpr {
+                        expr: Expr::Literal(Literal::Int(ord)),
+                        asc: Some(dir.is_none_or(|d| d.asc)),
+                        nulls_first: dir.and_then(|d| d.nulls_first),
+                    });
+                }
+            }
+            GroupByItem::Tuple(exprs) => {
+                for e in exprs {
+                    push_unique_gb_proj(projection, e);
+                }
+            }
+            GroupByItem::Rollup(groups) | GroupByItem::Cube(groups) => {
+                for g in groups {
+                    for e in g {
+                        push_unique_gb_proj(projection, e);
+                    }
+                }
+            }
+            GroupByItem::GroupingSets(sub_items) => {
+                collect_gb_item_exprs(sub_items, projection);
+            }
+        }
+    }
+}
+
+fn push_unique_gb_proj(projection: &mut Vec<SelectItem>, expr: &Expr) {
+    let exists = projection.iter().any(|item| match item {
+        SelectItem::Expr { expr: existing, .. } => expr_eq_gb(existing, expr),
+        SelectItem::Wildcard { .. } => false,
+    });
+    if !exists {
+        projection.push(SelectItem::Expr {
+            expr: Box::new(expr.clone()),
+            alias: None,
+        });
+    }
+}
+
+fn collect_gb_item_exprs(items: &[GroupByItem], projection: &mut Vec<SelectItem>) {
+    for item in items {
+        match item {
+            GroupByItem::Expr(e) => push_unique_gb_proj(projection, e),
+            GroupByItem::Tuple(exprs) => {
+                for e in exprs {
+                    push_unique_gb_proj(projection, e);
+                }
+            }
+            GroupByItem::Rollup(groups) | GroupByItem::Cube(groups) => {
+                for g in groups {
+                    for e in g {
+                        push_unique_gb_proj(projection, e);
+                    }
+                }
+            }
+            GroupByItem::GroupingSets(nested) => collect_gb_item_exprs(nested, projection),
+        }
+    }
 }
 
 pub(super) fn pipe_set_op(

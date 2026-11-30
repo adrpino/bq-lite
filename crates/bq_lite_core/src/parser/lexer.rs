@@ -53,9 +53,9 @@ fn scan_next_token(
             *next_pos += 1;
             Ok(TokenKind::PositionalParam(idx))
         }
-        '0'..='9' => Ok(TokenKind::Number(scan_number(c))),
+        '0'..='9' => scan_number(c, sp, sl, sc).map(TokenKind::Number),
         '.' if c.peek_n(1).is_some_and(|n| n.is_ascii_digit()) => {
-            Ok(TokenKind::Number(scan_number(c)))
+            scan_number(c, sp, sl, sc).map(TokenKind::Number)
         }
         _ if is_ident_start(ch) => Ok(TokenKind::Ident(scan_ident(c))),
         _ => scan_operator_or_punct(c, sp, sl, sc),
@@ -197,11 +197,12 @@ fn scan_ident(c: &mut ScanCursor<'_>) -> String {
     out
 }
 
-fn scan_number(c: &mut ScanCursor<'_>) -> String {
+fn scan_number(c: &mut ScanCursor<'_>, sp: usize, sl: usize, sc: usize) -> BqResult<String> {
     let mut out = String::new();
-    if (c.starts_with("0x") || c.starts_with("0X")) && c.peek_n(2).is_some() {
+    if c.starts_with("0x") || c.starts_with("0X") {
         out.push_str("0x");
         c.advance_bytes(2);
+        let before = out.len();
         while let Some(ch) = c.peek() {
             if ch.is_ascii_hexdigit() {
                 out.push(ch);
@@ -210,7 +211,19 @@ fn scan_number(c: &mut ScanCursor<'_>) -> String {
                 break;
             }
         }
-        return out;
+        if out.len() == before {
+            return Err(BqError::syntax(
+                "Invalid hexadecimal literal",
+                c.span_from(sp, sl, sc),
+            ));
+        }
+        if c.peek().is_some_and(is_ident_start) {
+            return Err(BqError::syntax(
+                "Missing whitespace between literal and identifier",
+                c.span_from(sp, sl, sc),
+            ));
+        }
+        return Ok(out);
     }
     consume_digits(c, &mut out);
     if c.peek() == Some('.') && c.peek_n(1) != Some('.') {
@@ -226,9 +239,22 @@ fn scan_number(c: &mut ScanCursor<'_>) -> String {
                 out.push(sign);
             }
         }
+        let exp_start = out.len();
         consume_digits(c, &mut out);
+        if out.len() == exp_start {
+            return Err(BqError::syntax(
+                "Invalid floating-point exponent",
+                c.span_from(sp, sl, sc),
+            ));
+        }
     }
-    out
+    if c.peek().is_some_and(is_ident_start) {
+        return Err(BqError::syntax(
+            "Missing whitespace between literal and identifier",
+            c.span_from(sp, sl, sc),
+        ));
+    }
+    Ok(out)
 }
 
 fn consume_digits(c: &mut ScanCursor<'_>, out: &mut String) {

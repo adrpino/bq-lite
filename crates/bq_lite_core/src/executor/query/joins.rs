@@ -6,6 +6,7 @@ use crate::executor::context::{EvalRow, ExecContext, RowBinding, RowRef, RowSche
 use crate::executor::evaluator::{eval_expr, eval_expr_ref, values_equal};
 use crate::types::BqValue;
 
+use super::exec_util::expect_bool_predicate;
 use super::from::{eval_correlated_cross_or_factor, eval_table_factor};
 use super::joins_hash::try_hash_join;
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
@@ -16,9 +17,16 @@ pub(super) fn eval_join_with_schema(
     join: &Join,
     ctx: &ExecContext<'_>,
 ) -> BqResult<(Vec<EvalRow>, EvalRow)> {
-    if matches!(join.relation, TableFactor::Unnest { .. })
-        && !matches!(join.kind, JoinKind::Right | JoinKind::Full)
+    let is_unnest_rhs = matches!(join.relation, TableFactor::Unnest { .. });
+    if join.kind != JoinKind::Cross
+        && matches!(join.constraint, JoinConstraint::None)
+        && (!is_unnest_rhs || matches!(join.kind, JoinKind::Right | JoinKind::Full))
     {
+        return Err(BqError::query(
+            "INNER/LEFT/RIGHT/FULL JOIN must have an ON or USING clause",
+        ));
+    }
+    if is_unnest_rhs && !matches!(join.kind, JoinKind::Right | JoinKind::Full) {
         let rows = eval_correlated_unnest_join(left_rows, join, ctx)?;
         let r_schema = infer_table_factor_schema(&join.relation, Some(left_schema), ctx)?;
         let schema = merged_join_schema(left_schema, &r_schema, &join.constraint);
@@ -83,7 +91,7 @@ fn nested_loop_join(
                     },
                     ctx,
                 )?;
-                if matches!(pred, BqValue::Bool(true)) {
+                if expect_bool_predicate(&pred, "JOIN ON")? {
                     l_matched = true;
                     if let Some(slot) = right_matched.get_mut(r_idx) {
                         *slot = true;
@@ -159,7 +167,15 @@ pub(super) fn combine_rows_for_constraint(
     record_using_table_cols(right, is_using, &mut pseudo);
 
     // BigQuery emits merged USING columns FIRST (in USING list order), then left non-USING, then right non-USING.
+    let mut seen_using: Vec<String> = Vec::new();
     for ucol in cols {
+        if seen_using
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&ucol.value))
+        {
+            continue;
+        }
+        seen_using.push(ucol.value.clone());
         let lmatch = left
             .iter_cols()
             .find(|c| c.name.eq_ignore_ascii_case(&ucol.value));
@@ -209,8 +225,8 @@ fn record_using_table_cols(
     pseudo: &mut Vec<RowBinding>,
 ) {
     let mut touched_quals: Vec<String> = Vec::new();
-    for col in side.iter_cols() {
-        if is_using(col.name) {
+    for (col, meta) in side.iter_cols().zip(&side.schema.cols) {
+        if !meta.is_range_var && is_using(col.name) {
             if let Some(q) = col.qualifier {
                 if !touched_quals.iter().any(|t| t.eq_ignore_ascii_case(q)) {
                     touched_quals.push(q.as_ref().to_owned());
@@ -284,7 +300,7 @@ pub(super) fn try_join_pair(
                 },
                 ctx,
             )?;
-            if matches!(pred, BqValue::Bool(true)) {
+            if expect_bool_predicate(&pred, "JOIN ON")? {
                 Ok(Some(shared_schema.map_or_else(
                     || combine_rows(lrow, rrow),
                     |s| EvalRow::combine_with_schema(lrow, rrow, Arc::clone(s)),

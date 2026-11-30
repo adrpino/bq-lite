@@ -1,0 +1,482 @@
+{
+  "aggregation.test": {
+    "passed": 40,
+    "failed": 16,
+    "skipped": 7
+  },
+  "alter_column_set_drop_default.test": {
+    "passed": 6,
+    "failed": 3,
+    "skipped": 1
+  },
+  "alter_column_type.test": {
+    "passed": 16,
+    "failed": 4,
+    "skipped": 4
+  },
+  "alter_set_options.test": {
+    "passed": 1,
+    "failed": 0,
+    "skipped": 17
+  },
+  "alter_table_add_column.test": {
+    "passed": 7,
+    "failed": 4,
+    "skipped": 11
+  },
+  "alter_table_drop_column.test": {
+    "passed": 10,
+    "failed": 0,
+    "skipped": 1
+  },
+  "alter_table_rename_to.test": {
+    "passed": 2,
+    "failed": 0,
+    "skipped": 1
+  },
+  "analytic_functions.test": {
+    "passed": 49,
+    "failed": 0,
+    "skipped": 21
+  },
+  "arrays.test": {
+    "passed": 33,
+    "failed": 2,
+    "skipped": 6
+  },
+  "assert.test": {
+    "passed": 17,
+    "failed": 0,
+    "skipped": 3
+  },
+  "begin.test": {
+    "passed": 5,
+    "failed": 2,
+    "skipped": 0
+  },
+  "between.test": {
+    "passed": 13,
+    "failed": 0,
+    "skipped": 3
+  },
+  "bitwise_operators.test": {
+    "passed": 10,
+    "failed": 0,
+    "skipped": 1
+  },
+  "break_continue.test": {
+    "passed": 5,
+    "failed": 0,
+    "skipped": 7
+  },
+  "call.test": {
+    "passed": 8,
+    "failed": 5,
+    "skipped": 1
+  },
+  "case.test": {
+    "passed": 11,
+    "failed": 0,
+    "skipped": 0
+  },
+  "cast.test": {
+    "passed": 1,
+    "failed": 0,
+    "skipped": 10
+  },
+  "constructors.test": {
+    "passed": 7,
+    "failed": 7,
+    "skipped": 2
+  },
+  "create_function.test": {
+    "passed": 19,
+    "failed": 29,
+    "skipped": 31
+  },
+  "create_materialized_view.test": {
+    "passed": 6,
+    "failed": 9,
+    "skipped": 3
+  },
+  "create_procedure.test": {
+    "passed": 14,
+    "failed": 2,
+    "skipped": 19
+  },
+  "create_row_access_policy.test": {
+    "passed": 7,
+    "failed": 5,
+    "skipped": 5
+  },
+  "create_schema.test": {
+    "passed": 3,
+    "failed": 0,
+    "skipped": 8
+  },
+  "create_sql_function.test": {
+    "passed": 15,
+    "failed": 4,
+    "skipped": 8
+  },
+  "create_table_as_select.test": {
+    "passed": 39,
+    "failed": 8,
+    "skipped": 3
+  },
+  "create_view.test": {
+    "passed": 23,
+    "failed": 3,
+    "skipped": 14
+  },
+  "dml_delete.test": {
+    "passed": 21,
+    "failed": 6,
+    "skipped": 9
+  },
+  "dml_insert.test": {
+    "passed": 39,
+    "failed": 11,
+    "skipped": 13
+  },
+  "dml_merge.test": {
+    "passed": 24,
+    "failed": 3,
+    "skipped": 1
+  },
+  "dml_update.test": {
+    "passed": 23,
+    "failed": 18,
+    "skipped": 8
+  },
+  "drop.test": {
+    "passed": 29,
+    "failed": 3,
+    "skipped": 4
+  },
+  "drop_function.test": {
+    "passed": 15,
+    "failed": 3,
+    "skipped": 16
+  },
+  "drop_row_access_policy.test": {
+    "passed": 15,
+    "failed": 2,
+    "skipped": 1
+  },
+  "exception_handler.test": {
+    "passed": 13,
+    "failed": 0,
+    "skipped": 0
+  },
+  "execute_immediate.test": {
+    "passed": 4,
+    "failed": 0,
+    "skipped": 6
+  },
+  "export_data.test": {
+    "passed": 12,
+    "failed": 6,
+    "skipped": 0
+  },
+  "expression_subquery.test": {
+    "passed": 10,
+    "failed": 0,
+    "skipped": 1
+  },
+  "field_access.test": {
+    "passed": 39,
+    "failed": 21,
+    "skipped": 2
+  },
+  "floating_point_literals.test": {
+    "passed": 74,
+    "failed": 23,
+    "skipped": 0
+  },
+  "from.test": {
+    "passed": 36,
+    "failed": 1,
+    "skipped": 10
+  },
+  "group_by_all.test": {
+    "passed": 2,
+    "failed": 1,
+    "skipped": 5
+  },
+  "in.test": {
+    "passed": 29,
+    "failed": 5,
+    "skipped": 0
+  },
+  "is_distinct.test": {
+    "passed": 7,
+    "failed": 0,
+    "skipped": 6
+  },
+  "lambda.test": {
+    "passed": 10,
+    "failed": 5,
+    "skipped": 0
+  },
+  "like.test": {
+    "passed": 15,
+    "failed": 1,
+    "skipped": 5
+  },
+  "limit.test": {
+    "passed": 29,
+    "failed": 0,
+    "skipped": 4
+  },
+  "literal_concatenation.test": {
+    "passed": 4,
+    "failed": 2,
+    "skipped": 0
+  },
+  "literals.test": {
+    "passed": 121,
+    "failed": 11,
+    "skipped": 3
+  },
+  "literals_structurally_invalid.test": {
+    "passed": 3,
+    "failed": 3,
+    "skipped": 0
+  },
+  "loop.test": {
+    "passed": 48,
+    "failed": 3,
+    "skipped": 2
+  },
+  "normalize.test": {
+    "passed": 6,
+    "failed": 0,
+    "skipped": 0
+  },
+  "operator_precedence.test": {
+    "passed": 27,
+    "failed": 12,
+    "skipped": 2
+  },
+  "orderby.test": {
+    "passed": 17,
+    "failed": 0,
+    "skipped": 1
+  },
+  "parameters.test": {
+    "passed": 26,
+    "failed": 3,
+    "skipped": 12
+  },
+  "parenthesized_query.test": {
+    "passed": 28,
+    "failed": 0,
+    "skipped": 4
+  },
+  "pipe_aggregate.test": {
+    "passed": 12,
+    "failed": 6,
+    "skipped": 4
+  },
+  "pipe_aggregate_group_by_aliases.test": {
+    "passed": 9,
+    "failed": 4,
+    "skipped": 1
+  },
+  "pipe_aggregate_with_order.test": {
+    "passed": 17,
+    "failed": 5,
+    "skipped": 17
+  },
+  "pipe_as.test": {
+    "passed": 7,
+    "failed": 0,
+    "skipped": 2
+  },
+  "pipe_distinct.test": {
+    "passed": 5,
+    "failed": 0,
+    "skipped": 2
+  },
+  "pipe_drop.test": {
+    "passed": 8,
+    "failed": 1,
+    "skipped": 0
+  },
+  "pipe_from_query.test": {
+    "passed": 16,
+    "failed": 13,
+    "skipped": 8
+  },
+  "pipe_join.test": {
+    "passed": 9,
+    "failed": 3,
+    "skipped": 2
+  },
+  "pipe_order_by.test": {
+    "passed": 2,
+    "failed": 1,
+    "skipped": 1
+  },
+  "pipe_pivot.test": {
+    "passed": 11,
+    "failed": 1,
+    "skipped": 0
+  },
+  "pipe_query.test": {
+    "passed": 31,
+    "failed": 8,
+    "skipped": 6
+  },
+  "pipe_rename.test": {
+    "passed": 8,
+    "failed": 1,
+    "skipped": 0
+  },
+  "pipe_set.test": {
+    "passed": 1,
+    "failed": 0,
+    "skipped": 6
+  },
+  "pipe_set_operation.test": {
+    "passed": 12,
+    "failed": 1,
+    "skipped": 5
+  },
+  "pipe_tablesample.test": {
+    "passed": 3,
+    "failed": 1,
+    "skipped": 2
+  },
+  "pipe_unpivot.test": {
+    "passed": 15,
+    "failed": 5,
+    "skipped": 0
+  },
+  "pipe_window.test": {
+    "passed": 5,
+    "failed": 5,
+    "skipped": 0
+  },
+  "pipe_with.test": {
+    "passed": 6,
+    "failed": 3,
+    "skipped": 3
+  },
+  "pivot.test": {
+    "passed": 41,
+    "failed": 14,
+    "skipped": 8
+  },
+  "qualify.test": {
+    "passed": 11,
+    "failed": 4,
+    "skipped": 2
+  },
+  "raise.test": {
+    "passed": 9,
+    "failed": 1,
+    "skipped": 4
+  },
+  "returning.test": {
+    "passed": 28,
+    "failed": 0,
+    "skipped": 0
+  },
+  "rollup.test": {
+    "passed": 12,
+    "failed": 0,
+    "skipped": 1
+  },
+  "script.test": {
+    "passed": 13,
+    "failed": 2,
+    "skipped": 13
+  },
+  "select_as_distinct_all.test": {
+    "passed": 23,
+    "failed": 7,
+    "skipped": 6
+  },
+  "set.test": {
+    "passed": 27,
+    "failed": 0,
+    "skipped": 11
+  },
+  "set_operation.test": {
+    "passed": 26,
+    "failed": 0,
+    "skipped": 11
+  },
+  "set_operation_corresponding.test": {
+    "passed": 25,
+    "failed": 0,
+    "skipped": 10
+  },
+  "star.test": {
+    "passed": 38,
+    "failed": 7,
+    "skipped": 0
+  },
+  "string_literal_errors.test": {
+    "passed": 26,
+    "failed": 4,
+    "skipped": 35
+  },
+  "struct.test": {
+    "passed": 21,
+    "failed": 1,
+    "skipped": 3
+  },
+  "tablesample.test": {
+    "passed": 35,
+    "failed": 21,
+    "skipped": 4
+  },
+  "time_travel.test": {
+    "passed": 9,
+    "failed": 3,
+    "skipped": 2
+  },
+  "transaction.test": {
+    "passed": 11,
+    "failed": 10,
+    "skipped": 0
+  },
+  "truncate.test": {
+    "passed": 6,
+    "failed": 1,
+    "skipped": 2
+  },
+  "unnest.test": {
+    "passed": 11,
+    "failed": 1,
+    "skipped": 0
+  },
+  "unpivot.test": {
+    "passed": 36,
+    "failed": 17,
+    "skipped": 8
+  },
+  "variable_declarations.test": {
+    "passed": 13,
+    "failed": 2,
+    "skipped": 24
+  },
+  "whitespace.test": {
+    "passed": 2,
+    "failed": 0,
+    "skipped": 0
+  },
+  "with.test": {
+    "passed": 28,
+    "failed": 0,
+    "skipped": 1
+  },
+  "with_offset.test": {
+    "passed": 8,
+    "failed": 2,
+    "skipped": 1
+  }
+}

@@ -186,3 +186,20 @@ fn hash_canonical_num(f: f64, h: &mut DefaultHasher) {
         f.to_bits().hash(h);
     }
 }
+
+/// Validates that a boolean predicate expression (`WHERE`, `JOIN ON`, `HAVING`, `QUALIFY`)
+/// evaluated to `BOOL` or `NULL`, returning `true` iff `BqValue::Bool(true)`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only Bool and Null are valid boolean predicate values"
+)]
+pub(super) fn expect_bool_predicate(val: &BqValue, clause: &str) -> crate::error::BqResult<bool> {
+    match val {
+        BqValue::Bool(b) => Ok(*b),
+        BqValue::Null => Ok(false),
+        other => Err(crate::error::BqError::query(format!(
+            "{clause} clause should return type BOOL, but returns {}",
+            other.infer_type()?
+        ))),
+    }
+}

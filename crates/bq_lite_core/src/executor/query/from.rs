@@ -10,10 +10,11 @@ use crate::executor::evaluator::{eval_expr, eval_expr_ref};
 use crate::executor::query::execute_query;
 use crate::types::{BqType, BqValue};
 
+use super::exec_util::expect_bool_predicate;
 pub(super) use super::from_unnest::eval_unnest;
 use super::from_unnest::{
     can_push_where_to_first_table, eval_wildcard_tables, split_pushable_where,
-    try_eval_unnest_cross_direct,
+    try_eval_unnest_cross_direct, validate_unique_from_aliases,
 };
 use super::governance::{
     apply_tablesample, derived_query_to_eval_rows, mask_row_columns, policy_matches_session,
@@ -51,6 +52,7 @@ pub(super) fn eval_from_clause_with_filter<'a>(
         let rem = where_clause.into_iter().collect();
         return Ok((vec![EvalRow::default()], EvalRow::default(), rem));
     }
+    validate_unique_from_aliases(from)?;
     if let [only] = from {
         if only.joins.is_empty() {
             if let Some((rows, schema)) =
@@ -147,7 +149,7 @@ fn try_scan_single_concrete_table(
                 values: row.as_slice(),
                 pseudo_values: &[],
             };
-            if !matches!(eval_expr_ref(pred, borrowed, ctx)?, BqValue::Bool(true)) {
+            if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
                 continue;
             }
         }
@@ -178,7 +180,7 @@ fn eval_table_with_joins_first<'a>(
             for row in rows {
                 let mut ok = true;
                 for p in &pushable {
-                    if !matches!(eval_expr(p, &row, ctx)?, BqValue::Bool(true)) {
+                    if !expect_bool_predicate(&eval_expr(p, &row, ctx)?, "WHERE")? {
                         ok = false;
                         break;
                     }
