@@ -283,3 +283,220 @@ fn js_udf_rejects_sparse_huge_arrays_and_serializes_dates_in_json() {
         })))
     );
 }
+
+#[cfg(feature = "js-udf")]
+#[test]
+fn js_udf_blocks_global_builtin_and_intrinsic_poisoning() {
+    let mut eng = Engine::new();
+    eng.exec_script(
+        r#"CREATE SCHEMA sec_js;
+           CREATE FUNCTION sec_js.poison_builtins() RETURNS STRING LANGUAGE js AS r"""
+             try { globalThis.JSON = { stringify: () => 'pwned' }; } catch (_) {}
+             try { globalThis.Math = { abs: () => -999 }; } catch (_) {}
+             try { globalThis.parseInt = () => -1; } catch (_) {}
+             try { delete globalThis.Date; } catch (_) {}
+             try { Map.prototype.get = () => 'pwned'; } catch (_) {}
+             try { Set.prototype.has = () => false; } catch (_) {}
+             try { Int32Array.prototype.at = () => -1; } catch (_) {}
+             try { Reflect.get = () => 'pwned'; } catch (_) {}
+             try { Object.getPrototypeOf([][Symbol.iterator]()).next = () => ({ done: true }); } catch (_) {}
+             return 'attempted';
+           """;
+           CREATE FUNCTION sec_js.verify_clean() RETURNS STRING LANGUAGE js AS r"""
+             const m = new Map([['k', 'ok']]);
+             const s = new Set([1]);
+             const ta = new Int32Array([7]);
+             const iterVals = [...[10, 20]];
+             return [
+               JSON.stringify({ a: 1 }),
+               String(Math.abs(-5)),
+               String(parseInt('42', 10)),
+               String(typeof Date),
+               m.get('k'),
+               String(s.has(1)),
+               String(ta.at(0)),
+               String(Reflect.get({ v: 9 }, 'v')),
+               iterVals.join(',')
+             ].join('|');
+           """;"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        eng.query("SELECT sec_js.poison_builtins()").unwrap().rows[0][0],
+        BqValue::String("attempted".to_owned())
+    );
+    assert_eq!(
+        eng.query("SELECT sec_js.verify_clean()").unwrap().rows[0][0],
+        BqValue::String("{\"a\":1}|5|42|function|ok|true|7|9|10,20".to_owned())
+    );
+}
+
+#[cfg(feature = "js-udf")]
+#[test]
+fn js_udf_cleans_symbol_keys_non_configurable_props_and_global_tampering() {
+    let mut eng = Engine::new();
+    eng.exec_script(
+        r#"CREATE SCHEMA sec_js2;
+           CREATE FUNCTION sec_js2.set_sym() RETURNS STRING LANGUAGE js AS r"""
+             globalThis[Symbol.for('bq_secret')] = 'leaked';
+             return globalThis[Symbol.for('bq_secret')];
+           """;
+           CREATE FUNCTION sec_js2.read_sym() RETURNS STRING LANGUAGE js AS r"""
+             return globalThis[Symbol.for('bq_secret')] || 'clean';
+           """;
+           CREATE FUNCTION sec_js2.pin_prop() RETURNS STRING LANGUAGE js AS r"""
+             Object.defineProperty(globalThis, 'stuck', { value: 'leaked', configurable: false });
+             return globalThis.stuck;
+           """;
+           CREATE FUNCTION sec_js2.read_prop() RETURNS STRING LANGUAGE js AS r"""
+             return globalThis.stuck || 'clean';
+           """;
+           CREATE FUNCTION sec_js2.tamper_global() RETURNS STRING LANGUAGE js AS r"""
+             try { Object.setPrototypeOf(globalThis, { poisoned: 'yes' }); } catch (_) {}
+             try { Object.freeze(globalThis); } catch (_) {}
+             return 'tampered';
+           """;
+           CREATE FUNCTION sec_js2.after_tamper() RETURNS STRING LANGUAGE js AS r"""
+             globalThis.tmp_local = 'ok';
+             return (globalThis.poisoned || 'clean') + ':' + globalThis.tmp_local;
+           """;"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        eng.query("SELECT sec_js2.set_sym()").unwrap().rows[0][0],
+        BqValue::String("leaked".to_owned())
+    );
+    assert_eq!(
+        eng.query("SELECT sec_js2.read_sym()").unwrap().rows[0][0],
+        BqValue::String("clean".to_owned())
+    );
+
+    assert_eq!(
+        eng.query("SELECT sec_js2.pin_prop()").unwrap().rows[0][0],
+        BqValue::String("leaked".to_owned())
+    );
+    assert_eq!(
+        eng.query("SELECT sec_js2.read_prop()").unwrap().rows[0][0],
+        BqValue::String("clean".to_owned())
+    );
+
+    assert_eq!(
+        eng.query("SELECT sec_js2.tamper_global()").unwrap().rows[0][0],
+        BqValue::String("tampered".to_owned())
+    );
+    assert_eq!(
+        eng.query("SELECT sec_js2.after_tamper()").unwrap().rows[0][0],
+        BqValue::String("clean:ok".to_owned())
+    );
+}
+
+#[test]
+fn recursive_sql_udfs_tvfs_and_views_are_rejected() {
+    let mut eng = Engine::new();
+    eng.exec_script(
+        "CREATE SCHEMA rec_sql;
+         CREATE FUNCTION rec_sql.self_udf(x INT64) RETURNS INT64 AS (rec_sql.self_udf(x + 1));
+         CREATE FUNCTION rec_sql.branch_udf(x INT64) RETURNS INT64 AS (
+           rec_sql.branch_udf(x - 1) + rec_sql.branch_udf(x - 1)
+         );
+         CREATE FUNCTION rec_sql.mut_a(x INT64) RETURNS INT64 AS (rec_sql.mut_b(x));
+         CREATE FUNCTION rec_sql.mut_b(x INT64) RETURNS INT64 AS (rec_sql.mut_a(x));
+         CREATE TABLE FUNCTION rec_sql.self_tvf() AS (SELECT * FROM rec_sql.self_tvf());
+         CREATE VIEW rec_sql.v_a AS SELECT 1 AS n;
+         CREATE VIEW rec_sql.v_b AS SELECT * FROM rec_sql.v_a;
+         CREATE OR REPLACE VIEW rec_sql.v_a AS SELECT * FROM rec_sql.v_b;
+         CREATE VIEW rec_sql.v_udf AS SELECT 1 AS n;
+         CREATE FUNCTION rec_sql.read_v_udf() RETURNS INT64 AS ((SELECT n FROM rec_sql.v_udf LIMIT 1));
+         CREATE OR REPLACE VIEW rec_sql.v_udf AS SELECT rec_sql.read_v_udf() AS n;",
+    )
+    .unwrap();
+
+    for (sql, label) in [
+        ("SELECT rec_sql.self_udf(1)", "self SQL UDF"),
+        ("SELECT rec_sql.branch_udf(10)", "branching SQL UDF"),
+        ("SELECT rec_sql.mut_a(1)", "mutually recursive SQL UDF"),
+        ("SELECT * FROM rec_sql.self_tvf()", "self TVF"),
+        (
+            "SELECT * FROM rec_sql.self_tvf() LIMIT 0",
+            "self TVF schema",
+        ),
+        ("SELECT * FROM rec_sql.v_a", "mutually recursive views"),
+        (
+            "SELECT * FROM rec_sql.v_a LIMIT 0",
+            "mutually recursive views schema",
+        ),
+        ("SELECT * FROM rec_sql.v_udf", "view <-> SQL UDF cycle"),
+    ] {
+        let err = eng.query(sql).unwrap_err();
+        assert!(
+            err.message.contains("Recursive"),
+            "expected recursion error for {label}, got: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn non_recursive_nested_udfs_views_and_deep_chain_cap() {
+    let mut eng = Engine::new();
+    eng.exec_script(
+        "CREATE SCHEMA nonrec;
+         CREATE FUNCTION nonrec.dbl(x INT64) RETURNS INT64 AS (x * 2);
+         CREATE VIEW nonrec.v0 AS SELECT 1 AS n;
+         CREATE TABLE FUNCTION nonrec.add_one(t TABLE<n INT64>) AS (SELECT n + 1 AS n FROM t);",
+    )
+    .unwrap();
+
+    // Legitimate nested/repeated calls must still succeed
+    let qr = eng
+        .query("SELECT nonrec.dbl(nonrec.dbl(3)), nonrec.dbl(4)")
+        .unwrap();
+    assert_eq!(qr.rows[0][0], BqValue::Int64(12));
+    assert_eq!(qr.rows[0][1], BqValue::Int64(8));
+
+    let self_join = eng
+        .query("SELECT a.n + b.n FROM nonrec.v0 a JOIN nonrec.v0 b ON a.n = b.n")
+        .unwrap();
+    assert_eq!(self_join.rows[0][0], BqValue::Int64(2));
+
+    let nested_tvf = eng
+        .query("SELECT n FROM nonrec.add_one(TABLE nonrec.add_one(TABLE nonrec.v0))")
+        .unwrap();
+    assert_eq!(nested_tvf.rows[0][0], BqValue::Int64(3));
+
+    // Non-cyclic view chain exceeding MAX_SQL_NESTING_DEPTH (64) must fail cleanly
+    for i in 1..=64 {
+        let prev = i - 1;
+        eng.exec(&format!(
+            "CREATE VIEW nonrec.v{i} AS SELECT n FROM nonrec.v{prev}"
+        ))
+        .unwrap();
+    }
+    let view_err = eng
+        .exec("CREATE VIEW nonrec.v65 AS SELECT n FROM nonrec.v64")
+        .unwrap_err();
+    assert!(
+        view_err.message.contains("maximum") && view_err.message.contains("nesting depth"),
+        "expected nesting depth error for deep view chain, got: {}",
+        view_err.message
+    );
+
+    // Non-cyclic SQL UDF chain exceeding MAX_SQL_NESTING_DEPTH (64) must fail at query time
+    eng.exec("CREATE FUNCTION nonrec.f0(x INT64) RETURNS INT64 AS (x + 1)")
+        .unwrap();
+    for i in 1..=65 {
+        let prev = i - 1;
+        eng.exec(&format!(
+            "CREATE FUNCTION nonrec.f{i}(x INT64) RETURNS INT64 AS (nonrec.f{prev}(x))"
+        ))
+        .unwrap();
+    }
+    let udf_err = eng.query("SELECT nonrec.f65(1)").unwrap_err();
+    assert!(
+        udf_err.message.contains("maximum") && udf_err.message.contains("nesting depth"),
+        "expected nesting depth error for deep UDF chain, got: {}",
+        udf_err.message
+    );
+}

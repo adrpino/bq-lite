@@ -60,6 +60,7 @@ impl ScriptState {
             governance: self.governance.clone(),
             impure: None,
             subquery_cache: std::cell::RefCell::default(),
+            active_frames: std::cell::RefCell::new(Vec::new()),
         }
     }
 }

@@ -27,30 +27,80 @@ const GC_EVERY_CALLS: u32 = 256;
 
 const FREEZE_INTRINSICS_JS: &str = r"
 (function() {
-  const targets = [
-    Object, Object.prototype,
-    Array, Array.prototype,
-    String, String.prototype,
-    Number, Number.prototype,
-    Boolean, Boolean.prototype,
-    Date, Date.prototype,
-    RegExp, RegExp.prototype,
-    Function, Function.prototype,
-    Error, Error.prototype,
-    Uint8Array, Uint8Array.prototype,
-    JSON, Math
-  ];
-  for (const t of targets) {
-    if (t) {
-      try { Object.freeze(t); } catch (_) {}
+  const seen = new Set([globalThis]);
+  const queue = [];
+  const enqueue = (v) => {
+    if (v && (typeof v === 'object' || typeof v === 'function') && !seen.has(v)) {
+      seen.add(v);
+      queue.push(v);
     }
+  };
+  const seeds = [
+    () => Object.getPrototypeOf(globalThis),
+    () => Object.getPrototypeOf(async function() {}),
+    () => Object.getPrototypeOf(function*() {}),
+    () => Object.getPrototypeOf(async function*() {}),
+    () => Object.getPrototypeOf(Int8Array),
+    () => Object.getPrototypeOf(Int8Array.prototype),
+    () => Object.getPrototypeOf([][Symbol.iterator]()),
+    () => Object.getPrototypeOf(''[Symbol.iterator]()),
+    () => Object.getPrototypeOf(new Map()[Symbol.iterator]()),
+    () => Object.getPrototypeOf(new Set()[Symbol.iterator]()),
+  ];
+  for (const seed of seeds) {
+    try { enqueue(seed()); } catch (_) {}
+  }
+  for (const key of Reflect.ownKeys(globalThis)) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+      if (!desc) continue;
+      if ('value' in desc) {
+        enqueue(desc.value);
+        if (desc.configurable) {
+          Object.defineProperty(globalThis, key, {
+            value: desc.value,
+            writable: false,
+            enumerable: desc.enumerable,
+            configurable: false,
+          });
+        }
+      } else {
+        enqueue(desc.get);
+        enqueue(desc.set);
+        if (desc.configurable) {
+          Object.defineProperty(globalThis, key, {
+            get: desc.get,
+            set: desc.set,
+            enumerable: desc.enumerable,
+            configurable: false,
+          });
+        }
+      }
+    } catch (_) {}
+  }
+  for (let i = 0; i < queue.length; i++) {
+    const obj = queue[i];
+    try { enqueue(Object.getPrototypeOf(obj)); } catch (_) {}
+    let keys = [];
+    try { keys = Reflect.ownKeys(obj); } catch (_) {}
+    for (const key of keys) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc) continue;
+        enqueue(desc.value);
+        enqueue(desc.get);
+        enqueue(desc.set);
+      } catch (_) {}
+    }
+    try { Object.freeze(obj); } catch (_) {}
   }
 })();
 ";
 
 struct JsRuntime {
     ctx: Context,
-    initial_global_keys: HashSet<String>,
+    initial_global_keys: HashSet<PropertyKey>,
+    initial_global_proto: Option<JsObject>,
     compiled_fns: HashMap<(String, String), JsObject>,
     calls_since_gc: u32,
 }
@@ -99,15 +149,16 @@ fn new_sandboxed_runtime() -> JsRuntime {
     limits.set_recursion_limit(RECURSION_LIMIT);
     let _ = ctx.eval(Source::from_bytes(FREEZE_INTRINSICS_JS.as_bytes()));
     let global = ctx.global_object();
+    let initial_global_proto = global.prototype();
     let initial_global_keys = global
         .own_property_keys(&mut ctx)
         .unwrap_or_default()
         .into_iter()
-        .map(|k| k.to_string())
         .collect();
     JsRuntime {
         ctx,
         initial_global_keys,
+        initial_global_proto,
         compiled_fns: HashMap::new(),
         calls_since_gc: 0,
     }
@@ -169,14 +220,22 @@ fn get_or_compile_js_fn(rt: &mut JsRuntime, param_list: &str, code: &str) -> BqR
 
 fn cleanup_global_props(rt: &mut JsRuntime) {
     let global = rt.ctx.global_object();
+    let proto_changed = global.prototype() != rt.initial_global_proto;
+    let non_extensible = !global.is_extensible(&mut rt.ctx).unwrap_or(false);
+    if proto_changed || non_extensible {
+        *rt = new_sandboxed_runtime();
+        return;
+    }
     let Ok(keys) = global.own_property_keys(&mut rt.ctx) else {
+        *rt = new_sandboxed_runtime();
         return;
     };
     for key in keys {
-        if !rt.initial_global_keys.contains(&key.to_string()) {
-            if let PropertyKey::String(_) | PropertyKey::Index(_) = key {
-                let _ = global.delete_property_or_throw(key, &mut rt.ctx);
-            }
+        if !rt.initial_global_keys.contains(&key)
+            && global.delete_property_or_throw(key, &mut rt.ctx).is_err()
+        {
+            *rt = new_sandboxed_runtime();
+            return;
         }
     }
 }

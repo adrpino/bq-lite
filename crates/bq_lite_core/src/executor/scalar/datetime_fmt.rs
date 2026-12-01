@@ -169,8 +169,10 @@ pub(super) fn eval_unix_epoch(args: Vec<BqValue>, div_micros: i64) -> BqResult<B
     let [arg]: [BqValue; 1] = args
         .try_into()
         .map_err(|_| BqError::query("UNIX_* expects 1 argument"))?;
-    match arg {
-        BqValue::Null => Ok(BqValue::Null),
+    if arg.is_null() {
+        return Ok(BqValue::Null);
+    }
+    match super::datetime_calc::coerce_timestamp_arg(arg)? {
         BqValue::Timestamp(ts) => Ok(BqValue::Int64(ts.timestamp_micros() / div_micros)),
         _ => Err(BqError::query("UNIX_* expects TIMESTAMP")),
     }

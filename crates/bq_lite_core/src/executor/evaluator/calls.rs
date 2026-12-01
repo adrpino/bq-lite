@@ -105,6 +105,7 @@ pub(super) fn eval_function_expr(
         }
         args.push(eval_expr_ref(&arg.expr, row, ctx)?);
     }
+    validate_date_add_sub_interval_unit(upper, call, &args)?;
     let res = if is_scalar_registered(upper) {
         eval_scalar_builtin(upper, args, ctx).and_then(|opt| {
             opt.ok_or_else(|| {
@@ -140,6 +141,29 @@ fn eval_short_circuit_fn(
         Err(err) if call.safe_prefix && err.is_safe_suppressible() => Ok(BqValue::Null),
         Err(err) => Err(err),
     }
+}
+
+pub(in crate::executor) fn validate_date_add_sub_interval_unit(
+    upper: &str,
+    call: &FunctionCall,
+    args: &[BqValue],
+) -> BqResult<()> {
+    if !matches!(upper, "DATE_ADD" | "DATE_SUB")
+        || matches!(args.first(), Some(BqValue::Datetime(_) | BqValue::Null))
+    {
+        return Ok(());
+    }
+    if let Some(Expr::Interval { unit, end_unit, .. }) = call.args.get(1).map(|a| &a.expr) {
+        for part in [Some(unit), end_unit.as_ref()].into_iter().flatten() {
+            let p = part.value.to_ascii_uppercase();
+            if !matches!(p.as_str(), "DAY" | "WEEK" | "MONTH" | "QUARTER" | "YEAR") {
+                return Err(BqError::query(format!(
+                    "{upper} does not support the {p} date part when the argument is DATE type"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::executor) fn is_date_part_arg_pos(upper_fn: &str, idx: usize) -> bool {
@@ -302,7 +326,7 @@ pub(in crate::executor) fn lookup_udf_return_type(
     name: &crate::ast::ObjectName,
     ctx: &ExecContext<'_>,
 ) -> Option<BqType> {
-    let routine = resolve_routine_meta(name, ctx)?;
+    let (_, routine) = resolve_routine_meta(name, ctx)?;
     let crate::catalog::RoutineMeta::Function(cf) = routine.as_ref() else {
         return None;
     };
@@ -312,7 +336,10 @@ pub(in crate::executor) fn lookup_udf_return_type(
 fn resolve_routine_meta(
     name: &crate::ast::ObjectName,
     ctx: &ExecContext<'_>,
-) -> Option<std::sync::Arc<crate::catalog::RoutineMeta>> {
+) -> Option<(
+    crate::catalog::TableRef,
+    std::sync::Arc<crate::catalog::RoutineMeta>,
+)> {
     let parts = name.normalized_parts();
     if let [single] = parts.as_slice() {
         let temp_ref =
@@ -321,12 +348,14 @@ fn resolve_routine_meta(
             .get_dataset(&temp_ref.project, &temp_ref.dataset)
             .ok()
             .and_then(|ds| ds.routines.get(&temp_ref.table).cloned())
+            .map(|r| (temp_ref, r))
             .or_else(|| {
                 ctx.catalog.resolve_table_name(name).ok().and_then(|tr| {
                     ctx.catalog
                         .get_dataset(&tr.project, &tr.dataset)
                         .ok()
                         .and_then(|ds| ds.routines.get(&tr.table).cloned())
+                        .map(|r| (tr, r))
                 })
             })
     } else {
@@ -335,6 +364,7 @@ fn resolve_routine_meta(
                 .get_dataset(&tr.project, &tr.dataset)
                 .ok()
                 .and_then(|ds| ds.routines.get(&tr.table).cloned())
+                .map(|r| (tr, r))
         })
     }
 }
@@ -399,7 +429,7 @@ fn eval_user_scalar_udf(
     let fn_name = call.name.normalized_parts().join(".");
     let routine = resolve_routine_meta(&call.name, ctx);
 
-    let Some(r) = routine else {
+    let Some((routine_ref, r)) = routine else {
         return Err(BqError::unimplemented(format!(
             "Function '{fn_name}' is not implemented yet"
         )));
@@ -413,6 +443,7 @@ fn eval_user_scalar_udf(
     let empty = EvalRow::default();
     match &cf.body {
         crate::ast::FunctionBody::Expr(body_expr) => {
+            let _guard = ctx.enter_frame(crate::executor::context::FrameKey::udf(&routine_ref))?;
             let mut sub_ctx = ctx.with_outer(&empty);
             for (param, val) in cf.params.iter().zip(resolved_args.iter()) {
                 sub_ctx
