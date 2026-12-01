@@ -201,12 +201,15 @@ pub(super) fn eval_subscript_values(
         return match (kind, idx_val) {
             (ArrayAccessKind::Raw, BqValue::Int64(i)) if i >= 0 => {
                 let ui = usize::try_from(i).unwrap_or(usize::MAX);
-                Ok(j.get(ui)
-                    .map_or(BqValue::Null, |v| BqValue::Json(Box::new(v.clone()))))
+                Ok(j.get(ui).map_or(BqValue::Null, |v| {
+                    BqValue::Json(std::sync::Arc::new(v.clone()))
+                }))
             }
-            (ArrayAccessKind::Raw, BqValue::String(k)) => Ok(j
-                .get(&k)
-                .map_or(BqValue::Null, |v| BqValue::Json(Box::new(v.clone())))),
+            (ArrayAccessKind::Raw, BqValue::String(k)) => {
+                Ok(j.get(&k).map_or(BqValue::Null, |v| {
+                    BqValue::Json(std::sync::Arc::new(v.clone()))
+                }))
+            }
             _ => Err(BqError::query("Invalid JSON subscript")),
         };
     }

@@ -65,7 +65,7 @@ fn covers_bq_value_display_and_infer_type() {
         BqValue::Time(t),
         BqValue::Timestamp(ts),
         BqValue::Interval(BqInterval::new(14, 3, 1_500_000)),
-        BqValue::Json(Box::new(serde_json::json!({"k": 1}))),
+        BqValue::Json(std::sync::Arc::new(serde_json::json!({"k": 1}))),
         BqValue::Geography("POINT(1 2)".to_owned()),
         BqValue::Range(Box::new(BqRange {
             elem_type: RangeElementType::Date,

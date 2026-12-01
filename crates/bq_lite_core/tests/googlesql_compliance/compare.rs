@@ -289,7 +289,7 @@ fn cast_or_fallback(v: BqValue, target: &BqType) -> BqValue {
 fn raw_to_bq(r: &str, target: &BqType) -> BqValue {
     if matches!(target, BqType::Json) {
         if let Ok(j) = serde_json::from_str::<serde_json::Value>(r) {
-            return BqValue::Json(Box::new(j));
+            return BqValue::Json(std::sync::Arc::new(j));
         }
     }
     if matches!(target, BqType::Range(_)) {

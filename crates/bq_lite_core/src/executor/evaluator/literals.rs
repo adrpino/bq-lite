@@ -35,7 +35,7 @@ pub(super) fn eval_literal(lit: &Literal) -> BqResult<BqValue> {
         }
         Literal::Timestamp(s) => parse_timestamp_lit(s).map(BqValue::Timestamp),
         Literal::Json(s) => serde_json::from_str::<serde_json::Value>(s)
-            .map(|v| BqValue::Json(Box::new(v)))
+            .map(|v| BqValue::Json(std::sync::Arc::new(v)))
             .map_err(|e| BqError::query(format!("Invalid JSON literal: {e}"))),
     }
 }

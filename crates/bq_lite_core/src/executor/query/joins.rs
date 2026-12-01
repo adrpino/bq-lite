@@ -252,28 +252,90 @@ fn record_using_table_cols(
     }
 }
 
+type CachedJoinSchema = Option<(Arc<RowSchema>, Arc<RowSchema>, Arc<RowSchema>)>;
+
+fn resolve_cached_concat(
+    cache: &mut CachedJoinSchema,
+    left: &Arc<RowSchema>,
+    right: &Arc<RowSchema>,
+) -> Arc<RowSchema> {
+    if let Some((ls, rs, cs)) = cache {
+        if Arc::ptr_eq(ls, left) && Arc::ptr_eq(rs, right) {
+            return Arc::clone(cs);
+        }
+    }
+    let cs = RowSchema::concat(left, right);
+    *cache = Some((Arc::clone(left), Arc::clone(right), Arc::clone(&cs)));
+    cs
+}
+
 fn eval_correlated_unnest_join(
     left_rows: &[EvalRow],
     join: &Join,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<EvalRow>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(left_rows.len());
+    let mut cached_schema: CachedJoinSchema = None;
+    let mut cached_null: Option<(Arc<RowSchema>, EvalRow)> = None;
+    let is_outer = matches!(join.kind, JoinKind::Left | JoinKind::Full);
     for lrow in left_rows {
         let unnested = eval_table_factor(&join.relation, Some(lrow), ctx)?;
         let mut matched_any = false;
-        for urow in &unnested {
-            if let Some(joined) = try_join_pair(lrow, urow, &join.constraint, None, ctx)? {
-                matched_any = true;
-                out.push(joined);
+        for urow in unnested {
+            match &join.constraint {
+                JoinConstraint::None => {
+                    matched_any = true;
+                    let schema =
+                        resolve_cached_concat(&mut cached_schema, &lrow.schema, &urow.schema);
+                    out.push(EvalRow::combine_with_schema_owned_right(lrow, urow, schema));
+                }
+                JoinConstraint::On(expr) => {
+                    let pred = eval_expr_ref(
+                        expr,
+                        RowRef::Joined {
+                            left: lrow,
+                            right: &urow,
+                        },
+                        ctx,
+                    )?;
+                    if expect_bool_predicate(&pred, "JOIN ON")? {
+                        matched_any = true;
+                        let schema =
+                            resolve_cached_concat(&mut cached_schema, &lrow.schema, &urow.schema);
+                        out.push(EvalRow::combine_with_schema_owned_right(lrow, urow, schema));
+                    }
+                }
+                JoinConstraint::Using(_) => {
+                    if let Some(joined) = try_join_pair(lrow, &urow, &join.constraint, None, ctx)? {
+                        matched_any = true;
+                        out.push(joined);
+                    }
+                }
             }
         }
-        if !matched_any && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
-            let null_unnest = infer_table_factor_schema(&join.relation, Some(lrow), ctx)?;
-            out.push(combine_rows_for_constraint(
-                lrow,
-                &null_unnest,
-                &join.constraint,
-            ));
+        if !matched_any && is_outer {
+            let null_unnest = match &cached_null {
+                Some((ls, nr)) if Arc::ptr_eq(ls, &lrow.schema) => nr,
+                _ => {
+                    let nr = infer_table_factor_schema(&join.relation, Some(lrow), ctx)?;
+                    cached_null = Some((Arc::clone(&lrow.schema), nr));
+                    match &cached_null {
+                        Some((_, nr)) => nr,
+                        None => continue,
+                    }
+                }
+            };
+            if matches!(join.constraint, JoinConstraint::Using(_)) {
+                out.push(combine_rows_for_constraint(
+                    lrow,
+                    null_unnest,
+                    &join.constraint,
+                ));
+            } else {
+                let schema =
+                    resolve_cached_concat(&mut cached_schema, &lrow.schema, &null_unnest.schema);
+                out.push(EvalRow::combine_with_schema(lrow, null_unnest, schema));
+            }
         }
     }
     Ok(out)

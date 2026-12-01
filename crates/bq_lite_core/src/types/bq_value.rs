@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -140,7 +141,7 @@ pub enum BqValue {
     Time(NaiveTime),
     Timestamp(DateTime<Utc>),
     Interval(BqInterval),
-    Json(Box<serde_json::Value>),
+    Json(Arc<serde_json::Value>),
     Geography(String),
     Range(Box<BqRange>),
     Array(Vec<Self>),

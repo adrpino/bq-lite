@@ -63,7 +63,7 @@ pub fn decode_wire_fv_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
             } else {
                 val.clone()
             };
-            Ok(BqValue::Json(Box::new(j)))
+            Ok(BqValue::Json(std::sync::Arc::new(j)))
         }
         BqType::Array(inner) => decode_fv_array(val, inner),
         BqType::Struct(fields) => decode_fv_struct(val, fields),

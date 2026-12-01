@@ -70,16 +70,20 @@ fn exec_standard_create_table(
                 .iter()
                 .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
                 .collect();
-        } else if columns.len() != qr.columns.len() {
-            return Err(BqError::query("CTAS column count mismatch"));
-        }
-        for row in qr.rows {
-            let coerced = row
-                .into_iter()
-                .zip(columns.iter())
-                .map(|(v, col)| coerce_value(v, &col.ty))
-                .collect::<BqResult<Vec<_>>>()?;
-            initial_rows.push(coerced);
+            initial_rows = qr.rows;
+        } else {
+            if columns.len() != qr.columns.len() {
+                return Err(BqError::query("CTAS column count mismatch"));
+            }
+            initial_rows.reserve(qr.rows.len());
+            for row in qr.rows {
+                let coerced = row
+                    .into_iter()
+                    .zip(columns.iter())
+                    .map(|(v, col)| coerce_value(v, &col.ty))
+                    .collect::<BqResult<Vec<_>>>()?;
+                initial_rows.push(coerced);
+            }
         }
     }
     let options = eval_options(&stmt.options, catalog, storage, bindings)?;

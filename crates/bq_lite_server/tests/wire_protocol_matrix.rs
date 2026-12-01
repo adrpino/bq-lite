@@ -345,7 +345,7 @@ fn proto_rows_decode_time_json_geography_and_range() {
     );
     assert_eq!(
         decoded_rows[0][1],
-        BqValue::Json(Box::new(json!({"ok": true})))
+        BqValue::Json(std::sync::Arc::new(json!({"ok": true})))
     );
     assert_eq!(
         decoded_rows[0][2],

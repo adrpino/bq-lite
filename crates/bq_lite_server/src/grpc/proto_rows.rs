@@ -302,7 +302,7 @@ fn coerce_proto_value(val: BqValue, target: &BqType) -> BqResult<BqValue> {
         (BqType::Json, BqValue::String(s)) => {
             let j: serde_json::Value = serde_json::from_str(s)
                 .map_err(|e| BqError::invalid_argument(format!("Invalid proto JSON: {e}")))?;
-            Ok(BqValue::Json(Box::new(j)))
+            Ok(BqValue::Json(std::sync::Arc::new(j)))
         }
         (BqType::Geography, BqValue::String(s)) => Ok(BqValue::Geography(s.clone())),
         (BqType::Range(elem), BqValue::String(s)) => decode_range_str(s, *elem),

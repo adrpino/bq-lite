@@ -381,7 +381,7 @@ fn js_to_bq_typed(
     match ty {
         BqType::Json => {
             let j = js_to_json(val, ctx, depth)?;
-            Ok(BqValue::Json(Box::new(j)))
+            Ok(BqValue::Json(std::sync::Arc::new(j)))
         }
         BqType::Bytes => js_to_bytes(val, ctx),
         BqType::Timestamp => js_to_timestamp(val, ctx, depth),

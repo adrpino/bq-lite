@@ -408,7 +408,7 @@ fn dummy_value(ty: &BqType) -> BqValue {
         }
         BqType::Timestamp => BqValue::Timestamp(Utc::now()),
         BqType::Interval => BqValue::Interval(BqInterval::new(0, 1, 0)),
-        BqType::Json => BqValue::Json(Box::new(serde_json::json!({}))),
+        BqType::Json => BqValue::Json(std::sync::Arc::new(serde_json::json!({}))),
         BqType::Geography => BqValue::Geography("POINT(0 0)".to_owned()),
         BqType::Range(elem) => {
             let v = match elem {
