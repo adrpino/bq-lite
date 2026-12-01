@@ -13,7 +13,9 @@ use crate::types::coercion::cast_value;
 use crate::types::BqValue;
 
 use calls::{eval_array_literal, eval_function_expr, eval_struct_literal};
-pub(super) use calls::{is_date_part_arg_pos, lookup_udf_return_type};
+pub(super) use calls::{
+    is_date_part_arg_pos, lookup_udf_return_type, validate_date_add_sub_interval_unit,
+};
 pub(super) use lambda::infer_expr_col_name;
 pub(super) use ops::{
     combine_logical, compare_values, eval_binary, eval_is_test, eval_unary, to_opt_bool,

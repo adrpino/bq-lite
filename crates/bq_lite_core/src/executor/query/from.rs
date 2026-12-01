@@ -523,6 +523,7 @@ fn eval_concrete_table(
         let Some(ref vq) = meta.view_query else {
             return Err(BqError::internal("View is missing view_query"));
         };
+        let _guard = ctx.enter_frame(crate::executor::context::FrameKey::view(tref))?;
         let qr = execute_query(vq, ctx)?;
         return Ok(EvalRow::from_query_result(Some(qual), &qr));
     }

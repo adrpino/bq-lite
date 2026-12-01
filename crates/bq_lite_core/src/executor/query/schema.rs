@@ -380,7 +380,7 @@ fn infer_table_ref_schema(
         let temp_ref =
             crate::catalog::TableRef::new(ctx.catalog.default_project(), "__temp", single);
         if let Ok(meta) = ctx.catalog.get_table(&temp_ref) {
-            return infer_concrete_table_schema(meta, alias, ctx);
+            return infer_concrete_table_schema(&temp_ref, meta, alias, ctx);
         }
     }
     let tref = ctx.catalog.resolve_table_name(name)?;
@@ -388,7 +388,8 @@ fn infer_table_ref_schema(
         let ds = ctx.catalog.get_dataset(&tref.project, &tref.dataset)?;
         if let Some((tbl_name, meta)) = ds.tables.iter().find(|(k, _)| k.starts_with(prefix)) {
             let qual = alias.unwrap_or(tbl_name.as_str());
-            let mut row = infer_concrete_table_schema(meta, Some(qual), ctx)?;
+            let matched_ref = crate::catalog::TableRef::new(&tref.project, &tref.dataset, tbl_name);
+            let mut row = infer_concrete_table_schema(&matched_ref, meta, Some(qual), ctx)?;
             row.push_binding(RowBinding {
                 qualifier: Some(std::sync::Arc::from(qual)),
                 name: std::sync::Arc::from("_TABLE_SUFFIX"),
@@ -400,10 +401,11 @@ fn infer_table_ref_schema(
         return Ok(EvalRow::default());
     }
     let meta = ctx.catalog.get_table(&tref)?;
-    infer_concrete_table_schema(meta, alias, ctx)
+    infer_concrete_table_schema(&tref, meta, alias, ctx)
 }
 
 fn infer_concrete_table_schema(
+    tref: &crate::catalog::TableRef,
     meta: &crate::catalog::TableMeta,
     alias: Option<&str>,
     ctx: &ExecContext<'_>,
@@ -411,6 +413,7 @@ fn infer_concrete_table_schema(
     let qual = alias.unwrap_or(&meta.name);
     if matches!(meta.kind, TableKind::View | TableKind::MaterializedView) {
         if let Some(ref vq) = meta.view_query {
+            let _guard = ctx.enter_frame(crate::executor::context::FrameKey::view(tref))?;
             let cols = infer_query_columns(vq, ctx)?;
             return Ok(null_eval_row_from_cols(Some(qual), &cols));
         }

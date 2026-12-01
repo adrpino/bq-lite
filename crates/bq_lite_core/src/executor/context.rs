@@ -77,6 +77,65 @@ impl Default for GovernanceConfig {
     }
 }
 
+pub(super) const MAX_SQL_NESTING_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameKind {
+    Udf,
+    Tvf,
+    View,
+}
+
+impl FrameKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Udf => "SQL UDF",
+            Self::Tvf => "table function",
+            Self::View => "view",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FrameKey {
+    kind: FrameKind,
+    name: String,
+}
+
+impl FrameKey {
+    pub(super) fn udf(tref: &crate::catalog::TableRef) -> Self {
+        Self {
+            kind: FrameKind::Udf,
+            name: format!("{}.{}.{}", tref.project, tref.dataset, tref.table),
+        }
+    }
+
+    pub(super) fn tvf(tref: &crate::catalog::TableRef) -> Self {
+        Self {
+            kind: FrameKind::Tvf,
+            name: format!("{}.{}.{}", tref.project, tref.dataset, tref.table),
+        }
+    }
+
+    pub(super) fn view(tref: &crate::catalog::TableRef) -> Self {
+        Self {
+            kind: FrameKind::View,
+            name: format!("{}.{}.{}", tref.project, tref.dataset, tref.table),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct FrameGuard<'a> {
+    frames: &'a RefCell<Vec<FrameKey>>,
+}
+
+impl Drop for FrameGuard<'_> {
+    fn drop(&mut self) {
+        self.frames.borrow_mut().pop();
+    }
+}
+
 /// Execution context passed down through queries and expressions.
 #[derive(Debug)]
 pub(super) struct ExecContext<'a> {
@@ -92,6 +151,7 @@ pub(super) struct ExecContext<'a> {
     pub governance: GovernanceConfig,
     pub impure: Option<&'a Cell<bool>>,
     pub subquery_cache: RefCell<SubqueryCache>,
+    pub active_frames: RefCell<Vec<FrameKey>>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -110,7 +170,30 @@ impl<'a> ExecContext<'a> {
             governance: GovernanceConfig::default(),
             impure: None,
             subquery_cache: RefCell::new(SubqueryCache::default()),
+            active_frames: RefCell::new(Vec::new()),
         }
+    }
+
+    pub(super) fn enter_frame(&self, key: FrameKey) -> crate::error::BqResult<FrameGuard<'_>> {
+        let mut frames = self.active_frames.borrow_mut();
+        if frames.contains(&key) {
+            return Err(crate::error::BqError::query(format!(
+                "Recursive {} reference detected: '{}'",
+                key.kind.label(),
+                key.name
+            )));
+        }
+        if frames.len() >= MAX_SQL_NESTING_DEPTH {
+            return Err(crate::error::BqError::query(format!(
+                "Exceeded maximum {} nesting depth ({MAX_SQL_NESTING_DEPTH}) while evaluating '{}'",
+                key.kind.label(),
+                key.name
+            )));
+        }
+        frames.push(key);
+        Ok(FrameGuard {
+            frames: &self.active_frames,
+        })
     }
 
     #[inline]
@@ -162,6 +245,7 @@ impl<'a> ExecContext<'a> {
             governance: self.governance.clone(),
             impure: self.impure,
             subquery_cache: RefCell::new(SubqueryCache::default()),
+            active_frames: RefCell::new(self.active_frames.borrow().clone()),
         }
     }
 
@@ -185,6 +269,7 @@ impl<'a> ExecContext<'a> {
             governance: self.governance.clone(),
             impure: self.impure,
             subquery_cache: RefCell::new(SubqueryCache::default()),
+            active_frames: RefCell::new(self.active_frames.borrow().clone()),
         }
     }
 
@@ -213,6 +298,7 @@ impl<'a> ExecContext<'a> {
             governance: self.governance.clone(),
             impure: Some(impure),
             subquery_cache: RefCell::new(SubqueryCache::default()),
+            active_frames: RefCell::new(self.active_frames.borrow().clone()),
         }
     }
 }

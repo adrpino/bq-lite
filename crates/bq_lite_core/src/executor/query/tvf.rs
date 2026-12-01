@@ -19,27 +19,34 @@ pub(super) fn eval_table_function(
     alias: Option<&str>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<EvalRow>> {
-    let (cf, q) = resolve_tvf(name, ctx)?;
+    let (tref, cf, q) = resolve_tvf(name, ctx)?;
     let bound = match_tvf_args(name, &cf.params, args)?;
-    let empty_outer = EvalRow::default();
-    let mut sub_ctx = ctx.with_outer(&empty_outer);
+    let mut table_args = Vec::new();
+    let mut scalar_args = Vec::new();
     for (param, arg) in bound {
         if let DataTypeAst::Table(ref expected_fields) = param.ty {
             let table_q = require_table_arg(param, arg)?;
             let table_qr = execute_query(table_q, ctx)?;
             let validated = validate_and_coerce_tvf_table(expected_fields, table_qr)?;
-            sub_ctx.ctes.insert(
+            table_args.push((
                 param.name.value.to_ascii_lowercase(),
                 std::sync::Arc::new(validated),
-            );
+            ));
         } else {
             let val = eval_expr(&arg.expr, &EvalRow::default(), ctx)?;
             let target_ty = param.ty.to_bq_type()?;
             let coerced = coerce_value(val, &target_ty)?;
-            sub_ctx
-                .vars
-                .insert(param.name.value.to_ascii_lowercase(), coerced);
+            scalar_args.push((param.name.value.to_ascii_lowercase(), coerced));
         }
+    }
+    let _guard = ctx.enter_frame(crate::executor::context::FrameKey::tvf(&tref))?;
+    let empty_outer = EvalRow::default();
+    let mut sub_ctx = ctx.with_outer(&empty_outer);
+    for (k, v) in table_args {
+        sub_ctx.ctes.insert(k, v);
+    }
+    for (k, v) in scalar_args {
+        sub_ctx.vars.insert(k, v);
     }
     let qr = execute_query(q, &sub_ctx)?;
     Ok(EvalRow::from_query_result(alias, &qr))
@@ -51,27 +58,34 @@ pub(super) fn eval_table_function_schema(
     alias: Option<&str>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<EvalRow> {
-    let (cf, q) = resolve_tvf(name, ctx)?;
+    let (tref, cf, q) = resolve_tvf(name, ctx)?;
     let bound = match_tvf_args(name, &cf.params, args)?;
-    let empty_outer = EvalRow::default();
-    let mut sub_ctx = ctx.with_outer(&empty_outer);
+    let mut table_args = Vec::new();
+    let mut scalar_args = Vec::new();
     for (param, arg) in bound {
         if let DataTypeAst::Table(ref expected_fields) = param.ty {
             let table_q = require_table_arg(param, arg)?;
             let mut cols = infer_query_columns(table_q, ctx)?;
             validate_tvf_columns(expected_fields, &mut cols)?;
-            sub_ctx.ctes.insert(
+            table_args.push((
                 param.name.value.to_ascii_lowercase(),
                 std::sync::Arc::new(QueryResult::new(cols, Vec::new())),
-            );
+            ));
         } else {
             let val = eval_expr(&arg.expr, &EvalRow::default(), ctx)?;
             let target_ty = param.ty.to_bq_type()?;
             let coerced = coerce_value(val, &target_ty)?;
-            sub_ctx
-                .vars
-                .insert(param.name.value.to_ascii_lowercase(), coerced);
+            scalar_args.push((param.name.value.to_ascii_lowercase(), coerced));
         }
+    }
+    let _guard = ctx.enter_frame(crate::executor::context::FrameKey::tvf(&tref))?;
+    let empty_outer = EvalRow::default();
+    let mut sub_ctx = ctx.with_outer(&empty_outer);
+    for (k, v) in table_args {
+        sub_ctx.ctes.insert(k, v);
+    }
+    for (k, v) in scalar_args {
+        sub_ctx.vars.insert(k, v);
     }
     let out_cols = infer_query_columns(q, &sub_ctx)?;
     let qual_arc: Option<std::sync::Arc<str>> = alias.map(std::sync::Arc::from);
@@ -91,7 +105,7 @@ pub(super) fn eval_table_function_schema(
 fn resolve_tvf<'a>(
     name: &ObjectName,
     ctx: &'a ExecContext<'_>,
-) -> BqResult<(&'a CreateFunctionStmt, &'a Query)> {
+) -> BqResult<(crate::catalog::TableRef, &'a CreateFunctionStmt, &'a Query)> {
     let tref = ctx.catalog.resolve_table_name(name)?;
     let ds = ctx.catalog.get_dataset(&tref.project, &tref.dataset)?;
     let Some(routine) = ds.routines.get(&tref.table) else {
@@ -106,7 +120,7 @@ fn resolve_tvf<'a>(
     let FunctionBody::Query(ref q) = cf.body else {
         return Err(BqError::query("Function is not a table function"));
     };
-    Ok((cf.as_ref(), q.as_ref()))
+    Ok((tref, cf.as_ref(), q.as_ref()))
 }
 
 fn match_tvf_args<'a>(

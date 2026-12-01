@@ -70,6 +70,7 @@ pub(super) fn execute_query(query: &Query, ctx: &ExecContext<'_>) -> BqResult<Qu
         governance: ctx.governance.clone(),
         impure: ctx.impure,
         subquery_cache: std::cell::RefCell::default(),
+        active_frames: std::cell::RefCell::new(ctx.active_frames.borrow().clone()),
     };
     if let Some(ref with) = query.with {
         eval_with_clause(with, Some(query), &mut local_ctx)?;

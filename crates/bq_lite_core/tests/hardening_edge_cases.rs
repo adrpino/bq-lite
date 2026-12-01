@@ -484,3 +484,133 @@ fn create_or_replace_resets_history_and_global_history_budget_caps_tables() {
         assert_eq!(eng.storage().row_count(&tref), 2000);
     }
 }
+
+#[test]
+fn issue_30_if_case_coalesce_ifnull_reject_incompatible_branch_types() {
+    let eng = Engine::new();
+    for sql in [
+        "SELECT IF(TRUE, 1, 'a') AS x",
+        "SELECT IF(FALSE, 1, 'a') AS x",
+        "SELECT IF(TRUE, CAST(NULL AS INT64), 'a') AS x",
+        "SELECT CASE WHEN TRUE THEN 1 ELSE 'a' END AS x",
+        "SELECT COALESCE(1, 'a') AS x",
+        "SELECT IFNULL(1, 'a') AS x",
+        "SELECT IF(COUNT(*) > 0, 1, 'a') AS x FROM UNNEST([1]) AS n",
+        "SELECT COALESCE(MAX(n), 'a') AS x FROM UNNEST([1]) AS n",
+    ] {
+        let err = eng.query(sql).unwrap_err();
+        assert_eq!(
+            err.kind,
+            BqErrorKind::Query,
+            "expected query error for: {sql}"
+        );
+        assert!(
+            err.message.to_ascii_lowercase().contains("supertype"),
+            "expected common supertype error for '{sql}', got: {}",
+            err.message
+        );
+    }
+
+    // Compatible branches and untyped NULL still succeed with supertype promotion
+    let ok = eng
+        .query(
+            "SELECT
+               IF(TRUE, 1, 2.5) AS a,
+               IF(TRUE, 1, NULL) AS b,
+               CASE WHEN TRUE THEN 1 ELSE 2.5 END AS c,
+               COALESCE(NULL, 1, 2.5) AS d,
+               IFNULL(CAST(NULL AS INT64), 2.5) AS e",
+        )
+        .unwrap();
+    assert_eq!(ok.rows[0][0], BqValue::Float64(1.0));
+    assert_eq!(ok.rows[0][1], BqValue::Int64(1));
+    assert_eq!(ok.rows[0][2], BqValue::Float64(1.0));
+    assert_eq!(ok.rows[0][3], BqValue::Float64(1.0));
+    assert_eq!(ok.rows[0][4], BqValue::Float64(2.5));
+}
+
+#[test]
+fn issue_31_date_add_sub_reject_time_parts_on_date() {
+    let eng = Engine::new();
+    for (sql, part) in [
+        (
+            "SELECT DATE_ADD(DATE '2026-01-01', INTERVAL 1 HOUR) AS x",
+            "HOUR",
+        ),
+        (
+            "SELECT DATE_SUB(DATE '2026-01-01', INTERVAL 2 MINUTE) AS x",
+            "MINUTE",
+        ),
+        (
+            "SELECT DATE_ADD(DATE '2026-01-01', INTERVAL 5 SECOND) AS x",
+            "SECOND",
+        ),
+        (
+            "SELECT DATE_SUB(DATE '2026-01-01', INTERVAL 10 MILLISECOND) AS x",
+            "MILLISECOND",
+        ),
+        (
+            "SELECT DATE_ADD(DATE '2026-01-01', INTERVAL 10 MICROSECOND) AS x",
+            "MICROSECOND",
+        ),
+        (
+            "SELECT DATE_ADD(DATE '2026-01-01', INTERVAL 0 HOUR) AS x",
+            "HOUR",
+        ),
+        (
+            "SELECT DATE_ADD(DATE '2026-01-01', MAKE_INTERVAL(hour => 1)) AS x",
+            "DATE",
+        ),
+    ] {
+        let err = eng.query(sql).unwrap_err();
+        assert_eq!(
+            err.kind,
+            BqErrorKind::Query,
+            "expected query error for: {sql}"
+        );
+        assert!(
+            err.message.contains(part),
+            "expected '{part}' in error for '{sql}', got: {}",
+            err.message
+        );
+    }
+
+    // Valid date parts on DATE and time parts on DATETIME still work
+    let ok = eng
+        .query(
+            "SELECT
+               DATE_ADD(DATE '2026-01-01', INTERVAL 1 DAY) AS d1,
+               DATE_SUB(DATE '2026-01-15', INTERVAL 1 WEEK) AS d2,
+               DATE_ADD(DATETIME '2026-01-01 00:00:00', INTERVAL 1 HOUR) AS dt1",
+        )
+        .unwrap();
+    assert_eq!(ok.rows[0][0].to_string(), "2026-01-02");
+    assert_eq!(ok.rows[0][1].to_string(), "2026-01-08");
+    assert_eq!(ok.rows[0][2].to_string(), "2026-01-01 01:00:00");
+}
+
+#[test]
+fn issue_32_timestamp_functions_accept_date_and_datetime_arguments() {
+    let eng = Engine::new();
+    let qr = eng
+        .query(
+            "SELECT
+               TIMESTAMP_DIFF(DATE '2026-01-02', DATE '2026-01-01', DAY) AS diff_d,
+               TIMESTAMP_DIFF(DATETIME '2026-01-02 00:00:00', DATETIME '2026-01-01 00:00:00', DAY) AS diff_dt,
+               TIMESTAMP_ADD(DATE '2026-01-01', INTERVAL 1 DAY) AS add_d,
+               TIMESTAMP_SUB(DATE '2026-01-02', INTERVAL 1 DAY) AS sub_d,
+               TIMESTAMP_TRUNC(DATE '2026-01-15', MONTH) AS trunc_d,
+               TIMESTAMP_TRUNC(DATETIME '2026-01-15 12:34:56', DAY) AS trunc_dt,
+               TIMESTAMP_ADD(DATETIME '2026-01-01 01:00:00', INTERVAL 2 HOUR) AS add_dt,
+               TIMESTAMP_DIFF(TIMESTAMP '2026-01-03 00:00:00 UTC', DATE '2026-01-01', DAY) AS diff_mix",
+        )
+        .unwrap();
+    assert_eq!(qr.rows[0][0], BqValue::Int64(1));
+    assert_eq!(qr.rows[0][1], BqValue::Int64(1));
+    assert_eq!(qr.rows[0][2].to_string(), "2026-01-02 00:00:00 UTC");
+    assert_eq!(qr.rows[0][3].to_string(), "2026-01-01 00:00:00 UTC");
+    assert_eq!(qr.rows[0][4].to_string(), "2026-01-01 00:00:00 UTC");
+    assert_eq!(qr.rows[0][5].to_string(), "2026-01-15 00:00:00 UTC");
+    assert_eq!(qr.rows[0][6].to_string(), "2026-01-01 03:00:00 UTC");
+    assert_eq!(qr.rows[0][7], BqValue::Int64(2));
+}

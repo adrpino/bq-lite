@@ -532,6 +532,7 @@ fn eval_grouped_fn(
         }
         args.push(eval_grouped_expr(&a.expr, bucket, keys, ctx)?);
     }
+    crate::executor::evaluator::validate_date_add_sub_interval_unit(&upper, call, &args)?;
     match crate::executor::scalar::eval_scalar_builtin(&name, args, ctx) {
         Ok(Some(val)) => {
             if upper == "NULLIF" {

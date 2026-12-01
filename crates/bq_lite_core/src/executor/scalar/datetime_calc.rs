@@ -24,7 +24,10 @@ pub(super) fn coerce_datetime_arg(val: BqValue) -> BqResult<BqValue> {
 }
 
 pub(super) fn coerce_timestamp_arg(val: BqValue) -> BqResult<BqValue> {
-    if matches!(val, BqValue::String(_)) {
+    if matches!(
+        val,
+        BqValue::String(_) | BqValue::Date(_) | BqValue::Datetime(_)
+    ) {
         cast_value(val, &BqType::Timestamp)
     } else {
         Ok(val)
@@ -76,6 +79,12 @@ pub(super) fn eval_date_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<BqVal
     let (BqValue::Date(d), BqValue::Interval(iv)) = (d_val, iv_val) else {
         return Err(BqError::query("DATE_ADD/SUB expects (DATE, INTERVAL)"));
     };
+    if iv.micros != 0 {
+        let fn_name = if add { "DATE_ADD" } else { "DATE_SUB" };
+        return Err(BqError::query(format!(
+            "{fn_name} does not support time interval parts when the argument is DATE type"
+        )));
+    }
     add_interval_to_date(d, iv, add).map(BqValue::Date)
 }
 

@@ -485,16 +485,17 @@ pub(in crate::executor) fn coerce_to_expr_supertype(
     row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    if val.is_null() || exprs.iter().all(|e| expr_literal_matches_value(&val, e)) {
+    if !val.is_null() && exprs.iter().all(|e| expr_literal_matches_value(&val, e)) {
         return Ok(val);
     }
     let tys: Vec<crate::types::BqType> = exprs
         .iter()
         .map(|e| crate::executor::query::infer_expr_type_public(e, row, ctx))
         .collect();
-    let Ok(super_ty) = crate::types::coercion::common_supertype(&tys) else {
+    let super_ty = crate::types::coercion::common_supertype(&tys)?;
+    if val.is_null() {
         return Ok(val);
-    };
+    }
     let val_ty = val.infer_type()?;
     if !matches!(super_ty, crate::types::BqType::UntypedNull)
         && val_ty != super_ty
