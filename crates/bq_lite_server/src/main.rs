@@ -74,6 +74,10 @@ struct Cli {
     /// Optional Access-Control-Allow-Origin header value for browser clients (env: `BQ_LITE_CORS_ORIGIN`)
     #[arg(long, global = true)]
     cors_origin: Option<String>,
+
+    /// Decoded chunk LRU cache budget in MiB for compressed RAM and redb disk storage (env: `BQ_LITE_CHUNK_CACHE_MB`, default: 64)
+    #[arg(long, global = true)]
+    chunk_cache_mb: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -105,6 +109,7 @@ struct ResolvedConfig {
     max_result_bytes: Option<usize>,
     allow_local_files: bool,
     cors_origin: Option<String>,
+    chunk_cache_bytes: usize,
 }
 
 fn resolve_config(cli: &Cli) -> ResolvedConfig {
@@ -162,6 +167,15 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
         .clone()
         .or_else(|| std::env::var("BQ_LITE_CORS_ORIGIN").ok())
         .filter(|s| !s.trim().is_empty());
+    let chunk_cache_mb = cli
+        .chunk_cache_mb
+        .or_else(|| {
+            std::env::var("BQ_LITE_CHUNK_CACHE_MB")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(64);
+    let chunk_cache_bytes = chunk_cache_mb.saturating_mul(1024 * 1024);
     ResolvedConfig {
         host,
         port,
@@ -172,6 +186,7 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
         max_result_bytes,
         allow_local_files,
         cors_origin,
+        chunk_cache_bytes,
     }
 }
 
@@ -204,8 +219,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut state = match dir_opt {
-        Some(dir) => ServerState::with_data_dir(&cfg.project, dir.to_path_buf())?,
-        None => ServerState::new(&cfg.project),
+        Some(dir) => ServerState::with_data_dir_and_cache(
+            &cfg.project,
+            dir.to_path_buf(),
+            cfg.chunk_cache_bytes,
+        )?,
+        None => ServerState::with_memory_cache(&cfg.project, cfg.chunk_cache_bytes),
     };
     if let Some(max_jobs) = cfg.max_jobs {
         state = state.with_max_retained_jobs(max_jobs);

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bq_lite_core::catalog::{JobInfoProvider, JobMetadataEntry, TableRef};
 use bq_lite_core::storage::persist::PersistHandle;
+use bq_lite_core::storage::DEFAULT_DISK_CACHE_BYTES;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, QueryResult};
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
@@ -129,16 +130,31 @@ impl JobInfoProvider for ServerJobProvider {
 impl ServerState {
     #[must_use]
     pub fn new(default_project: impl Into<String>) -> Self {
+        Self::with_memory_cache(default_project, DEFAULT_DISK_CACHE_BYTES)
+    }
+
+    #[must_use]
+    pub fn with_memory_cache(default_project: impl Into<String>, cache_bytes: usize) -> Self {
         let proj = default_project.into();
-        Self::from_engine(proj, None, None, Engine::with_project)
+        Self::from_engine(proj, None, None, move |p| {
+            Engine::with_compressed_memory(p, cache_bytes)
+        })
     }
 
     pub fn with_data_dir(default_project: impl Into<String>, dir: PathBuf) -> BqResult<Self> {
+        Self::with_data_dir_and_cache(default_project, dir, DEFAULT_DISK_CACHE_BYTES)
+    }
+
+    pub fn with_data_dir_and_cache(
+        default_project: impl Into<String>,
+        dir: PathBuf,
+        cache_bytes: usize,
+    ) -> BqResult<Self> {
         let proj = default_project.into();
         std::fs::create_dir_all(&dir)
             .map_err(|e| BqError::internal(format!("Failed to create data dir: {e}")))?;
         let db_file = dir.join("bq_lite.redb");
-        let mut handle = PersistHandle::open(&db_file)?;
+        let mut handle = PersistHandle::open_with_cache(&db_file, cache_bytes)?;
         let eng = Engine::from_persist_handle(&mut handle, proj.clone())?;
         Ok(Self::from_engine(proj, Some(dir), Some(handle), |_| eng))
     }

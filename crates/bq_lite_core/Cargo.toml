@@ -10,7 +10,7 @@ description = "Pure-Rust embedded GoogleSQL (BigQuery) engine core"
 [features]
 default = ["persistence"]
 persistence = ["dep:redb"]
-js-udf = ["dep:boa_engine", "dep:parking_lot"]
+js-udf = ["dep:boa_engine"]
 
 [dependencies]
 arrow-array = { version = "54", default-features = false }
@@ -28,7 +28,7 @@ md-5 = "0.11"
 num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = "0.1"
 num-traits = "0.2"
-parking_lot = { version = "0.12", optional = true }
+parking_lot = "0.12"
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
 redb = { version = "2.6", optional = true }
 regex = "1"
@@ -36,6 +36,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
+snap = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 

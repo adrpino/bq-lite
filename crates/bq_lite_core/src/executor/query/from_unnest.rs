@@ -40,12 +40,15 @@ pub(super) fn eval_wildcard_tables(
             is_range_var: false,
         });
         let schema = RowSchema::from_cols(metas);
-        let (_, rows_iter) = ctx.storage.iter_rows(&concrete_ref);
-        for (row, _) in rows_iter {
-            let mut vals = Vec::with_capacity(row.len() + 1);
-            vals.extend_from_slice(row);
-            vals.push(BqValue::String(suffix.to_owned()));
-            all_rows.push(EvalRow::from_schema(Arc::clone(&schema), vals));
+        let (_, chunks_iter) = ctx.storage.scan_chunks(&concrete_ref);
+        for chunk_res in chunks_iter {
+            let chunk = chunk_res?;
+            for row in &chunk.rows {
+                let mut vals = Vec::with_capacity(row.len() + 1);
+                vals.extend_from_slice(row);
+                vals.push(BqValue::String(suffix.to_owned()));
+                all_rows.push(EvalRow::from_schema(Arc::clone(&schema), vals));
+            }
         }
     }
     Ok(all_rows)

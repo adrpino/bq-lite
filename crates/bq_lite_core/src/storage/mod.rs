@@ -1,8 +1,11 @@
+pub mod chunk_codec;
+pub mod chunk_store;
 #[cfg(feature = "persistence")]
 pub mod persist;
+mod table;
+pub mod writer;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -12,274 +15,81 @@ use crate::catalog::TableRef;
 use crate::error::{BqError, BqResult};
 use crate::types::BqValue;
 
+#[cfg(feature = "persistence")]
+pub use chunk_store::RedbSpillStore;
+pub use chunk_store::{
+    ChunkHandle, ChunkId, ChunkStore, ChunkStoreStats, MemoryCompressedStore, MemoryRawStore,
+    DEFAULT_COMPRESSED_CACHE_BYTES, DEFAULT_DISK_CACHE_BYTES,
+};
+pub use table::{TableChunkIter, TableSnapshot, TableStorage, TableVersion};
+pub use writer::TableChunkWriter;
+
+use table::history_extra_rows;
+
 pub type Row = Vec<BqValue>;
 
-const MAX_TABLE_HISTORY: usize = 16;
-const MAX_HISTORY_EXTRA_ROWS: usize = 50_000;
 const MAX_GLOBAL_HISTORY_EXTRA_ROWS: usize = 25_000;
 
-static NEXT_TABLE_VERSION: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn next_table_version() -> u64 {
-    NEXT_TABLE_VERSION.fetch_add(1, Ordering::Relaxed)
-}
-
-/// An immutable batch of rows ingested together, shared across `CoW` snapshots via `Arc`.
+/// An immutable batch of rows ingested together, stored in a [`ChunkStore`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RowChunk {
     pub rows: Vec<Row>,
     pub ingested_at: DateTime<Utc>,
 }
 
-/// Chunked table snapshot sharing immutable [`RowChunk`] segments across versions and clones.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TableSnapshot {
-    pub chunks: Vec<Arc<RowChunk>>,
-    pub total_rows: usize,
-}
-
-impl TableSnapshot {
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.total_rows
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.total_rows == 0
-    }
-
-    pub fn push_chunk(&mut self, rows: Vec<Row>, ingested_at: DateTime<Utc>) {
-        if rows.is_empty() {
-            return;
-        }
-        self.total_rows = self.total_rows.saturating_add(rows.len());
-        self.chunks.push(Arc::new(RowChunk { rows, ingested_at }));
-    }
-
-    #[must_use]
-    pub fn iter_with_times(&self) -> TableRowIter<'_> {
-        TableRowIter {
-            chunks: &self.chunks,
-            chunk_idx: 0,
-            row_idx: 0,
-        }
-    }
-
-    #[must_use]
-    pub fn to_rows(&self) -> Vec<Row> {
-        let mut out = Vec::with_capacity(self.total_rows);
-        for chunk in &self.chunks {
-            out.extend(chunk.rows.iter().cloned());
-        }
-        out
-    }
-}
-
-/// Zero-allocation iterator yielding `(&Row, DateTime<Utc>)` across chunked table storage.
+/// Copy-on-write storage engine keyed by `(project, dataset, table)` backed by a [`ChunkStore`].
 #[derive(Debug, Clone)]
-pub struct TableRowIter<'a> {
-    chunks: &'a [Arc<RowChunk>],
-    chunk_idx: usize,
-    row_idx: usize,
+pub struct StorageEngine {
+    tables: BTreeMap<(String, String, String), Arc<TableStorage>>,
+    store: Arc<dyn ChunkStore>,
+    gc_token: Arc<()>,
 }
 
-impl TableRowIter<'_> {
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            chunks: &[],
-            chunk_idx: 0,
-            row_idx: 0,
-        }
-    }
-}
-
-impl<'a> Iterator for TableRowIter<'a> {
-    type Item = (&'a Row, DateTime<Utc>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some(chunk) = self.chunks.get(self.chunk_idx) {
-            if let Some(row) = chunk.rows.get(self.row_idx) {
-                self.row_idx += 1;
-                return Some((row, chunk.ingested_at));
-            }
-            self.chunk_idx += 1;
-            self.row_idx = 0;
-        }
-        None
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TableVersion {
-    pub timestamp: DateTime<Utc>,
-    pub snapshot: TableSnapshot,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TableStorage {
-    pub current: TableSnapshot,
-    pub history: Vec<TableVersion>,
-    #[serde(skip, default = "next_table_version")]
-    version: u64,
-}
-
-impl PartialEq for TableStorage {
-    fn eq(&self, other: &Self) -> bool {
-        self.current == other.current && self.history == other.history
-    }
-}
-
-impl Default for TableStorage {
+impl Default for StorageEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TableStorage {
-    #[must_use]
-    pub fn new() -> Self {
-        let snap = TableSnapshot::default();
-        Self {
-            current: snap.clone(),
-            history: vec![TableVersion {
-                timestamp: Utc::now(),
-                snapshot: snap,
-            }],
-            version: next_table_version(),
-        }
-    }
-
-    #[must_use]
-    pub fn with_rows(rows: Vec<Row>) -> Self {
-        let now = Utc::now();
-        let mut snap = TableSnapshot::default();
-        snap.push_chunk(rows, now);
-        Self {
-            current: snap.clone(),
-            history: vec![TableVersion {
-                timestamp: now,
-                snapshot: snap,
-            }],
-            version: next_table_version(),
-        }
-    }
-
-    #[cfg(feature = "persistence")]
-    #[must_use]
-    pub(crate) fn from_parts(current: TableSnapshot, history: Vec<TableVersion>) -> Self {
-        Self {
-            current,
-            history,
-            version: next_table_version(),
-        }
-    }
-
-    #[cfg(feature = "persistence")]
-    #[must_use]
-    pub(crate) const fn version(&self) -> u64 {
-        self.version
-    }
-
-    pub fn append(&mut self, new_rows: Vec<Row>) {
-        self.append_at(new_rows, Utc::now());
-    }
-
-    pub fn append_at(&mut self, new_rows: Vec<Row>, at: DateTime<Utc>) {
-        if new_rows.is_empty() {
-            return;
-        }
-        self.current.push_chunk(new_rows, at);
-        self.record_version();
-    }
-
-    pub fn replace(&mut self, rows: Vec<Row>) {
-        let mut snap = TableSnapshot::default();
-        snap.push_chunk(rows, Utc::now());
-        self.current = snap;
-        self.record_version();
-    }
-
-    pub fn replace_snapshot(&mut self, snapshot: TableSnapshot) {
-        self.current = snapshot;
-        self.record_version();
-    }
-
-    #[must_use]
-    pub fn snapshot_at(&self, ts: DateTime<Utc>) -> Option<TableSnapshot> {
-        self.history
-            .iter()
-            .rev()
-            .find(|v| v.timestamp <= ts)
-            .map(|v| v.snapshot.clone())
-    }
-
-    fn record_version(&mut self) {
-        self.version = next_table_version();
-        self.history.push(TableVersion {
-            timestamp: Utc::now(),
-            snapshot: self.current.clone(),
-        });
-        while self.history.len() > MAX_TABLE_HISTORY {
-            self.history.remove(1);
-        }
-        while self.history.len() > 2
-            && history_extra_rows(&self.history, &self.current) > MAX_HISTORY_EXTRA_ROWS
-        {
-            self.history.remove(1);
-        }
-        while self.history.len() > 1
-            && self.history.first().is_some_and(|v| !v.snapshot.is_empty())
-            && history_extra_rows(&self.history, &self.current) > MAX_HISTORY_EXTRA_ROWS
-        {
-            self.history.remove(0);
-        }
-    }
-
-    fn evict_one_unshared_history(&mut self) -> bool {
-        if self.history.len() > 2 {
-            self.history.remove(1);
-            self.version = next_table_version();
-            return true;
-        }
-        if self.history.len() == 2 && history_extra_rows(&self.history, &self.current) > 0 {
-            self.history.remove(0);
-            self.version = next_table_version();
-            return true;
-        }
-        false
-    }
-}
-
-fn history_extra_rows(history: &[TableVersion], current: &TableSnapshot) -> usize {
-    let mut seen: HashSet<*const RowChunk> = current.chunks.iter().map(Arc::as_ptr).collect();
-    let mut extra = 0_usize;
-    for ver in history {
-        for chunk in &ver.snapshot.chunks {
-            if seen.insert(Arc::as_ptr(chunk)) {
-                extra = extra.saturating_add(chunk.rows.len());
-            }
-        }
-    }
-    extra
-}
-
-/// Copy-on-write storage engine keyed by `(project, dataset, table)`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct StorageEngine {
-    tables: BTreeMap<(String, String, String), Arc<TableStorage>>,
-}
-
 impl StorageEngine {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_chunk_store(Arc::new(MemoryRawStore::new()))
+    }
+
+    #[must_use]
+    pub fn with_compressed_memory(cache_max_bytes: usize) -> Self {
+        Self::with_chunk_store(Arc::new(MemoryCompressedStore::new(cache_max_bytes)))
+    }
+
+    #[must_use]
+    pub fn with_chunk_store(store: Arc<dyn ChunkStore>) -> Self {
+        Self {
+            tables: BTreeMap::new(),
+            store,
+            gc_token: Arc::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn chunk_store(&self) -> Arc<dyn ChunkStore> {
+        Arc::clone(&self.store)
+    }
+
+    #[must_use]
+    pub fn chunk_store_stats(&self) -> ChunkStoreStats {
+        self.store.stats()
+    }
+
+    #[must_use]
+    pub fn begin_chunk_writer(&self, ingested_at: DateTime<Utc>) -> TableChunkWriter {
+        TableChunkWriter::new(Arc::clone(&self.store), ingested_at)
     }
 
     pub fn create_table(&mut self, tref: &TableRef) {
         self.tables
             .insert(tref.storage_key(), Arc::new(TableStorage::new()));
+        self.gc_orphaned_chunks();
     }
 
     pub fn insert_rows(&mut self, tref: &TableRef, rows: Vec<Row>) -> BqResult<()> {
@@ -296,9 +106,20 @@ impl StorageEngine {
             .tables
             .entry(tref.storage_key())
             .or_insert_with(|| Arc::new(TableStorage::new()));
-        Arc::make_mut(storage_arc).append_at(rows, at);
+        Arc::make_mut(storage_arc).append_at(self.store.as_ref(), rows, at)?;
         self.enforce_global_history_budget();
+        self.gc_orphaned_chunks();
         Ok(())
+    }
+
+    pub fn append_snapshot(&mut self, tref: &TableRef, snapshot: TableSnapshot) {
+        let storage_arc = self
+            .tables
+            .entry(tref.storage_key())
+            .or_insert_with(|| Arc::new(TableStorage::new()));
+        Arc::make_mut(storage_arc).append_snapshot(snapshot);
+        self.enforce_global_history_budget();
+        self.gc_orphaned_chunks();
     }
 
     pub fn replace_rows(&mut self, tref: &TableRef, rows: Vec<Row>) {
@@ -306,14 +127,35 @@ impl StorageEngine {
             .tables
             .entry(tref.storage_key())
             .or_insert_with(|| Arc::new(TableStorage::new()));
-        Arc::make_mut(storage_arc).replace(rows);
+        let _ = Arc::make_mut(storage_arc).replace(self.store.as_ref(), rows);
         self.enforce_global_history_budget();
+        self.gc_orphaned_chunks();
+    }
+
+    pub fn replace_table_snapshot(&mut self, tref: &TableRef, snapshot: TableSnapshot) {
+        let storage_arc = self
+            .tables
+            .entry(tref.storage_key())
+            .or_insert_with(|| Arc::new(TableStorage::new()));
+        Arc::make_mut(storage_arc).replace_snapshot(snapshot);
+        self.enforce_global_history_budget();
+        self.gc_orphaned_chunks();
     }
 
     /// Replaces the table with a fresh single-version snapshot, dropping prior history.
     pub fn reset_table_rows(&mut self, tref: &TableRef, rows: Vec<Row>) {
-        self.tables
-            .insert(tref.storage_key(), Arc::new(TableStorage::with_rows(rows)));
+        let mut snap = TableSnapshot::default();
+        let _ = snap.push_rows(self.store.as_ref(), rows, Utc::now());
+        self.reset_table_snapshot(tref, snap);
+    }
+
+    /// Replaces the table with an already-materialized [`TableSnapshot`], dropping prior history.
+    pub fn reset_table_snapshot(&mut self, tref: &TableRef, snapshot: TableSnapshot) {
+        self.tables.insert(
+            tref.storage_key(),
+            Arc::new(TableStorage::with_snapshot(snapshot)),
+        );
+        self.gc_orphaned_chunks();
     }
 
     #[must_use]
@@ -321,6 +163,26 @@ impl StorageEngine {
         self.tables
             .get(&tref.storage_key())
             .map_or(0, |s| s.current.len())
+    }
+
+    /// Garbage-collects unreferenced chunks from the [`ChunkStore`] when no forks or
+    /// transaction snapshots share this engine.
+    pub fn gc_orphaned_chunks(&self) {
+        if Arc::strong_count(&self.gc_token) != 1 {
+            return;
+        }
+        let mut live = HashSet::new();
+        for ts in self.tables.values() {
+            for h in &ts.current.chunks {
+                live.insert(h.id);
+            }
+            for ver in &ts.history {
+                for h in &ver.snapshot.chunks {
+                    live.insert(h.id);
+                }
+            }
+        }
+        self.store.retain_chunks(&live);
     }
 
     fn enforce_global_history_budget(&mut self) {
@@ -366,15 +228,15 @@ impl StorageEngine {
     pub fn read_rows(&self, tref: &TableRef) -> Vec<Row> {
         self.tables
             .get(&tref.storage_key())
-            .map_or_else(Vec::new, |s| s.current.to_rows())
+            .map_or_else(Vec::new, |s| s.current.to_rows(self.store.as_ref()))
     }
 
     #[must_use]
-    pub fn iter_rows(&self, tref: &TableRef) -> (usize, TableRowIter<'_>) {
+    pub fn scan_chunks(&self, tref: &TableRef) -> (usize, TableChunkIter<'_>) {
         self.tables
             .get(&tref.storage_key())
-            .map_or((0, TableRowIter::empty()), |s| {
-                (s.current.len(), s.current.iter_with_times())
+            .map_or((0, TableChunkIter::empty()), |s| {
+                (s.current.len(), s.current.scan_chunks(self.store.as_ref()))
             })
     }
 
@@ -388,8 +250,10 @@ impl StorageEngine {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(s.current.len());
-        for (row, ts) in s.current.iter_with_times() {
-            out.push((row.clone(), ts));
+        for chunk in s.current.scan_chunks(self.store.as_ref()).flatten() {
+            for row in &chunk.rows {
+                out.push((row.clone(), chunk.ingested_at));
+            }
         }
         out
     }
@@ -403,7 +267,7 @@ impl StorageEngine {
         })?;
         storage
             .snapshot_at(ts)
-            .map(|snap| snap.to_rows())
+            .map(|snap| snap.to_rows(self.store.as_ref()))
             .ok_or_else(|| {
                 BqError::invalid_argument(format!(
                     "No snapshot available for {}:{}.{} at {ts}",
@@ -444,16 +308,19 @@ impl StorageEngine {
             .or_insert_with(|| Arc::new(TableStorage::new()));
         Arc::make_mut(storage_arc).replace_snapshot(snap);
         self.enforce_global_history_budget();
+        self.gc_orphaned_chunks();
         Ok(())
     }
 
     pub fn drop_table(&mut self, tref: &TableRef) {
         self.tables.remove(&tref.storage_key());
+        self.gc_orphaned_chunks();
     }
 
     pub fn drop_dataset(&mut self, project: &str, dataset: &str) {
         self.tables
             .retain(|(p, d, _), _| !(p == project && d == dataset));
+        self.gc_orphaned_chunks();
     }
 
     #[cfg(feature = "persistence")]
@@ -464,14 +331,22 @@ impl StorageEngine {
     }
 
     #[cfg(feature = "persistence")]
-    pub(crate) fn from_entries(entries: Vec<persist::TableEntry>) -> Self {
+    pub(crate) fn from_entries_with_store(
+        entries: Vec<persist::TableEntry>,
+        store: Arc<dyn ChunkStore>,
+    ) -> Self {
         let tables = entries.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
-        Self { tables }
+        Self {
+            tables,
+            store,
+            gc_token: Arc::new(()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::table::MAX_HISTORY_EXTRA_ROWS;
     use super::*;
 
     #[test]
@@ -487,15 +362,14 @@ mod tests {
         let mut fork = store.clone();
         fork.insert_rows(&tref, vec![vec![BqValue::Int64(2)]])
             .unwrap();
-
+        fork.drop_table(&tref);
         assert_eq!(store.read_rows(&tref).len(), 1);
-        assert_eq!(fork.read_rows(&tref).len(), 2);
-        assert_eq!(fork.read_rows_as_of(&tref, t1).unwrap().len(), 1);
+        assert_eq!(store.read_rows_as_of(&tref, t1).unwrap().len(), 1);
     }
 
     #[test]
-    fn chunked_appends_and_clones_share_existing_chunks_without_recloning() {
-        let mut store = StorageEngine::new();
+    fn chunked_appends_and_clones_share_chunk_ids_and_gc_on_drop() {
+        let mut store = StorageEngine::with_compressed_memory(DEFAULT_COMPRESSED_CACHE_BYTES);
         let src = TableRef::new("local", "ds", "src");
         let dst = TableRef::new("local", "ds", "dst");
         store.create_table(&src);
@@ -508,31 +382,25 @@ mod tests {
         let ts = store.tables.get(&src.storage_key()).unwrap();
         assert_eq!(ts.current.len(), 5);
         assert_eq!(ts.current.chunks.len(), 5);
-        // Every historical version shares the exact same Arc<RowChunk> pointers for earlier chunks.
-        assert!(Arc::ptr_eq(
-            &ts.current.chunks[0],
-            &ts.history[1].snapshot.chunks[0]
-        ));
-        assert!(Arc::ptr_eq(
-            &ts.current.chunks[2],
-            &ts.history[3].snapshot.chunks[2]
-        ));
+        assert_eq!(ts.current.chunks[0].id, ts.history[1].snapshot.chunks[0].id);
+        assert_eq!(ts.current.chunks[2].id, ts.history[3].snapshot.chunks[2].id);
 
-        // Cloning shares all chunk pointers zero-copy, and mutating dst leaves src isolated.
         store.clone_table_data(&src, &dst, None).unwrap();
         {
             let src_ts = store.tables.get(&src.storage_key()).unwrap();
             let dst_ts = store.tables.get(&dst.storage_key()).unwrap();
-            assert_eq!(src_ts.current.chunks.len(), dst_ts.current.chunks.len());
-            for (a, b) in src_ts.current.chunks.iter().zip(&dst_ts.current.chunks) {
-                assert!(Arc::ptr_eq(a, b));
-            }
+            assert_eq!(src_ts.current.chunks, dst_ts.current.chunks);
         }
         store
             .insert_rows(&dst, vec![vec![BqValue::Int64(99)]])
             .unwrap();
         assert_eq!(store.read_rows(&src).len(), 5);
         assert_eq!(store.read_rows(&dst).len(), 6);
+        assert_eq!(store.chunk_store_stats().chunk_count, 6);
+
+        store.drop_table(&src);
+        store.drop_table(&dst);
+        assert_eq!(store.chunk_store_stats().chunk_count, 0);
     }
 
     #[test]
@@ -548,11 +416,8 @@ mod tests {
         }
         let ts = store.tables.get(&tref.storage_key()).unwrap();
         assert_eq!(ts.current.len(), 100_000);
-        assert!(
-            history_extra_rows(&ts.history, &ts.current) <= MAX_HISTORY_EXTRA_ROWS,
-            "unshared history rows exceeded cap"
-        );
-        // Initial version (index 0) and current version (last) are preserved.
+        assert!(ts.current.chunks.len() > 1);
+        assert!(history_extra_rows(&ts.history, &ts.current) <= MAX_HISTORY_EXTRA_ROWS);
         assert_eq!(ts.history[0].snapshot.len(), 0);
         assert_eq!(ts.history.last().unwrap().snapshot.len(), 100_000);
     }

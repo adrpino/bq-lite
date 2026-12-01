@@ -47,6 +47,30 @@ impl Engine {
         }
     }
 
+    #[must_use]
+    pub fn with_compressed_memory(
+        default_project: impl Into<String>,
+        cache_max_bytes: usize,
+    ) -> Self {
+        Self {
+            catalog: Catalog::new(default_project),
+            storage: StorageEngine::with_compressed_memory(cache_max_bytes),
+            governance: GovernanceConfig::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_chunk_store(
+        default_project: impl Into<String>,
+        store: Arc<dyn crate::storage::ChunkStore>,
+    ) -> Self {
+        Self {
+            catalog: Catalog::new(default_project),
+            storage: StorageEngine::with_chunk_store(store),
+            governance: GovernanceConfig::default(),
+        }
+    }
+
     pub fn set_session_user(&mut self, user: impl Into<String>) {
         self.governance.session_user = user.into();
     }
@@ -133,7 +157,7 @@ impl Engine {
                 storage,
                 governance: GovernanceConfig::default(),
             }),
-            None => Ok(Self::with_project(proj)),
+            None => Ok(Self::with_chunk_store(proj, handle.make_chunk_store())),
         }
     }
 

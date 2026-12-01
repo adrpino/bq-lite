@@ -19,6 +19,7 @@ mod project;
 mod schema;
 mod set_ops;
 mod sort;
+mod stream_sink;
 mod tvf;
 mod type_infer;
 mod unnest_stream;
@@ -38,6 +39,7 @@ pub(in crate::executor) use self::schema::{
     infer_query_columns as infer_query_columns_public,
     infer_select_columns as infer_select_columns_public,
 };
+pub(in crate::executor) use self::stream_sink::try_stream_query_rows;
 pub(in crate::executor) use self::type_infer::infer_expr_type as infer_expr_type_public;
 pub(in crate::executor) use from::{
     eval_from_clause as eval_from_clause_public,

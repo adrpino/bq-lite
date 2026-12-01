@@ -10,9 +10,9 @@ use crate::catalog::{ColumnSchema, TableKind, TableMeta, TableRef};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
-use crate::executor::query::execute_query;
+use crate::executor::query::{execute_query, try_stream_query_rows};
 use crate::executor::result::QueryResult;
-use crate::storage::StorageEngine;
+use crate::storage::{StorageEngine, TableSnapshot};
 use crate::types::coercion::coerce_value;
 use crate::types::BqValue;
 
@@ -60,34 +60,20 @@ fn exec_standard_create_table(
     bindings: ScriptBindings<'_>,
 ) -> BqResult<QueryResult> {
     let mut columns = build_columns(&stmt.columns)?;
-    let mut initial_rows = Vec::new();
-    if let Some(ref query) = stmt.as_query {
-        let ctx = ExecContext::with_bindings(catalog, storage, bindings);
-        let qr = execute_query(query, &ctx)?;
-        if columns.is_empty() {
-            columns = qr
-                .columns
-                .iter()
-                .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
-                .collect();
-            initial_rows = qr.rows;
-        } else {
-            if columns.len() != qr.columns.len() {
-                return Err(BqError::query("CTAS column count mismatch"));
-            }
-            initial_rows.reserve(qr.rows.len());
-            for row in qr.rows {
-                let coerced = row
-                    .into_iter()
-                    .zip(columns.iter())
-                    .map(|(v, col)| coerce_value(v, &col.ty))
-                    .collect::<BqResult<Vec<_>>>()?;
-                initial_rows.push(coerced);
+    let now = Utc::now();
+    let initial_snapshot = if let Some(ref query) = stmt.as_query {
+        let res = materialize_ctas_snapshot(query, &mut columns, now, catalog, storage, bindings);
+        match res {
+            Ok(snap) => Some(snap),
+            Err(err) => {
+                storage.gc_orphaned_chunks();
+                return Err(err);
             }
         }
-    }
+    } else {
+        None
+    };
     let options = eval_options(&stmt.options, catalog, storage, bindings)?;
-    let now = Utc::now();
     let primary_key = stmt
         .constraints
         .iter()
@@ -123,13 +109,79 @@ fn exec_standard_create_table(
     };
     let created = catalog.put_table(tref, meta, stmt.or_replace, stmt.if_not_exists)?;
     if created {
+        let snap = initial_snapshot.unwrap_or_default();
         if stmt.or_replace {
-            storage.reset_table_rows(tref, initial_rows);
+            storage.reset_table_snapshot(tref, snap);
         } else {
-            storage.replace_rows(tref, initial_rows);
+            storage.replace_table_snapshot(tref, snap);
         }
+    } else if initial_snapshot.is_some() {
+        storage.gc_orphaned_chunks();
     }
     Ok(QueryResult::empty())
+}
+
+fn materialize_ctas_snapshot(
+    query: &crate::ast::Query,
+    columns: &mut Vec<ColumnSchema>,
+    now: chrono::DateTime<Utc>,
+    catalog: &crate::catalog::Catalog,
+    storage: &StorageEngine,
+    bindings: ScriptBindings<'_>,
+) -> BqResult<TableSnapshot> {
+    let ctx = ExecContext::with_bindings(catalog, storage, bindings);
+    let mut writer = storage.begin_chunk_writer(now);
+    let explicit_cols = columns.clone();
+    let streamed_cols = try_stream_query_rows(query, &ctx, |row| {
+        if explicit_cols.is_empty() {
+            writer.push_row(row)
+        } else {
+            if explicit_cols.len() != row.len() {
+                return Err(BqError::query("CTAS column count mismatch"));
+            }
+            let coerced = row
+                .into_iter()
+                .zip(explicit_cols.iter())
+                .map(|(v, col)| coerce_value(v, &col.ty))
+                .collect::<BqResult<Vec<_>>>()?;
+            writer.push_row(coerced)
+        }
+    })?;
+    if let Some(q_cols) = streamed_cols {
+        if columns.is_empty() {
+            *columns = q_cols
+                .iter()
+                .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
+                .collect();
+        } else if columns.len() != q_cols.len() {
+            return Err(BqError::query("CTAS column count mismatch"));
+        }
+        return writer.finish();
+    }
+    let qr = execute_query(query, &ctx)?;
+    if columns.is_empty() {
+        *columns = qr
+            .columns
+            .iter()
+            .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
+            .collect();
+        for row in qr.rows {
+            writer.push_row(row)?;
+        }
+    } else {
+        if columns.len() != qr.columns.len() {
+            return Err(BqError::query("CTAS column count mismatch"));
+        }
+        for row in qr.rows {
+            let coerced = row
+                .into_iter()
+                .zip(columns.iter())
+                .map(|(v, col)| coerce_value(v, &col.ty))
+                .collect::<BqResult<Vec<_>>>()?;
+            writer.push_row(coerced)?;
+        }
+    }
+    writer.finish()
 }
 
 #[expect(

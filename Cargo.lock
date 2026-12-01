@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-core"
-version = "0.2.43"
+version = "0.2.44"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -475,6 +475,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "snap",
  "tempfile",
  "thiserror",
  "uuid",
@@ -482,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-server"
-version = "0.2.43"
+version = "0.2.44"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -507,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-test-support"
-version = "0.2.43"
+version = "0.2.44"
 dependencies = [
  "bq-lite-core",
 ]
