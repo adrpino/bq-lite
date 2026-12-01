@@ -3,6 +3,8 @@ mod agg_approx;
 mod agg_builtins;
 mod agg_eval;
 mod agg_grouping;
+mod agg_stream;
+mod chunk_source;
 mod cte;
 mod cte_refs;
 mod exec_util;
@@ -19,11 +21,13 @@ mod project;
 mod schema;
 mod set_ops;
 mod sort;
+mod sort_stream;
 mod stream_sink;
 mod tvf;
 mod type_infer;
 mod unnest_stream;
 mod window;
+mod window_dedup;
 mod window_fns;
 mod window_frames;
 
@@ -256,17 +260,17 @@ fn execute_select_full(
     let has_windows = select_has_windows(select) || order_has_windows;
     validate_select_clauses(select, order_by, has_grouping, has_windows)?;
     let scan_limit = compute_early_scan_limit(select, order_by, limit, offset, ctx)?;
-    if !has_grouping && !has_windows && select.qualify.is_none() && order_by.is_empty() {
-        if let Some((mut projected, schema_row)) =
-            unnest_stream::try_stream_unnest_select(select, scan_limit, ctx)?
-        {
-            if select.distinct {
-                let (deduped_proj, _) = dedup_eval_rows_with_sources(projected, Vec::new())?;
-                projected = deduped_proj;
-            }
-            apply_limit_offset(&mut projected, limit, offset, ctx)?;
-            return build_select_result(select, projected, &schema_row, ctx);
-        }
+    if let Some(res) = try_execute_streaming_select(
+        select,
+        order_by,
+        limit,
+        offset,
+        scan_limit,
+        has_grouping,
+        has_windows,
+        ctx,
+    )? {
+        return Ok(res);
     }
     let (mut rows, schema_row, remaining_where) =
         eval_from_clause_with_filter(&select.from, select.where_clause.as_ref(), scan_limit, ctx)?;
@@ -332,6 +336,83 @@ fn execute_select_full(
     }
 
     build_select_result(select, projected, &schema_row, ctx)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dispatches Phase C/D1 streaming fast-paths for UNNEST, QUALIFY dedupe, GROUP BY, DISTINCT, and Top-K"
+)]
+fn try_execute_streaming_select(
+    select: &Select,
+    order_by: &[OrderByExpr],
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+    scan_limit: Option<usize>,
+    has_grouping: bool,
+    has_windows: bool,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Option<QueryResult>> {
+    if !has_grouping && !has_windows && select.qualify.is_none() {
+        if order_by.is_empty() {
+            if select.distinct {
+                let (skip, take) = eval_limit_offset_bounds(limit, offset, ctx)?;
+                let cap = take.map(|t| skip.saturating_add(t));
+                if let Some(mut qr) = agg_stream::try_stream_distinct_select(select, cap, ctx)? {
+                    if skip > 0 {
+                        qr.rows.drain(..skip.min(qr.rows.len()));
+                    }
+                    if let Some(lim) = take {
+                        qr.rows.truncate(lim);
+                    }
+                    return Ok(Some(qr));
+                }
+            }
+            if let Some((mut projected, schema_row)) =
+                unnest_stream::try_stream_unnest_select(select, scan_limit, ctx)?
+            {
+                if select.distinct {
+                    let (deduped_proj, _) = dedup_eval_rows_with_sources(projected, Vec::new())?;
+                    projected = deduped_proj;
+                }
+                apply_limit_offset(&mut projected, limit, offset, ctx)?;
+                return build_select_result(select, projected, &schema_row, ctx).map(Some);
+            }
+        } else if !select.distinct && limit.is_some() {
+            if let Some(qr) =
+                sort_stream::try_stream_top_k_select(select, order_by, limit, offset, ctx)?
+            {
+                return Ok(Some(qr));
+            }
+        }
+    }
+    if has_grouping && !has_windows && order_by.is_empty() {
+        if let Some(mut qr) = agg_stream::try_stream_grouped_select(select, ctx)? {
+            let (skip, take) = eval_limit_offset_bounds(limit, offset, ctx)?;
+            if skip > 0 {
+                qr.rows.drain(..skip.min(qr.rows.len()));
+            }
+            if let Some(lim) = take {
+                qr.rows.truncate(lim);
+            }
+            return Ok(Some(qr));
+        }
+    }
+    if !has_grouping && has_windows && order_by.is_empty() && select.qualify.is_some() {
+        let (skip, take) = eval_limit_offset_bounds(limit, offset, ctx)?;
+        let mut rows = Vec::new();
+        let mut seen = 0_usize;
+        if let Some(cols) = window_dedup::try_stream_qualify_dedup(select, ctx, |row| {
+            let cur = seen;
+            seen = seen.saturating_add(1);
+            if cur >= skip && take.is_none_or(|lim| rows.len() < lim) {
+                rows.push(row);
+            }
+            Ok(())
+        })? {
+            return Ok(Some(QueryResult::new(cols, rows)));
+        }
+    }
+    Ok(None)
 }
 
 fn execute_windowed_select(

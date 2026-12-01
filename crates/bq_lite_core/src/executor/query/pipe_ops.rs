@@ -482,8 +482,10 @@ pub(super) fn pipe_with(
                 col.name.clone_from(&alias.value);
             }
         }
-        ctx.ctes
-            .insert(cte.name.value.to_ascii_lowercase(), Arc::new(qr));
+        ctx.ctes.insert(
+            cte.name.value.to_ascii_lowercase(),
+            crate::executor::context::CteData::in_memory(qr),
+        );
     }
     Ok(state)
 }

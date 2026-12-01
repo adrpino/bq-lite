@@ -245,7 +245,10 @@ impl Engine {
         let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
         let mut ctx = ExecContext::new(&self.catalog, &self.storage);
         ctx.governance = self.governance.clone();
-        ctx.ctes.insert("__src".to_owned(), Arc::new(qr.clone()));
+        ctx.ctes.insert(
+            "__src".to_owned(),
+            crate::executor::context::CteData::in_memory(qr.clone()),
+        );
         let table_name = ObjectName {
             parts: vec![Ident::unquoted("__src")],
         };

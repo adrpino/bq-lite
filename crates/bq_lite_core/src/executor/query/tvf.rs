@@ -43,7 +43,9 @@ pub(super) fn eval_table_function(
     let empty_outer = EvalRow::default();
     let mut sub_ctx = ctx.with_outer(&empty_outer);
     for (k, v) in table_args {
-        sub_ctx.ctes.insert(k, v);
+        sub_ctx
+            .ctes
+            .insert(k, crate::executor::context::CteData::InMemory(v));
     }
     for (k, v) in scalar_args {
         sub_ctx.vars.insert(k, v);
@@ -82,7 +84,9 @@ pub(super) fn eval_table_function_schema(
     let empty_outer = EvalRow::default();
     let mut sub_ctx = ctx.with_outer(&empty_outer);
     for (k, v) in table_args {
-        sub_ctx.ctes.insert(k, v);
+        sub_ctx
+            .ctes
+            .insert(k, crate::executor::context::CteData::InMemory(v));
     }
     for (k, v) in scalar_args {
         sub_ctx.vars.insert(k, v);

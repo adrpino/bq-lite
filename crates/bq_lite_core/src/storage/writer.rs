@@ -89,6 +89,16 @@ impl TableChunkWriter {
             total_rows: self.total_rows,
         })
     }
+
+    /// If no chunks have been flushed to the [`ChunkStore`] yet, returns the buffered rows
+    /// directly without encoding or spilling (ideal for small CTEs).
+    pub fn try_into_in_memory(self) -> Result<Vec<Row>, Self> {
+        if self.handles.is_empty() {
+            Ok(self.buf)
+        } else {
+            Err(self)
+        }
+    }
 }
 
 /// Splits a batch of rows into bounded [`RowChunk`]s respecting both row-count and byte caps.

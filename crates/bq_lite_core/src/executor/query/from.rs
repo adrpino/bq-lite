@@ -451,19 +451,13 @@ fn eval_table_ref(
     }
     if let [single_part] = name.parts.as_slice() {
         if let Some(cte_res) = ctx.ctes.get(&single_part.value.to_ascii_lowercase()) {
-            return Ok(EvalRow::from_query_result(
-                Some(alias.unwrap_or(&single_part.value)),
-                cte_res,
-            ));
+            return Ok(cte_res.to_eval_rows(Some(alias.unwrap_or(&single_part.value))));
         }
     }
     let parts = name.normalized_parts();
     if let [single] = parts.as_slice() {
         if let Some(cte_res) = ctx.ctes.get(&single.to_ascii_lowercase()) {
-            return Ok(EvalRow::from_query_result(
-                Some(alias.unwrap_or(single)),
-                cte_res,
-            ));
+            return Ok(cte_res.to_eval_rows(Some(alias.unwrap_or(single))));
         }
         let temp_ref =
             crate::catalog::TableRef::new(ctx.catalog.default_project(), "__temp", single);
