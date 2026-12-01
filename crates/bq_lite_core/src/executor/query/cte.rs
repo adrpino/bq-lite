@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use crate::ast::{Cte, Expr, Query, SetExpr, SetOpKind, SetQuantifier, WithClause};
 use crate::error::{BqError, BqResult};
-use crate::executor::context::{EvalRow, ExecContext};
+use crate::executor::context::{CteData, EvalRow, ExecContext};
 use crate::executor::result::QueryResult;
+use crate::storage::TempChunkArena;
 use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::BqValue;
 
@@ -12,6 +13,7 @@ use super::cte_refs::{
     set_expr_references_table,
 };
 use super::set_ops::{dedup_rows, rows_equal};
+use super::stream_sink::try_stream_query_rows;
 use super::{execute_query, execute_set_expr};
 
 const MAX_CTE_RECURSION: usize = 100;
@@ -57,26 +59,69 @@ pub(super) fn eval_with_clause(
                 cte.name.value
             )));
         }
-        let mut qr = if is_self_rec {
-            eval_recursive_cte(cte, ctx)?
+        let cte_data = if is_self_rec {
+            let mut qr = eval_recursive_cte(cte, ctx)?;
+            apply_cte_col_aliases(cte, &mut qr.columns)?;
+            CteData::in_memory(qr)
         } else {
-            execute_query(&cte.query, ctx)?
+            eval_non_recursive_cte(cte, ctx)?
         };
-        if !cte.columns.is_empty() {
-            if cte.columns.len() != qr.columns.len() {
-                return Err(BqError::query(format!(
-                    "CTE '{}' column count mismatch",
-                    cte.name.value
-                )));
-            }
-            for (col, alias) in qr.columns.iter_mut().zip(&cte.columns) {
-                col.name.clone_from(&alias.value);
-            }
-        }
         visible_ctes.insert(key.clone());
-        ctx.ctes.insert(key, std::sync::Arc::new(qr));
+        ctx.ctes.insert(key, cte_data);
     }
     Ok(())
+}
+
+fn apply_cte_col_aliases(
+    cte: &Cte,
+    cols: &mut [crate::executor::result::QueryColumn],
+) -> BqResult<()> {
+    if !cte.columns.is_empty() {
+        if cte.columns.len() != cols.len() {
+            return Err(BqError::query(format!(
+                "CTE '{}' column count mismatch",
+                cte.name.value
+            )));
+        }
+        for (col, alias) in cols.iter_mut().zip(&cte.columns) {
+            col.name.clone_from(&alias.value);
+        }
+    }
+    Ok(())
+}
+
+fn eval_non_recursive_cte(cte: &Cte, ctx: &ExecContext<'_>) -> BqResult<CteData> {
+    let arena = TempChunkArena::new(ctx.storage.chunk_store());
+    let mut writer = arena.begin_writer(ctx.now);
+    if let Some(mut cols) = try_stream_query_rows(&cte.query, ctx, |row| writer.push_row(row))? {
+        apply_cte_col_aliases(cte, &mut cols)?;
+        return match writer.try_into_in_memory() {
+            Ok(rows) => Ok(CteData::in_memory(QueryResult::new(cols, rows))),
+            Err(w) => {
+                let snap = w.finish()?;
+                Ok(CteData::Chunked {
+                    columns: cols.into(),
+                    snapshot: std::sync::Arc::new(snap),
+                    arena,
+                })
+            }
+        };
+    }
+    let mut qr = execute_query(&cte.query, ctx)?;
+    apply_cte_col_aliases(cte, &mut qr.columns)?;
+    if qr.estimated_bytes() >= crate::storage::chunk_codec::MAX_CHUNK_BYTES {
+        let mut w = arena.begin_writer(ctx.now);
+        for row in qr.rows {
+            w.push_row(row)?;
+        }
+        let snap = w.finish()?;
+        return Ok(CteData::Chunked {
+            columns: qr.columns.into(),
+            snapshot: std::sync::Arc::new(snap),
+            arena,
+        });
+    }
+    Ok(CteData::in_memory(qr))
 }
 
 fn validate_unused_cte_tables(
@@ -222,9 +267,7 @@ fn eval_recursive_cte(cte: &Cte, ctx: &ExecContext<'_>) -> BqResult<QueryResult>
             return Ok(apply_depth_filter(accumulated, &row_depths, &bounds));
         }
         let mut step_ctx = inner_ctx.with_outer(&empty_outer);
-        step_ctx
-            .ctes
-            .insert(key.clone(), std::sync::Arc::new(delta));
+        step_ctx.ctes.insert(key.clone(), CteData::in_memory(delta));
         let raw_next = match parts.rec_term {
             RecTerm::SetExpr(se) => execute_set_expr(se, &step_ctx)?,
             RecTerm::Query(q) => execute_query(q, &step_ctx)?,

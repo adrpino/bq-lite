@@ -84,6 +84,8 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
 
     fn retain_chunks(&self, live: &HashSet<ChunkId>);
 
+    fn remove_chunks(&self, ids: &[ChunkId]);
+
     fn stats(&self) -> ChunkStoreStats;
 
     /// Returns `true` when this store persists chunks directly into the `redb::Database` at `db_ptr`.
@@ -159,6 +161,22 @@ impl DecodedChunkCache {
         });
         self.order.retain(|id| live.contains(id));
     }
+
+    fn remove_ids(&mut self, ids: &[ChunkId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut removed_any = false;
+        for id in ids {
+            if let Some((_, est)) = self.entries.remove(id) {
+                self.cur_bytes = self.cur_bytes.saturating_sub(est);
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            self.order.retain(|id| self.entries.contains_key(id));
+        }
+    }
 }
 
 /// Uncompressed in-memory [`ChunkStore`] keeping `Arc<RowChunk>` directly in RAM.
@@ -196,6 +214,16 @@ impl ChunkStore for MemoryRawStore {
 
     fn retain_chunks(&self, live: &HashSet<ChunkId>) {
         self.chunks.write().retain(|id, _| live.contains(id));
+    }
+
+    fn remove_chunks(&self, ids: &[ChunkId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = self.chunks.write();
+        for id in ids {
+            guard.remove(id);
+        }
     }
 
     fn stats(&self) -> ChunkStoreStats {
@@ -297,6 +325,18 @@ impl ChunkStore for MemoryCompressedStore {
     fn retain_chunks(&self, live: &HashSet<ChunkId>) {
         self.blobs.write().retain(|id, _| live.contains(id));
         self.cache.lock().retain(live);
+    }
+
+    fn remove_chunks(&self, ids: &[ChunkId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut blobs = self.blobs.write();
+        for id in ids {
+            blobs.remove(id);
+        }
+        drop(blobs);
+        self.cache.lock().remove_ids(ids);
     }
 
     fn stats(&self) -> ChunkStoreStats {
@@ -466,6 +506,25 @@ impl ChunkStore for RedbSpillStore {
             };
             for cid in stale {
                 let _ = tbl.remove(cid);
+            }
+        }
+        let _ = write_txn.commit();
+    }
+
+    fn remove_chunks(&self, ids: &[ChunkId]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.cache.lock().remove_ids(ids);
+        let Ok(write_txn) = self.db.begin_write() else {
+            return;
+        };
+        {
+            let Ok(mut tbl) = write_txn.open_table(CHUNKS_V3_TABLE) else {
+                return;
+            };
+            for id in ids {
+                let _ = tbl.remove(id.0);
             }
         }
         let _ = write_txn.commit();

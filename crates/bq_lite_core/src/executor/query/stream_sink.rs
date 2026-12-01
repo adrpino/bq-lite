@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use crate::ast::{
     Expr, Query, Select, SelectItem, SetCorrespondence, SetExpr, SetOpKind, SetQuantifier,
-    TableFactor,
 };
-use crate::catalog::{TableKind, TableRef};
 use crate::error::BqResult;
 use crate::executor::context::{EvalRow, ExecContext, RowRef, RowSchema};
 use crate::executor::evaluator::eval_expr_ref;
@@ -12,9 +10,10 @@ use crate::executor::result::QueryColumn;
 use crate::types::{BqType, BqValue};
 
 use super::agg::select_uses_grouping;
+use super::chunk_source::{resolve_chunk_source, ChunkSource};
 use super::cte::eval_with_clause;
 use super::exec_util::expect_bool_predicate;
-use super::from::{build_concrete_schema, eval_from_clause_with_schema, eval_table_factor};
+use super::from::{eval_from_clause_with_schema, eval_table_factor};
 use super::from_unnest::validate_unique_from_aliases;
 use super::joins::combine_rows;
 use super::project::{build_proj_names, has_untyped_null};
@@ -73,7 +72,7 @@ pub(in crate::executor) fn try_stream_query_rows(
     ctx: &ExecContext<'_>,
     mut emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
 ) -> BqResult<Option<Vec<QueryColumn>>> {
-    if !query.pipe_ops.is_empty() || !query.order_by.is_empty() {
+    if !query.pipe_ops.is_empty() {
         return Ok(None);
     }
     let mut local_ctx = ExecContext {
@@ -91,6 +90,13 @@ pub(in crate::executor) fn try_stream_query_rows(
         subquery_cache: std::cell::RefCell::default(),
         active_frames: std::cell::RefCell::new(ctx.active_frames.borrow().clone()),
     };
+
+    if let Some(cols) = try_stream_special_select(query, &mut local_ctx, &mut emit)? {
+        return Ok(Some(cols));
+    }
+    if !query.order_by.is_empty() {
+        return Ok(None);
+    }
 
     let mut branches: Vec<&Select> = Vec::new();
     if !collect_streamable_union_all(&query.body, &mut branches) {
@@ -125,6 +131,62 @@ pub(in crate::executor) fn try_stream_query_rows(
         execute_branch_plan(plan, &local_ctx, &mut bounds, &mut emit)?;
     }
     Ok(Some(first_cols))
+}
+
+fn try_stream_special_select(
+    query: &Query,
+    local_ctx: &mut ExecContext<'_>,
+    emit: &mut impl FnMut(Vec<BqValue>) -> BqResult<()>,
+) -> BqResult<Option<Vec<QueryColumn>>> {
+    let SetExpr::Select(sel) = &query.body else {
+        return Ok(None);
+    };
+    if !query.order_by.is_empty() {
+        if !select_uses_grouping(sel) && !select_has_windows(sel) && query.limit.is_some() {
+            if let Some(ref with) = query.with {
+                eval_with_clause(with, Some(query), local_ctx)?;
+            }
+            return super::sort_stream::try_stream_top_k_to_sink(
+                sel,
+                &query.order_by,
+                query.limit.as_ref(),
+                query.offset.as_ref(),
+                local_ctx,
+                emit,
+            );
+        }
+        return Ok(None);
+    }
+    if super::window_dedup::match_qualify_row_number_eq_one(sel).is_some() {
+        if let Some(ref with) = query.with {
+            eval_with_clause(with, Some(query), local_ctx)?;
+        }
+        let mut bounds = StreamBounds::from_query(query, local_ctx)?;
+        return super::window_dedup::try_stream_qualify_dedup(sel, local_ctx, |row| {
+            if bounds.accept() {
+                emit(row)?;
+            }
+            Ok(())
+        });
+    }
+    if select_uses_grouping(sel) && !select_has_windows(sel) {
+        if let Some(ref with) = query.with {
+            eval_with_clause(with, Some(query), local_ctx)?;
+        }
+        if let Some(qr) = super::agg_stream::try_stream_grouped_select(sel, local_ctx)? {
+            let mut bounds = StreamBounds::from_query(query, local_ctx)?;
+            for row in qr.rows {
+                if bounds.done() {
+                    break;
+                }
+                if bounds.accept() {
+                    emit(row)?;
+                }
+            }
+            return Ok(Some(qr.columns));
+        }
+    }
+    Ok(None)
 }
 
 fn collect_streamable_union_all<'a>(expr: &'a SetExpr, out: &mut Vec<&'a Select>) -> bool {
@@ -164,12 +226,12 @@ fn is_streamable_select_shape(sel: &Select) -> bool {
 }
 
 enum BranchKind<'a> {
-    SingleConcrete {
-        tref: TableRef,
+    SingleSource {
+        source: ChunkSource,
         schema: Arc<RowSchema>,
     },
-    UnnestFromConcrete {
-        tref: TableRef,
+    UnnestFromSource {
+        source: ChunkSource,
         left_schema: Arc<RowSchema>,
         right_schema: EvalRow,
         tail: UnnestTail<'a>,
@@ -187,64 +249,6 @@ struct BranchPlan<'a> {
     kind: BranchKind<'a>,
 }
 
-fn resolve_plain_concrete_table(
-    factor: &TableFactor,
-    ctx: &ExecContext<'_>,
-) -> BqResult<Option<(TableRef, Arc<RowSchema>)>> {
-    let TableFactor::Table {
-        name,
-        alias,
-        system_time: None,
-        tablesample_percent: None,
-    } = factor
-    else {
-        return Ok(None);
-    };
-    let parts = name.normalized_parts();
-    let is_meta = parts.iter().any(|p| {
-        p.eq_ignore_ascii_case("INFORMATION_SCHEMA") || p.eq_ignore_ascii_case("__TABLES__")
-    });
-    if is_meta || (parts.len() >= 2 && !ctx.outer_rows.is_empty()) {
-        return Ok(None);
-    }
-    let tref = if let [single] = parts.as_slice() {
-        if ctx.ctes.contains_key(&single.to_ascii_lowercase()) {
-            return Ok(None);
-        }
-        let temp_ref = TableRef::new(ctx.catalog.default_project(), "__temp", single);
-        if ctx.catalog.get_table(&temp_ref).is_ok() {
-            temp_ref
-        } else {
-            ctx.catalog.resolve_table_name(name)?
-        }
-    } else {
-        ctx.catalog.resolve_table_name(name)?
-    };
-    if tref.table.ends_with('*') {
-        return Ok(None);
-    }
-    let meta = ctx.catalog.get_table(&tref)?;
-    if meta.kind != TableKind::Table
-        || meta.partition_by.is_some()
-        || ctx.governance.enforce_column_masking
-    {
-        return Ok(None);
-    }
-    let has_policies = ctx
-        .catalog
-        .get_dataset(&tref.project, &tref.dataset)
-        .ok()
-        .and_then(|ds| ds.policies.get(&meta.name))
-        .is_some_and(|list| !list.is_empty());
-    if has_policies {
-        return Ok(None);
-    }
-    let qual = alias
-        .as_ref()
-        .map_or(meta.name.as_str(), |a| a.value.as_str());
-    Ok(Some((tref, build_concrete_schema(meta, qual))))
-}
-
 fn plan_streamable_select<'a>(
     select: &'a Select,
     ctx: &ExecContext<'_>,
@@ -252,7 +256,7 @@ fn plan_streamable_select<'a>(
     validate_unique_from_aliases(&select.from)?;
     if let [only] = select.from.as_slice() {
         if only.joins.is_empty() {
-            let Some((tref, schema)) = resolve_plain_concrete_table(&only.relation, ctx)? else {
+            let Some((source, schema)) = resolve_chunk_source(&only.relation, ctx)? else {
                 return Ok(None);
             };
             let schema_row =
@@ -264,7 +268,7 @@ fn plan_streamable_select<'a>(
             return Ok(Some(BranchPlan {
                 select,
                 columns,
-                kind: BranchKind::SingleConcrete { tref, schema },
+                kind: BranchKind::SingleSource { source, schema },
             }));
         }
     }
@@ -274,9 +278,7 @@ fn plan_streamable_select<'a>(
     };
     if let [only_prefix] = tail.prefix_from.as_slice() {
         if only_prefix.joins.is_empty() {
-            if let Some((tref, left_schema)) =
-                resolve_plain_concrete_table(&only_prefix.relation, ctx)?
-            {
+            if let Some((source, left_schema)) = resolve_chunk_source(&only_prefix.relation, ctx)? {
                 let left_schema_row = EvalRow::from_schema(
                     Arc::clone(&left_schema),
                     vec![BqValue::Null; left_schema.cols.len()],
@@ -291,8 +293,8 @@ fn plan_streamable_select<'a>(
                 return Ok(Some(BranchPlan {
                     select,
                     columns,
-                    kind: BranchKind::UnnestFromConcrete {
-                        tref,
+                    kind: BranchKind::UnnestFromSource {
+                        source,
                         left_schema,
                         right_schema,
                         tail,
@@ -327,17 +329,17 @@ fn execute_branch_plan(
     emit: &mut impl FnMut(Vec<BqValue>) -> BqResult<()>,
 ) -> BqResult<()> {
     match plan.kind {
-        BranchKind::SingleConcrete { tref, schema } => {
-            stream_single_concrete(plan.select, &tref, &schema, ctx, bounds, emit)
+        BranchKind::SingleSource { source, schema } => {
+            stream_single_source(plan.select, &source, &schema, ctx, bounds, emit)
         }
-        BranchKind::UnnestFromConcrete {
-            tref,
+        BranchKind::UnnestFromSource {
+            source,
             left_schema,
             right_schema,
             tail,
-        } => stream_unnest_from_concrete(
+        } => stream_unnest_from_source(
             plan.select,
-            &tref,
+            &source,
             &left_schema,
             &right_schema,
             &tail,
@@ -365,9 +367,9 @@ fn execute_branch_plan(
     }
 }
 
-fn stream_single_concrete(
+fn stream_single_source(
     select: &Select,
-    tref: &TableRef,
+    source: &ChunkSource,
     schema: &Arc<RowSchema>,
     ctx: &ExecContext<'_>,
     bounds: &mut StreamBounds,
@@ -377,52 +379,48 @@ fn stream_single_concrete(
         .projection
         .iter()
         .any(|i| matches!(i, SelectItem::Wildcard { .. }));
-    let (_, chunks_iter) = ctx.storage.scan_chunks(tref);
-    for chunk_res in chunks_iter {
-        let chunk = chunk_res?;
-        for row in &chunk.rows {
-            if bounds.done() {
-                return Ok(());
-            }
-            let borrowed = RowRef::Borrowed {
-                schema,
-                values: row.as_slice(),
-                pseudo_values: &[],
-            };
-            if let Some(ref pred) = select.where_clause {
-                if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
-                    continue;
-                }
-            }
-            if !bounds.accept() {
-                continue;
-            }
-            let out_vals = if has_wildcard {
-                let eval_row = EvalRow::from_schema(Arc::clone(schema), row.clone());
-                let mut proj = super::project::project_eval_rows(select, &[eval_row], ctx)?;
-                proj.pop().map_or_else(Vec::new, |r| r.values)
-            } else {
-                let mut vals = Vec::with_capacity(select.projection.len());
-                for item in &select.projection {
-                    if let SelectItem::Expr { expr, .. } = item {
-                        vals.push(eval_expr_ref(expr, borrowed, ctx)?);
-                    }
-                }
-                vals
-            };
-            emit(out_vals)?;
+    source.for_each_row(ctx.storage, |row| {
+        if bounds.done() {
+            return Ok(false);
         }
-    }
-    Ok(())
+        let borrowed = RowRef::Borrowed {
+            schema,
+            values: row.as_slice(),
+            pseudo_values: &[],
+        };
+        if let Some(ref pred) = select.where_clause {
+            if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
+                return Ok(true);
+            }
+        }
+        if !bounds.accept() {
+            return Ok(!bounds.done());
+        }
+        let out_vals = if has_wildcard {
+            let eval_row = EvalRow::from_schema(Arc::clone(schema), row.clone());
+            let mut proj = super::project::project_eval_rows(select, &[eval_row], ctx)?;
+            proj.pop().map_or_else(Vec::new, |r| r.values)
+        } else {
+            let mut vals = Vec::with_capacity(select.projection.len());
+            for item in &select.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    vals.push(eval_expr_ref(expr, borrowed, ctx)?);
+                }
+            }
+            vals
+        };
+        emit(out_vals)?;
+        Ok(!bounds.done())
+    })
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Chunked UNNEST streaming carries table ref, schemas, tail join, bounds, and row sink"
+    reason = "Chunked UNNEST streaming carries chunk source, schemas, tail join, bounds, and row sink"
 )]
-fn stream_unnest_from_concrete(
+fn stream_unnest_from_source(
     select: &Select,
-    tref: &TableRef,
+    source: &ChunkSource,
     left_schema: &Arc<RowSchema>,
     right_schema: &EvalRow,
     tail: &UnnestTail<'_>,
@@ -433,28 +431,24 @@ fn stream_unnest_from_concrete(
     let proj_names = build_proj_names(select);
     let mut projector = make_stream_projector(select, &proj_names, left_schema, right_schema);
     let mut cached_null: Option<(Arc<RowSchema>, EvalRow)> = None;
-    let (_, chunks_iter) = ctx.storage.scan_chunks(tref);
 
-    for chunk_res in chunks_iter {
-        let chunk = chunk_res?;
-        for raw_row in &chunk.rows {
-            if bounds.done() {
-                return Ok(());
-            }
-            let lrow = EvalRow::from_schema(Arc::clone(left_schema), raw_row.clone());
-            stream_one_left_row(
-                &lrow,
-                tail,
-                select,
-                &mut projector,
-                &mut cached_null,
-                ctx,
-                bounds,
-                emit,
-            )?;
+    source.for_each_row(ctx.storage, |raw_row| {
+        if bounds.done() {
+            return Ok(false);
         }
-    }
-    Ok(())
+        let lrow = EvalRow::from_schema(Arc::clone(left_schema), raw_row.clone());
+        stream_one_left_row(
+            &lrow,
+            tail,
+            select,
+            &mut projector,
+            &mut cached_null,
+            ctx,
+            bounds,
+            emit,
+        )?;
+        Ok(!bounds.done())
+    })
 }
 
 #[expect(

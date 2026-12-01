@@ -31,7 +31,9 @@ pub(in crate::executor) fn infer_query_columns(
             }
             local_ctx.ctes.insert(
                 key,
-                std::sync::Arc::new(crate::executor::result::QueryResult::new(cols, Vec::new())),
+                crate::executor::context::CteData::in_memory(
+                    crate::executor::result::QueryResult::new(cols, Vec::new()),
+                ),
             );
         }
     }
@@ -374,7 +376,7 @@ fn infer_table_ref_schema(
         if let Some(cte_res) = ctx.ctes.get(&single.to_ascii_lowercase()) {
             return Ok(null_eval_row_from_cols(
                 Some(alias.unwrap_or(single)),
-                &cte_res.columns,
+                cte_res.columns(),
             ));
         }
         let temp_ref =

@@ -3,6 +3,7 @@ pub mod chunk_store;
 #[cfg(feature = "persistence")]
 pub mod persist;
 mod table;
+pub mod temp_arena;
 pub mod writer;
 
 use std::collections::{BTreeMap, HashSet};
@@ -22,6 +23,7 @@ pub use chunk_store::{
     DEFAULT_COMPRESSED_CACHE_BYTES, DEFAULT_DISK_CACHE_BYTES,
 };
 pub use table::{TableChunkIter, TableSnapshot, TableStorage, TableVersion};
+pub use temp_arena::TempChunkArena;
 pub use writer::TableChunkWriter;
 
 use table::history_extra_rows;

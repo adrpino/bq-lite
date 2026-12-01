@@ -5,11 +5,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::catalog::{Catalog, JobInfoProvider};
-use crate::storage::StorageEngine;
+use crate::storage::{Row, StorageEngine, TableSnapshot, TempChunkArena};
 use crate::types::BqValue;
 
 use super::evaluator::SubqueryCache;
-use super::result::QueryResult;
+use super::result::{QueryColumn, QueryResult};
 
 pub(super) use super::row::{ColMeta, ColSlot, EvalRow, RowBinding, RowRef, RowSchema};
 
@@ -136,12 +136,102 @@ impl Drop for FrameGuard<'_> {
     }
 }
 
+/// CTE storage representation: small CTEs stay directly in RAM while large CTEs spill
+/// chunk-by-chunk into a query-scoped [`TempChunkArena`] that cleans up automatically on drop.
+#[derive(Debug, Clone)]
+pub(in crate::executor) enum CteData {
+    InMemory(Arc<QueryResult>),
+    Chunked {
+        columns: Arc<[QueryColumn]>,
+        snapshot: Arc<TableSnapshot>,
+        arena: Arc<TempChunkArena>,
+    },
+}
+
+impl CteData {
+    #[must_use]
+    pub(in crate::executor) fn in_memory(qr: QueryResult) -> Self {
+        Self::InMemory(Arc::new(qr))
+    }
+
+    #[must_use]
+    pub(in crate::executor) fn columns(&self) -> &[QueryColumn] {
+        match self {
+            Self::InMemory(qr) => &qr.columns,
+            Self::Chunked { columns, .. } => columns,
+        }
+    }
+
+    #[must_use]
+    pub(in crate::executor) fn build_schema(&self, alias: Option<&str>) -> Arc<RowSchema> {
+        let qual: Option<Arc<str>> = alias.map(Arc::from);
+        let metas: Vec<ColMeta> = self
+            .columns()
+            .iter()
+            .map(|c| ColMeta {
+                qualifier: qual.clone(),
+                name: Arc::from(c.name.as_str()),
+                ty: c.ty.clone(),
+                is_range_var: false,
+            })
+            .collect();
+        RowSchema::from_cols(metas)
+    }
+
+    #[must_use]
+    pub(in crate::executor) fn to_eval_rows(&self, alias: Option<&str>) -> Vec<EvalRow> {
+        match self {
+            Self::InMemory(qr) => EvalRow::from_query_result(alias, qr),
+            Self::Chunked {
+                snapshot, arena, ..
+            } => {
+                let schema = self.build_schema(alias);
+                let mut out = Vec::with_capacity(snapshot.len());
+                for chunk in snapshot.scan_chunks(arena.as_ref()).flatten() {
+                    for row in &chunk.rows {
+                        out.push(EvalRow::from_schema(Arc::clone(&schema), row.clone()));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    pub(in crate::executor) fn for_each_row_slice(
+        &self,
+        mut f: impl FnMut(&Row) -> crate::error::BqResult<bool>,
+    ) -> crate::error::BqResult<()> {
+        match self {
+            Self::InMemory(qr) => {
+                for row in &qr.rows {
+                    if !f(row)? {
+                        break;
+                    }
+                }
+            }
+            Self::Chunked {
+                snapshot, arena, ..
+            } => {
+                for chunk_res in snapshot.scan_chunks(arena.as_ref()) {
+                    let chunk = chunk_res?;
+                    for row in &chunk.rows {
+                        if !f(row)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Execution context passed down through queries and expressions.
 #[derive(Debug)]
 pub(super) struct ExecContext<'a> {
     pub catalog: &'a Catalog,
     pub storage: &'a StorageEngine,
-    pub ctes: BTreeMap<String, Arc<QueryResult>>,
+    pub ctes: BTreeMap<String, CteData>,
     pub params: BTreeMap<String, BqValue>,
     pub positional_params: Vec<BqValue>,
     pub vars: BTreeMap<String, BqValue>,
@@ -395,11 +485,11 @@ mod memory_guard_tests {
         assert!(Arc::ptr_eq(&projected[0].schema, &projected[1].schema));
 
         // 3. ExecContext::with_outer shares Arc<QueryResult> CTEs without deep-cloning.
-        ctx.ctes.insert("big".to_owned(), Arc::new(qr));
-        let sub = ctx.with_outer(&scanned[0]);
-        assert!(Arc::ptr_eq(
-            ctx.ctes.get("big").unwrap(),
-            sub.ctes.get("big").unwrap()
-        ));
+        ctx.ctes.insert("big".to_owned(), CteData::in_memory(qr));
+        let sub = ctx.with_outer(&projected[0]);
+        match (ctx.ctes.get("big").unwrap(), sub.ctes.get("big").unwrap()) {
+            (CteData::InMemory(a), CteData::InMemory(b)) => assert!(Arc::ptr_eq(a, b)),
+            _ => panic!("expected in-memory CTE"),
+        }
     }
 }

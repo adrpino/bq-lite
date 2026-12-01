@@ -71,7 +71,7 @@ pub(super) fn sort_with_order_keys<T>(
     sort_err.map_or(Ok(()), Err)
 }
 
-fn compare_key_slices(
+pub(super) fn compare_key_slices(
     ka: &[BqValue],
     kb: &[BqValue],
     order_by: &[OrderByExpr],
