@@ -3,13 +3,13 @@ mod merge;
 mod pk;
 
 use crate::ast::{
-    DeleteStmt, Ident, InsertSource, InsertStmt, Statement, TruncateStmt, UpdateStmt,
+    DeleteStmt, Ident, InsertMode, InsertSource, InsertStmt, Statement, TruncateStmt, UpdateStmt,
 };
 use crate::catalog::{Catalog, TableMeta};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowBinding, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
-use crate::executor::query::{eval_from_clause_public, execute_query};
+use crate::executor::query::{eval_from_clause_public, execute_query, try_stream_query_rows};
 use crate::executor::result::QueryResult;
 use crate::storage::StorageEngine;
 use crate::types::coercion::coerce_value;
@@ -58,6 +58,9 @@ fn exec_insert(
 ) -> BqResult<QueryResult> {
     let tref = catalog.resolve_table_name(&stmt.table)?;
     let meta = catalog.get_table(&tref)?.clone();
+    if let Some(res) = try_exec_streaming_insert(stmt, &tref, &meta, catalog, storage, bindings)? {
+        return Ok(res);
+    }
     let outcome = {
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
         let raw_rows: Vec<Vec<BqValue>> = match &stmt.source {
@@ -112,6 +115,65 @@ fn exec_insert(
             build_returning_result_with_actions(&schema, &eval_rows, returning, &actions, &ctx)
         },
     )
+}
+
+fn try_exec_streaming_insert(
+    stmt: &InsertStmt,
+    tref: &crate::catalog::TableRef,
+    meta: &TableMeta,
+    catalog: &Catalog,
+    storage: &mut StorageEngine,
+    bindings: ScriptBindings<'_>,
+) -> BqResult<Option<QueryResult>> {
+    let InsertSource::Query(q) = &stmt.source else {
+        return Ok(None);
+    };
+    if !meta.primary_key.is_empty()
+        || stmt.returning.is_some()
+        || !matches!(stmt.mode, InsertMode::Default)
+    {
+        return Ok(None);
+    }
+    let streamed = {
+        let ctx = ExecContext::with_bindings(catalog, storage, bindings);
+        let mut writer = storage.begin_chunk_writer(chrono::Utc::now());
+        let ok = try_stream_query_rows(q, &ctx, |raw| {
+            let row = finalize_new_row(meta, &stmt.columns, raw, &ctx)?;
+            writer.push_row(row)
+        });
+        match ok {
+            Ok(Some(_)) => {
+                let affected = u64::try_from(writer.row_count()).unwrap_or(u64::MAX);
+                if let Err(err) =
+                    check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), affected, &ctx)
+                {
+                    drop(writer);
+                    Err(err)
+                } else {
+                    writer.finish().map(|snap| Some((affected, snap)))
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                drop(writer);
+                Err(err)
+            }
+        }
+    };
+    let streamed = match streamed {
+        Ok(val) => val,
+        Err(err) => {
+            storage.gc_orphaned_chunks();
+            return Err(err);
+        }
+    };
+    let Some((affected, snap)) = streamed else {
+        return Ok(None);
+    };
+    if !snap.is_empty() {
+        storage.append_snapshot(tref, snap);
+    }
+    Ok(Some(QueryResult::affected(affected)))
 }
 
 fn eval_insert_val(

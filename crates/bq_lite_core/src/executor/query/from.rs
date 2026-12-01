@@ -137,23 +137,26 @@ fn try_scan_single_concrete_table(
     let schema = build_concrete_schema(meta, qual);
     let schema_row =
         EvalRow::from_schema(Arc::clone(&schema), vec![BqValue::Null; schema.cols.len()]);
-    let (row_count, rows_iter) = ctx.storage.iter_rows(&tref);
+    let (row_count, chunks_iter) = ctx.storage.scan_chunks(&tref);
     let mut out = scan_limit.map_or_else(Vec::new, |cap| Vec::with_capacity(cap.min(row_count)));
-    for (row, _) in rows_iter {
-        if scan_limit.is_some_and(|cap| out.len() >= cap) {
-            break;
-        }
-        if let Some(pred) = where_clause {
-            let borrowed = RowRef::Borrowed {
-                schema: &schema,
-                values: row.as_slice(),
-                pseudo_values: &[],
-            };
-            if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
-                continue;
+    'chunks: for chunk_res in chunks_iter {
+        let chunk = chunk_res?;
+        for row in &chunk.rows {
+            if scan_limit.is_some_and(|cap| out.len() >= cap) {
+                break 'chunks;
             }
+            if let Some(pred) = where_clause {
+                let borrowed = RowRef::Borrowed {
+                    schema: &schema,
+                    values: row.as_slice(),
+                    pseudo_values: &[],
+                };
+                if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
+                    continue;
+                }
+            }
+            out.push(EvalRow::from_schema(Arc::clone(&schema), row.clone()));
         }
-        out.push(EvalRow::from_schema(Arc::clone(&schema), row.clone()));
     }
     Ok(Some((out, schema_row)))
 }
@@ -478,7 +481,10 @@ fn eval_table_ref(
     eval_concrete_table(&tref, alias, system_time, ctx)
 }
 
-fn build_concrete_schema(meta: &crate::catalog::TableMeta, qual: &str) -> Arc<RowSchema> {
+pub(super) fn build_concrete_schema(
+    meta: &crate::catalog::TableMeta,
+    qual: &str,
+) -> Arc<RowSchema> {
     let qual_arc: Option<Arc<str>> = Some(Arc::from(qual));
     let cols: Vec<ColMeta> = meta
         .columns
@@ -536,13 +542,21 @@ fn eval_concrete_table(
     let schema = build_concrete_schema(meta, qual);
 
     if meta.kind == TableKind::Table && system_time.is_none() {
-        let (row_count, rows_iter) = ctx.storage.iter_rows(tref);
+        let (row_count, chunks_iter) = ctx.storage.scan_chunks(tref);
         let mut out = Vec::with_capacity(row_count);
-        for (row, ing_ts) in rows_iter {
-            let eval_row =
-                build_concrete_eval_row(meta, Arc::clone(&schema), row.clone(), ing_ts, ctx);
-            if check_row_policies(&eval_row, policies, ctx)? {
-                out.push(eval_row);
+        for chunk_res in chunks_iter {
+            let chunk = chunk_res?;
+            for row in &chunk.rows {
+                let eval_row = build_concrete_eval_row(
+                    meta,
+                    Arc::clone(&schema),
+                    row.clone(),
+                    chunk.ingested_at,
+                    ctx,
+                );
+                if check_row_policies(&eval_row, policies, ctx)? {
+                    out.push(eval_row);
+                }
             }
         }
         return Ok(out);

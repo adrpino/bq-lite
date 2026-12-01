@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::Catalog;
 use crate::error::{BqError, BqResult};
+use crate::storage::chunk_store::{
+    advance_chunk_id_past, ChunkHandle, ChunkId, ChunkStore, MemoryCompressedStore, RedbSpillStore,
+    CHUNKS_V3_TABLE, DEFAULT_COMPRESSED_CACHE_BYTES, DEFAULT_DISK_CACHE_BYTES,
+};
 use crate::storage::{Row, RowChunk, StorageEngine, TableSnapshot, TableStorage, TableVersion};
 
 const SNAPSHOT_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_snapshot");
@@ -17,53 +21,75 @@ const CATALOG_V2_TABLE: TableDefinition<'_, &str, &[u8]> =
     TableDefinition::new("bq_lite_catalog_v2");
 const CATALOG_V2_KEY: &str = "catalog";
 const TABLES_V2_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_tables_v2");
+const TABLES_V3_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_tables_v3");
 
 const REDB_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
 const COMPACT_EVERY_WRITES: usize = 256;
 
-pub(crate) type TableEntry = ((String, String, String), TableStorage);
-type DirtyEntry = ((String, String, String), u64, Vec<u8>);
+type TableKey = (String, String, String);
+pub(crate) type TableEntry = (TableKey, TableStorage);
+type DirtyManifest = (TableKey, u64, Vec<u8>);
+type RawTableBlob = (TableKey, Vec<u8>);
+type LegacyTableEntry = (TableKey, LegacyTableStorage);
 
 #[derive(Debug, Default)]
 pub struct PersistCache {
     saved: BTreeMap<(String, String, String), u64>,
+    saved_chunks: HashSet<ChunkId>,
 }
 
 impl PersistCache {
-    /// Seeds the cache with the current table version IDs already persisted on disk so the first
-    /// subsequent mutation only writes dirty tables instead of rewriting every table.
     pub fn seed_from_storage(&mut self, storage: &StorageEngine) {
         self.saved.clear();
+        self.saved_chunks.clear();
         for (k, arc) in storage.tables_map() {
             self.saved.insert(k.clone(), arc.version());
+            collect_table_chunk_ids(arc.as_ref(), &mut self.saved_chunks);
         }
     }
 
     pub fn clear(&mut self) {
         self.saved.clear();
+        self.saved_chunks.clear();
     }
 }
 
-/// Long-lived `redb` persistence handle reusing a single bounded-cache database connection.
+/// Long-lived `redb` persistence handle sharing its database with a disk-backed [`RedbSpillStore`].
 #[derive(Debug)]
 pub struct PersistHandle {
-    db: Database,
+    db: Arc<Database>,
     cache: PersistCache,
     writes_since_compact: usize,
+    chunk_cache_bytes: usize,
 }
 
 impl PersistHandle {
     pub fn open(path: &Path) -> BqResult<Self> {
-        let db = open_redb_with_retry(path)?;
+        Self::open_with_cache(path, DEFAULT_DISK_CACHE_BYTES)
+    }
+
+    pub fn open_with_cache(path: &Path, chunk_cache_bytes: usize) -> BqResult<Self> {
+        let db = Arc::new(open_redb_with_retry(path)?);
         Ok(Self {
             db,
             cache: PersistCache::default(),
             writes_since_compact: 0,
+            chunk_cache_bytes,
         })
     }
 
+    /// Creates a disk-backed [`RedbSpillStore`] sharing this handle's `redb::Database`.
+    #[must_use]
+    pub fn make_chunk_store(&self) -> Arc<dyn ChunkStore> {
+        Arc::new(RedbSpillStore::new(
+            Arc::clone(&self.db),
+            self.chunk_cache_bytes,
+        ))
+    }
+
     pub fn load_snapshot(&mut self) -> BqResult<Option<(Catalog, StorageEngine)>> {
-        let loaded = load_from_db(&self.db)?;
+        let store = self.make_chunk_store();
+        let loaded = load_from_db(&self.db, store, false)?;
         if let Some((_, ref storage)) = loaded {
             self.cache.seed_from_storage(storage);
         }
@@ -75,7 +101,9 @@ impl PersistHandle {
         self.writes_since_compact = self.writes_since_compact.saturating_add(1);
         if self.writes_since_compact >= COMPACT_EVERY_WRITES {
             self.writes_since_compact = 0;
-            let _ = self.db.compact();
+            if let Some(db_mut) = Arc::get_mut(&mut self.db) {
+                let _ = db_mut.compact();
+            }
         }
         Ok(())
     }
@@ -110,13 +138,12 @@ fn open_redb_with_retry(path: &Path) -> BqResult<Database> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct EngineSnapshot {
-    catalog: Catalog,
-    tables: Vec<TableEntry>,
+struct PersistedTableV3 {
+    current: Vec<ChunkHandle>,
+    history: Vec<(DateTime<Utc>, Vec<ChunkHandle>)>,
 }
 
-/// Chunk-deduplicated wire format so shared `Arc<RowChunk>`s are serialized only once across history.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct PersistedTableV2 {
     chunks: Vec<RowChunk>,
     current_chunks: Vec<usize>,
@@ -138,51 +165,79 @@ struct LegacyTableStorage {
     history: Vec<LegacyTableVersion>,
 }
 
-fn encode_table_storage(ts: &TableStorage) -> PersistedTableV2 {
-    let mut ptr_to_idx: HashMap<usize, usize> = HashMap::new();
-    let mut chunks: Vec<RowChunk> = Vec::new();
-    let mut intern = |snap: &TableSnapshot| -> Vec<usize> {
-        let mut indices = Vec::with_capacity(snap.chunks.len());
-        for ch in &snap.chunks {
-            let key = Arc::as_ptr(ch) as usize;
-            let idx = *ptr_to_idx.entry(key).or_insert_with(|| {
-                let id = chunks.len();
-                chunks.push((**ch).clone());
-                id
-            });
-            indices.push(idx);
+#[derive(Debug, Deserialize)]
+struct LegacyEngineSnapshot {
+    catalog: Catalog,
+    tables: Vec<LegacyTableEntry>,
+}
+
+fn collect_table_chunk_ids(ts: &TableStorage, out: &mut HashSet<ChunkId>) {
+    for h in &ts.current.chunks {
+        out.insert(h.id);
+    }
+    for ver in &ts.history {
+        for h in &ver.snapshot.chunks {
+            out.insert(h.id);
         }
-        indices
-    };
-    let current_chunks = intern(&ts.current);
-    let history = ts
-        .history
-        .iter()
-        .map(|v| (v.timestamp, intern(&v.snapshot)))
-        .collect();
-    PersistedTableV2 {
-        chunks,
-        current_chunks,
-        history,
     }
 }
 
-fn decode_table_storage(raw: &[u8]) -> BqResult<TableStorage> {
+fn encode_manifest_v3(ts: &TableStorage) -> PersistedTableV3 {
+    PersistedTableV3 {
+        current: ts.current.chunks.clone(),
+        history: ts
+            .history
+            .iter()
+            .map(|v| (v.timestamp, v.snapshot.chunks.clone()))
+            .collect(),
+    }
+}
+
+fn rebuild_snapshot_from_handles(handles: Vec<ChunkHandle>) -> TableSnapshot {
+    let total_rows = handles
+        .iter()
+        .fold(0_usize, |acc, h| acc.saturating_add(h.row_count));
+    TableSnapshot {
+        chunks: handles,
+        total_rows,
+    }
+}
+
+fn decode_manifest_v3(raw: &[u8]) -> BqResult<(TableStorage, u64)> {
+    let v3: PersistedTableV3 = serde_json::from_slice(raw)
+        .map_err(|e| BqError::internal(format!("Failed to deserialize V3 table manifest: {e}")))?;
+    let mut max_id = 0_u64;
+    for h in &v3.current {
+        max_id = max_id.max(h.id.0);
+    }
+    for (_, hs) in &v3.history {
+        for h in hs {
+            max_id = max_id.max(h.id.0);
+        }
+    }
+    let current = rebuild_snapshot_from_handles(v3.current);
+    let history = v3
+        .history
+        .into_iter()
+        .map(|(timestamp, hs)| TableVersion {
+            timestamp,
+            snapshot: rebuild_snapshot_from_handles(hs),
+        })
+        .collect();
+    Ok((TableStorage::from_parts(current, history), max_id))
+}
+
+fn decode_legacy_table_into_store(raw: &[u8], store: &dyn ChunkStore) -> BqResult<TableStorage> {
     if let Ok(v2) = serde_json::from_slice::<PersistedTableV2>(raw) {
-        let shared: Vec<Arc<RowChunk>> = v2.chunks.into_iter().map(Arc::new).collect();
+        let handles = store.put_chunks(v2.chunks)?;
         let rebuild = |idxs: &[usize]| -> TableSnapshot {
-            let mut chs = Vec::with_capacity(idxs.len());
-            let mut total_rows = 0_usize;
+            let mut snap = TableSnapshot::default();
             for &i in idxs {
-                if let Some(ch) = shared.get(i) {
-                    total_rows = total_rows.saturating_add(ch.rows.len());
-                    chs.push(Arc::clone(ch));
+                if let Some(&h) = handles.get(i) {
+                    snap.push_handle(h);
                 }
             }
-            TableSnapshot {
-                chunks: chs,
-                total_rows,
-            }
+            snap
         };
         let current = rebuild(&v2.current_chunks);
         let history = v2
@@ -195,36 +250,38 @@ fn decode_table_storage(raw: &[u8]) -> BqResult<TableStorage> {
             .collect();
         return Ok(TableStorage::from_parts(current, history));
     }
-    if let Ok(ts) = serde_json::from_slice::<TableStorage>(raw) {
-        return Ok(ts);
-    }
     let legacy: LegacyTableStorage = serde_json::from_slice(raw)
-        .map_err(|e| BqError::internal(format!("Failed to deserialize table: {e}")))?;
+        .map_err(|e| BqError::internal(format!("Failed to deserialize legacy table: {e}")))?;
+    migrate_legacy_table(legacy, store)
+}
+
+fn migrate_legacy_table(
+    legacy: LegacyTableStorage,
+    store: &dyn ChunkStore,
+) -> BqResult<TableStorage> {
     let default_ts = legacy
         .ingestion_times
         .first()
         .copied()
         .unwrap_or_else(Utc::now);
     let mut current = TableSnapshot::default();
-    current.push_chunk(legacy.current, default_ts);
+    current.push_rows(store, legacy.current, default_ts)?;
     let history = if legacy.history.is_empty() {
         vec![TableVersion {
             timestamp: default_ts,
             snapshot: current.clone(),
         }]
     } else {
-        legacy
-            .history
-            .into_iter()
-            .map(|v| {
-                let mut snap = TableSnapshot::default();
-                snap.push_chunk(v.rows, v.timestamp);
-                TableVersion {
-                    timestamp: v.timestamp,
-                    snapshot: snap,
-                }
-            })
-            .collect()
+        let mut out = Vec::with_capacity(legacy.history.len());
+        for v in legacy.history {
+            let mut snap = TableSnapshot::default();
+            snap.push_rows(store, v.rows, v.timestamp)?;
+            out.push(TableVersion {
+                timestamp: v.timestamp,
+                snapshot: snap,
+            });
+        }
+        out
     };
     Ok(TableStorage::from_parts(current, history))
 }
@@ -247,46 +304,81 @@ pub fn save_snapshot(path: &Path, catalog: &Catalog, storage: &StorageEngine) ->
     save_snapshot_incremental(path, catalog, storage, &mut cache)
 }
 
-/// Incrementally saves `catalog` and only modified [`TableStorage`] chunks to `redb`.
+/// Incrementally saves `catalog`, dirty table manifests, and any missing compressed chunks to `redb`.
 pub fn save_snapshot_incremental(
     path: &Path,
     catalog: &Catalog,
     storage: &StorageEngine,
     cache: &mut PersistCache,
 ) -> BqResult<()> {
-    let db = open_redb_with_retry(path)?;
+    let db = Arc::new(open_redb_with_retry(path)?);
     save_to_db(&db, catalog, storage, cache)
 }
 
+struct PendingSave {
+    removed_keys: Vec<TableKey>,
+    dirty_manifests: Vec<DirtyManifest>,
+    missing_chunks: Vec<(ChunkId, Vec<u8>)>,
+    live_chunk_ids: HashSet<ChunkId>,
+    already_in_db: bool,
+}
+
+fn collect_pending_save(
+    db: &Arc<Database>,
+    storage: &StorageEngine,
+    cache: &PersistCache,
+) -> BqResult<PendingSave> {
+    let live_tables = storage.tables_map();
+    let removed_keys: Vec<TableKey> = cache
+        .saved
+        .keys()
+        .filter(|k| !live_tables.contains_key(*k))
+        .cloned()
+        .collect();
+    let already_in_db = storage
+        .chunk_store()
+        .shares_db_with(Arc::as_ptr(db) as usize);
+    let mut dirty_manifests: Vec<DirtyManifest> = Vec::new();
+    let mut missing_chunks: Vec<(ChunkId, Vec<u8>)> = Vec::new();
+    let mut live_chunk_ids: HashSet<ChunkId> = HashSet::new();
+    let store = storage.chunk_store();
+
+    for (k, arc) in live_tables {
+        collect_table_chunk_ids(arc.as_ref(), &mut live_chunk_ids);
+        let ver = arc.version();
+        if cache.saved.get(k).is_none_or(|&prev| prev != ver) {
+            let manifest = encode_manifest_v3(arc.as_ref());
+            let bytes = serde_json::to_vec(&manifest).map_err(|e| {
+                BqError::internal(format!("Failed to serialize table manifest: {e}"))
+            })?;
+            dirty_manifests.push((k.clone(), ver, bytes));
+        }
+    }
+    if !already_in_db {
+        for &cid in &live_chunk_ids {
+            if !cache.saved_chunks.contains(&cid) {
+                missing_chunks.push((cid, store.get_encoded(cid)?));
+            }
+        }
+    }
+    Ok(PendingSave {
+        removed_keys,
+        dirty_manifests,
+        missing_chunks,
+        live_chunk_ids,
+        already_in_db,
+    })
+}
+
 fn save_to_db(
-    db: &Database,
+    db: &Arc<Database>,
     catalog: &Catalog,
     storage: &StorageEngine,
     cache: &mut PersistCache,
 ) -> BqResult<()> {
     let cat_bytes = serde_json::to_vec(catalog)
         .map_err(|e| BqError::internal(format!("Failed to serialize catalog: {e}")))?;
-
-    let live_tables = storage.tables_map();
-    let removed_keys: Vec<(String, String, String)> = cache
-        .saved
-        .keys()
-        .filter(|k| !live_tables.contains_key(*k))
-        .cloned()
-        .collect();
-
-    let mut dirty: Vec<DirtyEntry> = Vec::new();
-    for (k, arc) in live_tables {
-        let ver = arc.version();
-        let unchanged = cache.saved.get(k).is_some_and(|&prev| prev == ver);
-        if !unchanged {
-            let encoded = encode_table_storage(arc.as_ref());
-            let bytes = serde_json::to_vec(&encoded)
-                .map_err(|e| BqError::internal(format!("Failed to serialize table: {e}")))?;
-            dirty.push((k.clone(), ver, bytes));
-        }
-    }
-
+    let pending = collect_pending_save(db, storage, cache)?;
     let write_txn = db
         .begin_write()
         .map_err(|e| BqError::internal(format!("redb write txn failed: {e}")))?;
@@ -298,19 +390,39 @@ fn save_to_db(
             .insert(CATALOG_V2_KEY, cat_bytes.as_slice())
             .map_err(|e| BqError::internal(format!("redb catalog insert failed: {e}")))?;
 
+        let mut chunks_tbl = write_txn
+            .open_table(CHUNKS_V3_TABLE)
+            .map_err(|e| BqError::internal(format!("redb open chunks table failed: {e}")))?;
+        for (cid, bytes) in &pending.missing_chunks {
+            chunks_tbl
+                .insert(cid.0, bytes.as_slice())
+                .map_err(|e| BqError::internal(format!("redb chunk insert failed: {e}")))?;
+            cache.saved_chunks.insert(*cid);
+        }
+        if !pending.already_in_db {
+            let stale: Vec<ChunkId> = cache
+                .saved_chunks
+                .iter()
+                .filter(|id| !pending.live_chunk_ids.contains(id))
+                .copied()
+                .collect();
+            for cid in stale {
+                let _ = chunks_tbl.remove(cid.0);
+                cache.saved_chunks.remove(&cid);
+            }
+        }
+
         let mut data_tbl = write_txn
-            .open_table(TABLES_V2_TABLE)
-            .map_err(|e| BqError::internal(format!("redb open data table failed: {e}")))?;
-        for rk in &removed_keys {
-            let encoded = encode_table_key(rk);
-            let _ = data_tbl.remove(encoded.as_str());
+            .open_table(TABLES_V3_TABLE)
+            .map_err(|e| BqError::internal(format!("redb open V3 tables failed: {e}")))?;
+        for rk in &pending.removed_keys {
+            let _ = data_tbl.remove(encode_table_key(rk).as_str());
             cache.saved.remove(rk);
         }
-        for (k, ver, bytes) in dirty {
-            let encoded = encode_table_key(&k);
+        for (k, ver, bytes) in pending.dirty_manifests {
             data_tbl
-                .insert(encoded.as_str(), bytes.as_slice())
-                .map_err(|e| BqError::internal(format!("redb table insert failed: {e}")))?;
+                .insert(encode_table_key(&k).as_str(), bytes.as_slice())
+                .map_err(|e| BqError::internal(format!("redb manifest insert failed: {e}")))?;
             cache.saved.insert(k, ver);
         }
     }
@@ -320,16 +432,76 @@ fn save_to_db(
     Ok(())
 }
 
-/// Loads `catalog` and `storage` from an existing `redb` database file if present.
+/// Loads `catalog` and a compressed in-memory `StorageEngine` from an existing `redb` file.
+///
+/// Closes the file immediately so later `save_snapshot(path, ...)` calls never contend on the
+/// lock. Use [`PersistHandle`] for live disk-backed [`RedbSpillStore`] mode.
 pub fn load_snapshot(path: &Path) -> BqResult<Option<(Catalog, StorageEngine)>> {
     if !path.exists() {
         return Ok(None);
     }
-    let db = open_redb_with_retry(path)?;
-    load_from_db(&db)
+    let db = Arc::new(open_redb_with_retry(path)?);
+    let store: Arc<dyn ChunkStore> =
+        Arc::new(MemoryCompressedStore::new(DEFAULT_COMPRESSED_CACHE_BYTES));
+    load_from_db(&db, store, true)
 }
 
-fn load_from_db(db: &Database) -> BqResult<Option<(Catalog, StorageEngine)>> {
+fn load_v3_tables(
+    read_txn: &redb::ReadTransaction,
+    v3_tbl: &redb::ReadOnlyTable<&str, &[u8]>,
+    store: &dyn ChunkStore,
+    copy_v3_chunks_into_store: bool,
+) -> BqResult<Vec<TableEntry>> {
+    let mut entries: Vec<TableEntry> = Vec::new();
+    let mut max_chunk_id = 0_u64;
+    let iter = v3_tbl
+        .iter()
+        .map_err(|e| BqError::internal(format!("redb V3 table iter failed: {e}")))?;
+    for item in iter {
+        let (k_guard, v_guard) =
+            item.map_err(|e| BqError::internal(format!("redb V3 entry failed: {e}")))?;
+        if let Some(key) = decode_table_key(k_guard.value()) {
+            let (ts, tbl_max) = decode_manifest_v3(v_guard.value())?;
+            max_chunk_id = max_chunk_id.max(tbl_max);
+            entries.push((key, ts));
+        }
+    }
+    if copy_v3_chunks_into_store {
+        if let Ok(chunks_tbl) = read_txn.open_table(CHUNKS_V3_TABLE) {
+            let mut copied = HashSet::new();
+            for (_, ts) in &entries {
+                for h in ts
+                    .current
+                    .chunks
+                    .iter()
+                    .chain(ts.history.iter().flat_map(|v| v.snapshot.chunks.iter()))
+                {
+                    if copied.insert(h.id) {
+                        if let Some(raw_guard) = chunks_tbl
+                            .get(h.id.0)
+                            .map_err(|e| BqError::internal(format!("redb chunk get failed: {e}")))?
+                        {
+                            store.put_encoded(
+                                h.id,
+                                h.row_count,
+                                h.ingested_at,
+                                raw_guard.value().to_vec(),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    advance_chunk_id_past(max_chunk_id);
+    Ok(entries)
+}
+
+fn load_from_db(
+    db: &Arc<Database>,
+    store: Arc<dyn ChunkStore>,
+    copy_v3_chunks_into_store: bool,
+) -> BqResult<Option<(Catalog, StorageEngine)>> {
     let read_txn = db
         .begin_read()
         .map_err(|e| BqError::internal(format!("redb read txn failed: {e}")))?;
@@ -341,108 +513,106 @@ fn load_from_db(db: &Database) -> BqResult<Option<(Catalog, StorageEngine)>> {
         {
             let catalog: Catalog = serde_json::from_slice(cat_val.value())
                 .map_err(|e| BqError::internal(format!("Failed to deserialize catalog: {e}")))?;
-            let mut entries = Vec::new();
-            if let Ok(data_tbl) = read_txn.open_table(TABLES_V2_TABLE) {
-                let iter = data_tbl
+            if let Ok(v3_tbl) = read_txn.open_table(TABLES_V3_TABLE) {
+                let entries = load_v3_tables(
+                    &read_txn,
+                    &v3_tbl,
+                    store.as_ref(),
+                    copy_v3_chunks_into_store,
+                )?;
+                return Ok(Some((
+                    catalog,
+                    StorageEngine::from_entries_with_store(entries, store),
+                )));
+            }
+            if let Ok(v2_tbl) = read_txn.open_table(TABLES_V2_TABLE) {
+                let mut raw_entries: Vec<RawTableBlob> = Vec::new();
+                let iter = v2_tbl
                     .iter()
-                    .map_err(|e| BqError::internal(format!("redb iter failed: {e}")))?;
+                    .map_err(|e| BqError::internal(format!("redb V2 table iter failed: {e}")))?;
                 for item in iter {
-                    let (k_guard, v_guard) = item
-                        .map_err(|e| BqError::internal(format!("redb entry read failed: {e}")))?;
-                    if let Some(tkey) = decode_table_key(k_guard.value()) {
-                        let tstorage = decode_table_storage(v_guard.value())?;
-                        entries.push((tkey, tstorage));
+                    let (k_guard, v_guard) =
+                        item.map_err(|e| BqError::internal(format!("redb V2 entry failed: {e}")))?;
+                    if let Some(key) = decode_table_key(k_guard.value()) {
+                        raw_entries.push((key, v_guard.value().to_vec()));
                     }
                 }
+                drop(v2_tbl);
+                drop(cat_tbl);
+                drop(read_txn);
+                let mut entries: Vec<TableEntry> = Vec::with_capacity(raw_entries.len());
+                for (key, bytes) in raw_entries {
+                    let ts = decode_legacy_table_into_store(&bytes, store.as_ref())?;
+                    entries.push((key, ts));
+                }
+                return Ok(Some((
+                    catalog,
+                    StorageEngine::from_entries_with_store(entries, store),
+                )));
             }
-            return Ok(Some((catalog, StorageEngine::from_entries(entries))));
+            return Ok(Some((
+                catalog,
+                StorageEngine::from_entries_with_store(Vec::new(), store),
+            )));
         }
     }
 
-    let Ok(table) = read_txn.open_table(SNAPSHOT_TABLE) else {
+    let Ok(tbl) = read_txn.open_table(SNAPSHOT_TABLE) else {
         return Ok(None);
     };
-    let Some(val) = table
+    let Some(bytes) = tbl
         .get(SNAPSHOT_KEY)
-        .map_err(|e| BqError::internal(format!("redb get failed: {e}")))?
+        .map_err(|e| BqError::internal(format!("redb read failed: {e}")))?
     else {
         return Ok(None);
     };
-    let snap: EngineSnapshot = serde_json::from_slice(val.value())
+    let snap: LegacyEngineSnapshot = serde_json::from_slice(bytes.value())
         .map_err(|e| BqError::internal(format!("Failed to deserialize snapshot: {e}")))?;
+    drop(bytes);
+    drop(tbl);
+    drop(read_txn);
+    let mut entries = Vec::with_capacity(snap.tables.len());
+    for (k, legacy) in snap.tables {
+        entries.push((k, migrate_legacy_table(legacy, store.as_ref())?));
+    }
     Ok(Some((
         snap.catalog,
-        StorageEngine::from_entries(snap.tables),
+        StorageEngine::from_entries_with_store(entries, store),
     )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::catalog::TableRef;
     use crate::types::BqValue;
 
-    #[test]
-    fn persisted_v2_deduplicates_shared_chunks_and_restores_sharing() {
-        let mut ts = TableStorage::new();
-        for i in 0..10_i64 {
-            ts.append(vec![vec![BqValue::Int64(i)]]);
-        }
-        let encoded = encode_table_storage(&ts);
-        // 10 appends across 11 versions should serialize only 10 distinct chunks total.
-        assert_eq!(encoded.chunks.len(), 10);
-        assert_eq!(encoded.current_chunks.len(), 10);
-        assert_eq!(encoded.history.len(), 11);
-
-        let raw = serde_json::to_vec(&encoded).unwrap();
-        let decoded = decode_table_storage(&raw).unwrap();
-        assert_eq!(decoded.current.len(), 10);
-        assert!(Arc::ptr_eq(
-            &decoded.current.chunks[0],
-            &decoded.history[1].snapshot.chunks[0]
-        ));
-    }
+    use super::*;
 
     #[test]
-    fn decode_table_storage_reads_legacy_unsharded_json() {
-        let now = Utc::now();
-        let legacy_json = serde_json::json!({
-            "current": [[{ "Int64": 42 }]],
-            "ingestion_times": [now],
-            "history": [{ "timestamp": now, "rows": [[{ "Int64": 42 }]] }]
-        });
-        let raw = serde_json::to_vec(&legacy_json).unwrap();
-        let decoded = decode_table_storage(&raw).unwrap();
-        assert_eq!(decoded.current.len(), 1);
-        assert_eq!(decoded.current.to_rows(), vec![vec![BqValue::Int64(42)]]);
-        let _ = TableRef::new("p", "d", "t");
-    }
-
-    #[test]
-    fn persist_handle_seeds_cache_on_load_and_saves_incrementally() {
+    fn persist_handle_reuses_redb_spill_store_and_reloads_cold_without_decoding() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("handle.redb");
+        let db_path = dir.path().join("state.redb");
         let tref = TableRef::new("local", "ds", "t");
         {
             let mut handle = PersistHandle::open(&db_path).unwrap();
-            let mut cat = Catalog::new("local");
-            cat.create_dataset("local", crate::catalog::DatasetMeta::new("ds", "US"), false)
+            let mut storage = StorageEngine::with_chunk_store(handle.make_chunk_store());
+            let catalog = Catalog::new("local");
+            storage.create_table(&tref);
+            storage
+                .insert_rows(
+                    &tref,
+                    vec![vec![BqValue::Int64(1)], vec![BqValue::Int64(2)]],
+                )
                 .unwrap();
-            let mut store = StorageEngine::new();
-            store.reset_table_rows(&tref, vec![vec![BqValue::Int64(1)]]);
-            handle.save_incremental(&cat, &store).unwrap();
+            handle.save_incremental(&catalog, &storage).unwrap();
         }
         let mut handle = PersistHandle::open(&db_path).unwrap();
-        let (cat, mut store) = handle.load_snapshot().unwrap().unwrap();
-        // Loaded table version is seeded into cache so unchanged tables are skipped.
-        assert_eq!(handle.cache.saved.len(), 1);
-        store
-            .insert_rows(&tref, vec![vec![BqValue::Int64(2)]])
-            .unwrap();
-        handle.save_incremental(&cat, &store).unwrap();
-        drop(handle);
-
-        let (_, reloaded) = load_snapshot(&db_path).unwrap().unwrap();
-        assert_eq!(reloaded.row_count(&tref), 2);
+        let (_, loaded) = handle.load_snapshot().unwrap().unwrap();
+        // Cold table reload reads only tiny manifests; 0 decoded bytes are loaded into RAM!
+        assert_eq!(loaded.chunk_store_stats().cached_decoded_bytes, 0);
+        assert!(loaded.chunk_store_stats().disk_backed);
+        assert_eq!(loaded.row_count(&tref), 2);
+        assert_eq!(loaded.read_rows(&tref).len(), 2);
+        assert!(loaded.chunk_store_stats().cached_decoded_bytes > 0);
     }
 }

@@ -20,14 +20,14 @@ use super::project::{
 use super::schema::infer_table_factor_schema;
 use super::type_infer::infer_expr_type;
 
-struct UnnestTail<'a> {
-    prefix_from: Vec<TableWithJoins>,
-    unnest_factor: &'a TableFactor,
-    is_left_outer: bool,
-    on_expr: Option<&'a Expr>,
+pub(super) struct UnnestTail<'a> {
+    pub(super) prefix_from: Vec<TableWithJoins>,
+    pub(super) unnest_factor: &'a TableFactor,
+    pub(super) is_left_outer: bool,
+    pub(super) on_expr: Option<&'a Expr>,
 }
 
-fn split_trailing_unnest(from: &[TableWithJoins]) -> Option<UnnestTail<'_>> {
+pub(super) fn split_trailing_unnest(from: &[TableWithJoins]) -> Option<UnnestTail<'_>> {
     match from {
         [only] if !only.joins.is_empty() => {
             let last_join = only.joins.last()?;
@@ -185,7 +185,7 @@ fn stream_unnest_rows(
     Ok(out)
 }
 
-fn resolve_null_unnest<'a>(
+pub(super) fn resolve_null_unnest<'a>(
     cache: &'a mut Option<(Arc<RowSchema>, EvalRow)>,
     factor: &TableFactor,
     lrow: &EvalRow,
@@ -204,14 +204,14 @@ fn resolve_null_unnest<'a>(
         .ok_or_else(|| BqError::internal("Cached null UNNEST row missing"))
 }
 
-struct StreamProjector<'a> {
-    select: &'a Select,
-    proj_names: &'a [Option<Arc<str>>],
-    left_only: &'a [bool],
-    left_schema_ref: &'a Arc<RowSchema>,
-    has_wildcard: bool,
-    cached_schema: Option<Arc<RowSchema>>,
-    doc_cache: Vec<Option<BqValue>>,
+pub(super) struct StreamProjector<'a> {
+    pub(super) select: &'a Select,
+    pub(super) proj_names: &'a [Option<Arc<str>>],
+    pub(super) left_only: &'a [bool],
+    pub(super) left_schema_ref: &'a Arc<RowSchema>,
+    pub(super) has_wildcard: bool,
+    pub(super) cached_schema: Option<Arc<RowSchema>>,
+    pub(super) doc_cache: Vec<Option<BqValue>>,
 }
 
 impl StreamProjector<'_> {
@@ -245,7 +245,7 @@ impl StreamProjector<'_> {
         )
     }
 
-    fn project_pair(
+    pub(super) fn project_pair(
         &mut self,
         lrow: &EvalRow,
         urow: &EvalRow,
@@ -541,7 +541,7 @@ fn is_pure_builtin_scalar(name: &ObjectName) -> bool {
     clippy::wildcard_enum_match_arm,
     reason = "Conservatively cache only provably pure, left-only scalar expressions"
 )]
-fn is_pure_left_only_expr(expr: &Expr, left: &RowSchema, right: &RowSchema) -> bool {
+pub(super) fn is_pure_left_only_expr(expr: &Expr, left: &RowSchema, right: &RowSchema) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Parameter(_) | Expr::PositionalParam(_) => true,
         Expr::Ident(id) => {
