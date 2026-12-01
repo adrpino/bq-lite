@@ -9,13 +9,9 @@ use crate::types::{BqType, BqValue};
 use super::schema::resolve_struct_type_for_name;
 use super::type_infer::infer_expr_type;
 
-pub(in crate::executor) fn project_eval_rows(
-    select: &Select,
-    rows: &[EvalRow],
-    ctx: &ExecContext<'_>,
-) -> BqResult<Vec<EvalRow>> {
+pub(super) fn build_proj_names(select: &Select) -> Vec<Option<Arc<str>>> {
     let mut anon_idx = 0_usize;
-    let proj_names: Vec<Option<Arc<str>>> = select
+    select
         .projection
         .iter()
         .map(|item| match item {
@@ -33,7 +29,15 @@ pub(in crate::executor) fn project_eval_rows(
             }
             SelectItem::Wildcard { .. } => None,
         })
-        .collect();
+        .collect()
+}
+
+pub(in crate::executor) fn project_eval_rows(
+    select: &Select,
+    rows: &[EvalRow],
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<EvalRow>> {
+    let proj_names = build_proj_names(select);
     let has_wildcard_or_star = select.projection.iter().any(|i| match i {
         SelectItem::Wildcard { .. } => true,
         SelectItem::Expr { expr, .. } => matches!(expr.as_ref(), Expr::ExprStar(_)),
@@ -165,7 +169,7 @@ fn project_simple_rows(
     Ok(out)
 }
 
-const fn value_matches_primitive_type(val: &BqValue, ty: &BqType) -> bool {
+pub(super) const fn value_matches_primitive_type(val: &BqValue, ty: &BqType) -> bool {
     matches!(
         (val, ty),
         (BqValue::Null, t) if !matches!(t, BqType::UntypedNull)

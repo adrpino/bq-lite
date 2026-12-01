@@ -216,7 +216,7 @@ fn json_to_bq(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
             .decode(s.as_bytes())
             .map(BqValue::Bytes)
             .map_err(|e| BqError::invalid_argument(format!("Invalid base64 BYTES in NDJSON: {e}"))),
-        (BqType::Json, other) => Ok(BqValue::Json(Box::new(other.clone()))),
+        (BqType::Json, other) => Ok(BqValue::Json(std::sync::Arc::new(other.clone()))),
         (BqType::Array(inner), JsonValue::Array(arr)) => {
             let items = arr
                 .iter()

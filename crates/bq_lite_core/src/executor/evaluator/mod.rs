@@ -455,9 +455,9 @@ pub(super) fn access_struct_field(base: &BqValue, field: &str) -> BqResult<BqVal
             })
             .map(|f| f.value.clone())
             .ok_or_else(|| BqError::query(format!("Field name {field} does not exist in STRUCT"))),
-        BqValue::Json(j) => Ok(j
-            .get(field)
-            .map_or(BqValue::Null, |v| BqValue::Json(Box::new(v.clone())))),
+        BqValue::Json(j) => Ok(j.get(field).map_or(BqValue::Null, |v| {
+            BqValue::Json(std::sync::Arc::new(v.clone()))
+        })),
         other => Err(BqError::query(format!(
             "Cannot access field '{field}' on {}",
             other.infer_type()?

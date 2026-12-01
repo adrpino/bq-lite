@@ -378,7 +378,7 @@ fn cast_to_timestamp(val: BqValue) -> BqResult<BqValue> {
 }
 
 fn cast_to_json(val: &BqValue) -> BqResult<BqValue> {
-    super::json_conv::bq_value_to_json(val, true).map(|j| BqValue::Json(Box::new(j)))
+    super::json_conv::bq_value_to_json(val, true).map(|j| BqValue::Json(std::sync::Arc::new(j)))
 }
 
 #[expect(

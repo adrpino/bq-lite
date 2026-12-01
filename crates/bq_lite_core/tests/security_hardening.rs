@@ -276,7 +276,7 @@ fn js_udf_rejects_sparse_huge_arrays_and_serializes_dates_in_json() {
     let qr = eng.query("SELECT sec.json_dates()").unwrap();
     assert_eq!(
         qr.rows[0][0],
-        BqValue::Json(Box::new(serde_json::json!({
+        BqValue::Json(std::sync::Arc::new(serde_json::json!({
             "ts": "2024-05-19T12:30:45.123Z",
             "bad": null,
             "arr": ["2024-01-01T00:00:00.000Z"]

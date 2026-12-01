@@ -21,6 +21,7 @@ mod set_ops;
 mod sort;
 mod tvf;
 mod type_infer;
+mod unnest_stream;
 mod window;
 mod window_fns;
 mod window_frames;
@@ -253,6 +254,18 @@ fn execute_select_full(
     let has_windows = select_has_windows(select) || order_has_windows;
     validate_select_clauses(select, order_by, has_grouping, has_windows)?;
     let scan_limit = compute_early_scan_limit(select, order_by, limit, offset, ctx)?;
+    if !has_grouping && !has_windows && select.qualify.is_none() && order_by.is_empty() {
+        if let Some((mut projected, schema_row)) =
+            unnest_stream::try_stream_unnest_select(select, scan_limit, ctx)?
+        {
+            if select.distinct {
+                let (deduped_proj, _) = dedup_eval_rows_with_sources(projected, Vec::new())?;
+                projected = deduped_proj;
+            }
+            apply_limit_offset(&mut projected, limit, offset, ctx)?;
+            return build_select_result(select, projected, &schema_row, ctx);
+        }
+    }
     let (mut rows, schema_row, remaining_where) =
         eval_from_clause_with_filter(&select.from, select.where_clause.as_ref(), scan_limit, ctx)?;
     if !remaining_where.is_empty() {

@@ -1,7 +1,9 @@
 use crate::ast::{Expr, FunctionCall, StructFieldExpr};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowRef};
-use crate::executor::scalar::{eval_scalar_builtin, is_scalar_registered};
+use crate::executor::scalar::{
+    eval_json_value_borrowed, eval_scalar_builtin, is_scalar_registered,
+};
 use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::{BqStructFieldValue, BqType, BqValue};
 
@@ -95,6 +97,9 @@ pub(super) fn eval_function_expr(
             ctx,
         );
     }
+    if let Some(res) = try_eval_json_value_borrowed(upper, call, row, ctx) {
+        return apply_safe_prefix(res, call.safe_prefix);
+    }
     let mut args = Vec::with_capacity(call.args.len());
     for (idx, arg) in call.args.iter().enumerate() {
         if is_date_part_arg_pos(upper, idx) {
@@ -115,11 +120,64 @@ pub(super) fn eval_function_expr(
     } else {
         eval_user_scalar_udf(call, &args, ctx)
     };
+    apply_safe_prefix(res, call.safe_prefix)
+}
+
+fn apply_safe_prefix(res: BqResult<BqValue>, safe_prefix: bool) -> BqResult<BqValue> {
     match res {
         Ok(val) => Ok(val),
-        Err(err) if call.safe_prefix && err.is_safe_suppressible() => Ok(BqValue::Null),
+        Err(err) if safe_prefix && err.is_safe_suppressible() => Ok(BqValue::Null),
         Err(err) => Err(err),
     }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only direct Ident and 2-part CompoundIdent column refs can be borrowed zero-copy"
+)]
+fn try_eval_json_value_borrowed(
+    upper: &str,
+    call: &FunctionCall,
+    row: RowRef<'_>,
+    ctx: &ExecContext<'_>,
+) -> Option<BqResult<BqValue>> {
+    if !matches!(upper, "JSON_VALUE" | "JSON_EXTRACT_SCALAR")
+        || !(call.args.len() == 1 || call.args.len() == 2)
+    {
+        return None;
+    }
+    let doc_ref = match &call.args.first()?.expr {
+        Expr::Ident(id) => match row.resolve_ident(&id.value) {
+            Ok(Some(b)) => b.value,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        },
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            let (Some(q), Some(c)) = (parts.first(), parts.get(1)) else {
+                return None;
+            };
+            row.resolve_qualified(&q.value, &c.value)?.value
+        }
+        _ => return None,
+    };
+    let legacy = upper == "JSON_EXTRACT_SCALAR";
+    let Some(path_arg) = call.args.get(1) else {
+        return Some(eval_json_value_borrowed(doc_ref, "$", legacy));
+    };
+    if let Expr::Literal(crate::ast::Literal::String(path)) = &path_arg.expr {
+        return Some(eval_json_value_borrowed(doc_ref, path, legacy));
+    }
+    let path_val = match eval_expr_ref(&path_arg.expr, row, ctx) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if doc_ref.is_null() || path_val.is_null() {
+        return Some(Ok(BqValue::Null));
+    }
+    let BqValue::String(path) = path_val else {
+        return Some(Err(BqError::query("JSONPath must be STRING")));
+    };
+    Some(eval_json_value_borrowed(doc_ref, &path, legacy))
 }
 
 fn eval_short_circuit_fn(

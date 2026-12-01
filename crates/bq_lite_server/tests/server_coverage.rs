@@ -53,7 +53,7 @@ fn wire_json_covers_scalar_types_and_floats() {
         BqValue::Datetime(dt),
         BqValue::Time(t),
         BqValue::Timestamp(ts),
-        BqValue::Json(Box::new(json!({"x": 1}))),
+        BqValue::Json(std::sync::Arc::new(json!({"x": 1}))),
         BqValue::Geography("POINT(0 0)".to_owned()),
         BqValue::Interval(BqInterval::new(1, 2, 3)),
         BqValue::Range(Box::new(BqRange {

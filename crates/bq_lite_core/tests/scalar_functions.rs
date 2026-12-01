@@ -98,7 +98,7 @@ fn json_and_array_functions() {
         vec![
             BqValue::String("ada".to_owned()),
             BqValue::Int64(42),
-            BqValue::Json(Box::new(serde_json::json!(20))),
+            BqValue::Json(std::sync::Arc::new(serde_json::json!(20))),
             BqValue::String("array".to_owned()),
             BqValue::String("3-2-1".to_owned()),
             BqValue::Array(vec![

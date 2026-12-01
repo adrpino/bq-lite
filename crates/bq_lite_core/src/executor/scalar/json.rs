@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde_json::{Map, Value as JsonValue};
 
@@ -53,7 +54,7 @@ pub(super) fn eval_json_fn(name: &str, args: Vec<BqValue>) -> BqResult<Option<Bq
         "JSON_EXTRACT_STRING_ARRAY" => eval_json_array_query(args, true, true).map(Some),
         "JSON_TYPE" => eval_json_type(args).map(Some),
         "JSON_OBJECT" => eval_json_object(args).map(Some),
-        "JSON_ARRAY" => Ok(Some(BqValue::Json(Box::new(JsonValue::Array(
+        "JSON_ARRAY" => Ok(Some(BqValue::Json(Arc::new(JsonValue::Array(
             args.iter().map(bq_to_json).collect(),
         ))))),
         "JSON_FLATTEN" => eval_json_flatten(&args).map(Some),
@@ -152,7 +153,7 @@ fn eval_parse_json(args: &[BqValue]) -> BqResult<BqValue> {
     };
     match first {
         BqValue::Null => Ok(BqValue::Null),
-        BqValue::String(s) => parse_json_first_key_wins(s).map(|v| BqValue::Json(Box::new(v))),
+        BqValue::String(s) => parse_json_first_key_wins(s).map(|v| BqValue::Json(Arc::new(v))),
         _ => Err(BqError::query("PARSE_JSON expects STRING")),
     }
 }
@@ -161,7 +162,7 @@ fn eval_to_json(args: &[BqValue]) -> BqResult<BqValue> {
     let Some(first) = args.first() else {
         return Err(BqError::query("TO_JSON expects 1 or 2 arguments"));
     };
-    Ok(BqValue::Json(Box::new(bq_to_json(first))))
+    Ok(BqValue::Json(Arc::new(bq_to_json(first))))
 }
 
 fn eval_to_json_string(args: &[BqValue]) -> BqResult<BqValue> {
@@ -213,9 +214,32 @@ fn eval_json_query(args: Vec<BqValue>, legacy_brackets: bool) -> BqResult<BqValu
         reason = "Return JSON when input is JSON, STRING otherwise"
     )]
     match doc_v {
-        BqValue::Json(_) => Ok(BqValue::Json(Box::new(target))),
+        BqValue::Json(_) => Ok(BqValue::Json(Arc::new(target))),
         _ => Ok(BqValue::String(target.to_string())),
     }
+}
+
+/// Zero-clone `JSON_VALUE` / `JSON_EXTRACT_SCALAR` evaluator taking a borrowed document value
+/// and `JSONPath` string slice.
+pub(in crate::executor) fn eval_json_value_borrowed(
+    doc_v: &BqValue,
+    path: &str,
+    legacy_brackets: bool,
+) -> BqResult<BqValue> {
+    if doc_v.is_null() {
+        return Ok(BqValue::Null);
+    }
+    if let BqValue::String(raw) = doc_v {
+        let segs = parse_json_path_cached(path, legacy_brackets)?;
+        return Ok(extract_json_scalar_str(raw, &segs)?.map_or(BqValue::Null, BqValue::String));
+    }
+    let Some(doc) = extract_json_input(doc_v)? else {
+        return Ok(BqValue::Null);
+    };
+    let Some(target) = resolve_json_path(doc.as_ref(), path, legacy_brackets)? else {
+        return Ok(BqValue::Null);
+    };
+    Ok(json_scalar_to_string(target).map_or(BqValue::Null, BqValue::String))
 }
 
 fn eval_json_value(args: Vec<BqValue>, legacy_brackets: bool) -> BqResult<BqValue> {
@@ -235,17 +259,7 @@ fn eval_json_value(args: Vec<BqValue>, legacy_brackets: bool) -> BqResult<BqValu
             Err(BqError::query("JSONPath must be STRING"))
         };
     };
-    if let BqValue::String(raw) = doc_v {
-        let segs = parse_json_path_cached(&path, legacy_brackets)?;
-        return Ok(extract_json_scalar_str(&raw, &segs)?.map_or(BqValue::Null, BqValue::String));
-    }
-    let Some(doc) = extract_json_input(&doc_v)? else {
-        return Ok(BqValue::Null);
-    };
-    let Some(target) = resolve_json_path(doc.as_ref(), &path, legacy_brackets)? else {
-        return Ok(BqValue::Null);
-    };
-    Ok(json_scalar_to_string(target).map_or(BqValue::Null, BqValue::String))
+    eval_json_value_borrowed(&doc_v, &path, legacy_brackets)
 }
 
 fn eval_json_array_query(
@@ -275,7 +289,7 @@ fn eval_json_array_query(
             if scalar_only {
                 json_scalar_to_string(el).map_or(BqValue::Null, BqValue::String)
             } else if matches!(doc_v, BqValue::Json(_)) {
-                BqValue::Json(Box::new(el.clone()))
+                BqValue::Json(Arc::new(el.clone()))
             } else {
                 BqValue::String(el.to_string())
             }
@@ -342,7 +356,7 @@ fn eval_json_object(args: Vec<BqValue>) -> BqResult<BqValue> {
         };
         map.entry(key).or_insert_with(|| bq_to_json(&v));
     }
-    Ok(BqValue::Json(Box::new(JsonValue::Object(map))))
+    Ok(BqValue::Json(Arc::new(JsonValue::Object(map))))
 }
 
 fn eval_json_object_arrays(keys_v: BqValue, vals_v: BqValue) -> BqResult<BqValue> {
@@ -381,7 +395,7 @@ fn eval_json_object_arrays(keys_v: BqValue, vals_v: BqValue) -> BqResult<BqValue
         };
         map.entry(key).or_insert_with(|| bq_to_json(&v));
     }
-    Ok(BqValue::Json(Box::new(JsonValue::Object(map))))
+    Ok(BqValue::Json(Arc::new(JsonValue::Object(map))))
 }
 
 fn eval_json_keys(args: &[BqValue]) -> BqResult<BqValue> {
@@ -429,7 +443,7 @@ fn flatten_json_rec(val: &JsonValue, out: &mut Vec<BqValue>) {
                 flatten_json_rec(item, out);
             }
         }
-        other => out.push(BqValue::Json(Box::new(other.clone()))),
+        other => out.push(BqValue::Json(Arc::new(other.clone()))),
     }
 }
 
@@ -468,7 +482,7 @@ fn eval_json_mutate(name: &str, args: Vec<BqValue>) -> BqResult<BqValue> {
             }
         }
     }
-    Ok(BqValue::Json(Box::new(cloned)))
+    Ok(BqValue::Json(Arc::new(cloned)))
 }
 
 #[expect(

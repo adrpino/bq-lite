@@ -149,6 +149,26 @@ impl EvalRow {
     }
 
     #[must_use]
+    pub(super) fn combine_with_schema_owned_right(
+        left: &Self,
+        right: Self,
+        schema: Arc<RowSchema>,
+    ) -> Self {
+        let mut values = Vec::with_capacity(left.values.len() + right.values.len());
+        values.extend_from_slice(&left.values);
+        values.extend(right.values);
+        let pseudo_values = if left.pseudo_values.is_empty() && right.pseudo_values.is_empty() {
+            Vec::new()
+        } else {
+            let mut pv = Vec::with_capacity(left.pseudo_values.len() + right.pseudo_values.len());
+            pv.extend_from_slice(&left.pseudo_values);
+            pv.extend(right.pseudo_values);
+            pv
+        };
+        Self::from_schema_with_pseudo(schema, values, pseudo_values)
+    }
+
+    #[must_use]
     pub(super) fn col_len(&self) -> usize {
         self.values.len()
     }

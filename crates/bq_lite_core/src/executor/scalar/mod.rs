@@ -31,6 +31,7 @@ pub(in crate::executor) use interval::{
     avg_intervals, eval_temporal_interval_arith, extract_interval_part, interval_div_f64,
     interval_div_i64, interval_neg, sum_intervals,
 };
+pub(in crate::executor) use json::eval_json_value_borrowed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarGroup {
