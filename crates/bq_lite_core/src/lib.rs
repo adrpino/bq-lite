@@ -7,6 +7,7 @@ pub mod parser;
 pub mod storage;
 pub mod types;
 
+pub use catalog::ForkMergeStatus;
 pub use error::{BqError, BqErrorKind, BqResult, SourceSpan};
 pub use executor::{Engine, PreparedCtas, QueryColumn, QueryResult};
 pub use types::{

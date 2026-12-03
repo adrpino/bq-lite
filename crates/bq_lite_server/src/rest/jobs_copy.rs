@@ -3,20 +3,23 @@ use std::collections::BTreeMap;
 use bq_lite_core::ast::{CreateTableKind, CreateTableStmt, Statement};
 use bq_lite_core::catalog::{ColumnSchema, TableKind, TableMeta, TableRef};
 use bq_lite_core::parser::parse_script;
-use bq_lite_core::{BqError, BqResult, BqValue, Engine, QueryResult};
+use bq_lite_core::{BqError, BqResult, BqValue, Engine, ForkMergeStatus, QueryResult};
 use chrono::Utc;
 use serde_json::Value as JsonValue;
 
 use crate::state::{JobRecord, JobStatus, ServerState};
 
-/// Executes SQL against `ServerState` without blocking concurrent readers or metadata calls:
+/// Executes SQL against `ServerState` without blocking concurrent readers, metadata calls, or
+/// disjoint DDL/DML/scripts:
 /// - Read-only `SELECT`s and `SELECT`s with `destinationTable` execute lock-free on an O(1) `CoW`
 ///   snapshot, taking the write lock only for the brief destination table commit.
 /// - Single-statement non-temp `CREATE [OR REPLACE] TABLE ... AS SELECT ...` prepares chunks
 ///   lock-free on a read snapshot and commits table metadata atomically under a sub-millisecond
 ///   write lock.
-/// - Other DML/DDL/scripts serialize via `state.write_lock`, run on a `CoW` fork outside
-///   `state.engine.write()`, and swap the fork back under a microsecond write lock.
+/// - Multi-statement scripts, `CREATE VIEW`, and other DML/DDL execute optimistically lock-free on
+///   an O(1) `CoW` fork and commit via 3-way per-object merge under a microsecond write lock,
+///   falling back to a single serialized retry only on a true write-write conflict to the same
+///   object.
 pub(super) async fn execute_query_parallel(
     state: &ServerState,
     sql: String,
@@ -46,24 +49,85 @@ pub(super) async fn execute_query_parallel(
 
     let state_clone = state.clone();
     let start_epoch = state.reset_epoch();
-    let qr = tokio::task::spawn_blocking(move || {
-        let _w = state_clone.write_lock.lock();
-        if state_clone.reset_epoch() != start_epoch {
-            return Err(BqError::internal("Server was reset during job execution"));
-        }
-        let mut fork = state_clone.engine.read().fork_isolated();
-        let qr = run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos)?;
-        if let Some((project_id, query_cfg)) = dest {
-            apply_query_destination(&mut fork, &project_id, &query_cfg, &qr)?;
-        }
-        let mut eng = state_clone.engine.write();
-        *eng = fork;
-        drop(eng);
-        BqResult::Ok(qr)
+    let req = OptimisticExecReq {
+        sql,
+        default_ds,
+        named,
+        pos,
+        dest,
+    };
+    let (qr, mutated) = tokio::task::spawn_blocking(move || {
+        execute_mutating_optimistic(&state_clone, start_epoch, &req)
     })
     .await
     .map_err(|e| BqError::internal(format!("Query worker join error: {e}")))??;
-    Ok((qr, true))
+    Ok((qr, mutated))
+}
+
+struct OptimisticExecReq {
+    sql: String,
+    default_ds: Option<String>,
+    named: BTreeMap<String, BqValue>,
+    pos: Vec<BqValue>,
+    dest: Option<(String, JsonValue)>,
+}
+
+fn execute_mutating_optimistic(
+    state: &ServerState,
+    start_epoch: u64,
+    req: &OptimisticExecReq,
+) -> BqResult<(QueryResult, bool)> {
+    let base = state.engine.read().fork_isolated();
+    let mut fork = base.fork_isolated();
+    let qr = match run_sql_and_dest(&mut fork, req) {
+        Ok(qr) => qr,
+        Err(err) => {
+            drop(fork);
+            drop(base);
+            state.engine.read().storage().gc_orphaned_chunks();
+            return Err(err);
+        }
+    };
+
+    let _w = state.write_lock.lock();
+    if state.reset_epoch() != start_epoch {
+        drop(fork);
+        drop(base);
+        state.engine.read().storage().gc_orphaned_chunks();
+        return Err(BqError::internal("Server was reset during job execution"));
+    }
+    let merge_status = {
+        let mut eng = state.engine.write();
+        eng.try_merge_fork(&base, &fork)
+    };
+    drop(fork);
+    drop(base);
+    match merge_status {
+        ForkMergeStatus::Unchanged => Ok((qr, false)),
+        ForkMergeStatus::Merged => {
+            state.engine.read().storage().gc_orphaned_chunks();
+            Ok((qr, true))
+        }
+        ForkMergeStatus::Conflict => {
+            // Rare true write-write conflict on the exact same object: re-execute once serially
+            // while holding `state.write_lock` to preserve strict serializability.
+            let mut retry_fork = state.engine.read().fork_isolated();
+            let retry_qr = run_sql_and_dest(&mut retry_fork, req)?;
+            let mut eng = state.engine.write();
+            *eng = retry_fork;
+            drop(eng);
+            state.engine.read().storage().gc_orphaned_chunks();
+            Ok((retry_qr, true))
+        }
+    }
+}
+
+fn run_sql_and_dest(fork: &mut Engine, req: &OptimisticExecReq) -> BqResult<QueryResult> {
+    let qr = run_sql_on_fork(fork, &req.sql, req.default_ds.clone(), &req.named, &req.pos)?;
+    if let Some((ref project_id, ref query_cfg)) = req.dest {
+        apply_query_destination(fork, project_id, query_cfg, &qr)?;
+    }
+    Ok(qr)
 }
 
 async fn execute_single_query_lock_free(

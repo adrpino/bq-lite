@@ -5,7 +5,7 @@ use crate::ast::{
     Expr, Ident, InTarget, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
     TableWithJoins,
 };
-use crate::catalog::{Catalog, DatasetMeta, JobInfoProvider, TableMeta, TableRef};
+use crate::catalog::{Catalog, DatasetMeta, ForkMergeStatus, JobInfoProvider, TableMeta, TableRef};
 use crate::error::{BqError, BqResult};
 use crate::parser::{parse_expr, parse_query, parse_script, parse_statement};
 use crate::storage::{Row, StorageEngine};
@@ -127,6 +127,29 @@ impl Engine {
     #[must_use]
     pub fn fork_isolated(&self) -> Self {
         self.clone()
+    }
+
+    /// Atomically merges `fork` (which diverged from `base`) onto `self` at per-object
+    /// granularity. Returns [`ForkMergeStatus::Unchanged`] if `fork` made no catalog or storage
+    /// changes, [`ForkMergeStatus::Merged`] if changes merged cleanly, or
+    /// [`ForkMergeStatus::Conflict`] if a concurrent writer modified one of the same objects.
+    pub fn try_merge_fork(&mut self, base: &Self, fork: &Self) -> ForkMergeStatus {
+        let Some((merged_cat, cat_changed)) =
+            self.catalog.try_merge_fork(&base.catalog, &fork.catalog)
+        else {
+            return ForkMergeStatus::Conflict;
+        };
+        let Some((merged_storage, storage_changed)) =
+            self.storage.try_merge_fork(&base.storage, &fork.storage)
+        else {
+            return ForkMergeStatus::Conflict;
+        };
+        if !cat_changed && !storage_changed {
+            return ForkMergeStatus::Unchanged;
+        }
+        self.catalog = merged_cat;
+        self.storage = merged_storage;
+        ForkMergeStatus::Merged
     }
 
     #[cfg(feature = "persistence")]

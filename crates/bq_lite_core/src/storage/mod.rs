@@ -189,6 +189,45 @@ impl StorageEngine {
         self.store.retain_chunks(&live);
     }
 
+    /// Atomically computes a 3-way per-table merge of `fork` (which diverged from `base`) onto
+    /// `self`. Returns `Some((merged, changed))` or `None` if both `self` and `fork` mutated the
+    /// same table storage key.
+    #[must_use]
+    pub fn try_merge_fork(&self, base: &Self, fork: &Self) -> Option<(Self, bool)> {
+        let mut next = self.clone();
+        let mut changed = false;
+        let all_keys: std::collections::BTreeSet<&(String, String, String)> =
+            base.tables.keys().chain(fork.tables.keys()).collect();
+        for key in all_keys {
+            let bv = base.tables.get(key);
+            let fv = fork.tables.get(key);
+            let same_bf = match (bv, fv) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, Some(_)) | (Some(_), None) => false,
+            };
+            if same_bf {
+                continue;
+            }
+            let cv = next.tables.get(key);
+            let same_cb = match (cv, bv) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, Some(_)) | (Some(_), None) => false,
+            };
+            if !same_cb {
+                return None;
+            }
+            changed = true;
+            if let Some(new_ts) = fv {
+                next.tables.insert(key.clone(), Arc::clone(new_ts));
+            } else {
+                next.tables.remove(key);
+            }
+        }
+        Some((next, changed))
+    }
+
     fn enforce_global_history_budget(&mut self) {
         let mut total_extra = 0_usize;
         for ts in self.tables.values() {

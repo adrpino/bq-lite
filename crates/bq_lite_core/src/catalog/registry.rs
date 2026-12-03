@@ -45,9 +45,9 @@ impl TableRef {
 pub struct Catalog {
     default_project: String,
     default_dataset: Option<String>,
-    projects: BTreeMap<String, Arc<ProjectMeta>>,
+    pub(super) projects: BTreeMap<String, Arc<ProjectMeta>>,
     #[serde(default)]
-    constants: BTreeMap<String, crate::types::BqValue>,
+    pub(super) constants: BTreeMap<String, crate::types::BqValue>,
 }
 
 impl Default for Catalog {
