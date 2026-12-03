@@ -36,7 +36,7 @@ pub(super) fn try_stream_distinct_select(
         return Ok(None);
     }
     validate_unique_from_aliases(&select.from)?;
-    let Some((source, schema)) = StreamedFrom::resolve(&select.from, ctx)? else {
+    let Some((source, schema)) = StreamedFrom::resolve_for_select(select, ctx)? else {
         return Ok(None);
     };
     let schema_row =
@@ -148,7 +148,7 @@ pub(super) fn try_stream_grouped_select(
         return Ok(None);
     };
     validate_unique_from_aliases(&select.from)?;
-    let Some((source, schema)) = StreamedFrom::resolve(&select.from, ctx)? else {
+    let Some((source, schema)) = StreamedFrom::resolve_for_select(select, ctx)? else {
         return Ok(None);
     };
     let schema_row =

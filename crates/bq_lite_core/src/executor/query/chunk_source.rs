@@ -1,17 +1,24 @@
 use std::sync::Arc;
 
-use crate::ast::{Expr, TableFactor, TableWithJoins};
+use crate::ast::{Expr, Select, SetExpr, TableFactor, TableWithJoins};
 use crate::catalog::{TableKind, TableRef};
 use crate::error::BqResult;
 use crate::executor::context::{ColMeta, CteData, EvalRow, ExecContext, RowRef, RowSchema};
 use crate::storage::{Row, StorageEngine};
 
 use super::cross_stream::{is_correlated_array_for_schema, split_trailing_cross};
+use super::exec_util::expect_bool_predicate;
 use super::from::{build_concrete_schema, eval_table_factor};
 use super::join_stream::{plan_join_stream, JoinStreamPlan};
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
 use super::sort::eval_limit_offset_bounds;
 use super::stream_sink::{plan_streamable_query, StreamQueryPlan};
+use super::unnest_independence::{unnest_is_independent_of_left, unnest_tail_prefers_hash_join};
+use super::unnest_stream::{resolve_null_unnest, split_trailing_unnest, UnnestTail};
+use super::window_dedup::{plan_window_dedup, WindowDedupPlan};
+use super::window_dedup_match::{
+    match_derived_rn_eq_one, match_qualify_row_number_eq_one, outer_is_pure_count_star,
+};
 
 pub(super) struct StreamBounds {
     skip: usize,
@@ -173,10 +180,91 @@ pub(super) enum StreamedFrom<'a, 'ctx> {
         left_schema: Arc<RowSchema>,
         right_rows: Vec<EvalRow>,
     },
+    CorrelatedUnnest {
+        source: ChunkSource,
+        left_schema: Arc<RowSchema>,
+        tail: UnnestTail<'a>,
+    },
     JoinChain(JoinStreamPlan<'a>),
+    WindowDedup {
+        plan: Box<WindowDedupPlan<'a, 'ctx>>,
+        schema: Arc<RowSchema>,
+    },
+}
+
+fn derived_schema(
+    columns: &[crate::executor::result::QueryColumn],
+    alias: Option<&crate::ast::Ident>,
+) -> Arc<RowSchema> {
+    let qual: Option<Arc<str>> = alias.map(|a| Arc::from(a.value.as_str()));
+    let metas: Vec<ColMeta> = columns
+        .iter()
+        .map(|c| ColMeta {
+            qualifier: qual.clone(),
+            name: Arc::from(c.name.as_str()),
+            ty: c.ty.clone(),
+            is_range_var: false,
+        })
+        .collect();
+    RowSchema::from_cols(metas)
 }
 
 impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
+    /// Resolves `select.from`, additionally recognizing derived subqueries that filter a single
+    /// `ROW_NUMBER() OVER (...) = 1` via outer `WHERE` or inner `QUALIFY`.
+    pub(super) fn resolve_for_select(
+        select: &'a Select,
+        ctx: &ExecContext<'ctx>,
+    ) -> BqResult<Option<(Self, Arc<RowSchema>)>> {
+        if let Some(m) = match_derived_rn_eq_one(&select.from, select.where_clause.as_ref()) {
+            let count_only = m.only_rn_pred && outer_is_pure_count_star(select);
+            if let Some(plan) =
+                plan_window_dedup(m.inner_select, m.dedup, Some(m.rn_alias), count_only, ctx)?
+            {
+                let schema = derived_schema(plan.columns(), m.alias);
+                return Ok(Some((
+                    Self::WindowDedup {
+                        plan: Box::new(plan),
+                        schema: Arc::clone(&schema),
+                    },
+                    schema,
+                )));
+            }
+        }
+        if let [only] = select.from.as_slice() {
+            if only.joins.is_empty() {
+                if let TableFactor::Derived { query, alias } = &only.relation {
+                    if query.with.is_none()
+                        && query.order_by.is_empty()
+                        && query.limit.is_none()
+                        && query.offset.is_none()
+                        && query.pipe_ops.is_empty()
+                    {
+                        if let SetExpr::Select(inner_sel) = &query.body {
+                            if let Some(dedup) = match_qualify_row_number_eq_one(inner_sel) {
+                                let count_only = select.where_clause.is_none()
+                                    && outer_is_pure_count_star(select);
+                                if let Some(plan) =
+                                    plan_window_dedup(inner_sel, dedup, None, count_only, ctx)?
+                                {
+                                    let schema = derived_schema(plan.columns(), alias.as_ref());
+                                    return Ok(Some((
+                                        Self::WindowDedup {
+                                            plan: Box::new(plan),
+                                            schema: Arc::clone(&schema),
+                                        },
+                                        schema,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self::resolve(&select.from, ctx)
+    }
+
     pub(super) fn resolve(
         from: &'a [TableWithJoins],
         ctx: &ExecContext<'ctx>,
@@ -194,19 +282,7 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                 }
                 if let TableFactor::Derived { query, alias, .. } = &only.relation {
                     if let Some(plan) = plan_streamable_query(query, ctx)? {
-                        let qual: Option<Arc<str>> =
-                            alias.as_ref().map(|a| Arc::from(a.value.as_str()));
-                        let metas: Vec<ColMeta> = plan
-                            .columns()
-                            .iter()
-                            .map(|c| ColMeta {
-                                qualifier: qual.clone(),
-                                name: Arc::from(c.name.as_str()),
-                                ty: c.ty.clone(),
-                                is_range_var: false,
-                            })
-                            .collect();
-                        let schema = RowSchema::from_cols(metas);
+                        let schema = derived_schema(plan.columns(), alias.as_ref());
                         return Ok(Some((
                             Self::Derived {
                                 plan: Box::new(plan),
@@ -223,6 +299,10 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
         if let Some(plan) = plan_join_stream(from, ctx)? {
             let schema = Arc::clone(plan.out_schema());
             return Ok(Some((Self::JoinChain(plan), schema)));
+        }
+
+        if let Some(res) = Self::resolve_trailing_unnest(from, ctx)? {
+            return Ok(Some(res));
         }
 
         let Some(tail) = split_trailing_cross(from) else {
@@ -251,6 +331,64 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                 source,
                 left_schema,
                 right_rows,
+            },
+            combined,
+        )))
+    }
+
+    fn resolve_trailing_unnest(
+        from: &'a [TableWithJoins],
+        ctx: &ExecContext<'ctx>,
+    ) -> BqResult<Option<(Self, Arc<RowSchema>)>> {
+        let Some(tail) = split_trailing_unnest(from) else {
+            return Ok(None);
+        };
+        let [only_prefix] = tail.prefix_from.as_slice() else {
+            return Ok(None);
+        };
+        if !only_prefix.joins.is_empty() {
+            return Ok(None);
+        }
+        let Some((source, left_schema)) = resolve_chunk_source(&only_prefix.relation, ctx)? else {
+            return Ok(None);
+        };
+        let TableFactor::Unnest { expr, .. } = tail.unnest_factor else {
+            return Ok(None);
+        };
+        if !tail.is_left_outer
+            && tail.on_expr.is_none()
+            && unnest_is_independent_of_left(expr, &left_schema)
+        {
+            let right_rows = eval_table_factor(tail.unnest_factor, None, ctx)?;
+            let right_schema = right_rows.first().map(null_out_eval_row).map_or_else(
+                || infer_table_factor_schema(tail.unnest_factor, None, ctx),
+                Ok,
+            )?;
+            let combined = RowSchema::concat(&left_schema, &right_schema.schema);
+            return Ok(Some((
+                Self::Cross {
+                    source,
+                    left_schema,
+                    right_rows,
+                },
+                combined,
+            )));
+        }
+        let left_schema_row = EvalRow::from_schema(
+            Arc::clone(&left_schema),
+            vec![crate::types::BqValue::Null; left_schema.cols.len()],
+        );
+        let right_schema =
+            infer_table_factor_schema(tail.unnest_factor, Some(&left_schema_row), ctx)?;
+        if unnest_tail_prefers_hash_join(&tail, &left_schema_row, &right_schema) {
+            return Ok(None);
+        }
+        let combined = RowSchema::concat(&left_schema, &right_schema.schema);
+        Ok(Some((
+            Self::CorrelatedUnnest {
+                source,
+                left_schema,
+                tail,
             },
             combined,
         )))
@@ -308,6 +446,11 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                     Ok(true)
                 })
             }
+            Self::CorrelatedUnnest {
+                source,
+                left_schema,
+                tail,
+            } => for_each_correlated_unnest(&source, left_schema, &tail, ctx, &mut f),
             Self::JoinChain(plan) => plan.for_each_row(ctx, |row| {
                 f(RowRef::Borrowed {
                     schema: &row.schema,
@@ -315,6 +458,71 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                     pseudo_values: row.pseudo_values.as_slice(),
                 })
             }),
+            Self::WindowDedup { plan, schema } => {
+                let mut stopped = false;
+                plan.execute(ctx, |row_vals| {
+                    if stopped {
+                        return Ok(());
+                    }
+                    let keep = f(RowRef::Borrowed {
+                        schema: &schema,
+                        values: row_vals.as_slice(),
+                        pseudo_values: &[],
+                    })?;
+                    if !keep {
+                        stopped = true;
+                    }
+                    Ok(())
+                })
+            }
         }
     }
+}
+
+fn for_each_correlated_unnest(
+    source: &ChunkSource,
+    left_schema: Arc<RowSchema>,
+    tail: &UnnestTail<'_>,
+    ctx: &ExecContext<'_>,
+    f: &mut impl FnMut(RowRef<'_>) -> BqResult<bool>,
+) -> BqResult<()> {
+    let mut lrow = EvalRow::from_schema(left_schema, Vec::new());
+    let mut null_right: Option<(Arc<RowSchema>, EvalRow)> = None;
+    source.for_each_row(ctx.storage, |raw_row| {
+        lrow.values.clone_from(raw_row);
+        let urows = eval_table_factor(tail.unnest_factor, Some(&lrow), ctx)?;
+        let mut matched = false;
+        for urow in &urows {
+            if let Some(on_e) = tail.on_expr {
+                let val = crate::executor::evaluator::eval_expr_ref(
+                    on_e,
+                    RowRef::Joined {
+                        left: &lrow,
+                        right: urow,
+                    },
+                    ctx,
+                )?;
+                if !expect_bool_predicate(&val, "JOIN ON")? {
+                    continue;
+                }
+            }
+            matched = true;
+            if !f(RowRef::Joined {
+                left: &lrow,
+                right: urow,
+            })? {
+                return Ok(false);
+            }
+        }
+        if !matched && tail.is_left_outer {
+            let nr = resolve_null_unnest(&mut null_right, tail.unnest_factor, &lrow, ctx)?;
+            if !f(RowRef::Joined {
+                left: &lrow,
+                right: nr,
+            })? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }

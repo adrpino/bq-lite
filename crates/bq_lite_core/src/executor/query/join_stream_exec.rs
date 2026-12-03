@@ -14,12 +14,12 @@ use super::join_stream::{plan_join_stream, JoinStreamPlan};
 use super::project::{has_untyped_null, project_eval_rows};
 use super::schema::infer_select_columns;
 
-enum FastProjSlot<'a> {
+pub(super) enum FastProjSlot<'a> {
     Col(usize),
     Expr(&'a Expr),
 }
 
-fn compile_fast_projection<'a>(
+pub(super) fn compile_fast_projection<'a>(
     select: &'a Select,
     schema: &RowSchema,
 ) -> Option<Vec<FastProjSlot<'a>>> {

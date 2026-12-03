@@ -2,22 +2,25 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::ast::{BinaryOp, Expr, Literal, Select, SelectItem, WindowSpec};
+use crate::ast::{Expr, Literal, Select, SelectItem, WindowSpec};
 use crate::error::BqResult;
-use crate::executor::context::{EvalRow, ExecContext, RowRef, RowSchema};
+use crate::executor::context::{ColMeta, EvalRow, ExecContext, RowRef, RowSchema};
 use crate::executor::evaluator::{eval_expr_ref, values_distinct_eq};
 use crate::executor::result::QueryColumn;
 use crate::storage::Row;
 use crate::types::BqValue;
 
-use super::agg::select_uses_grouping;
-use super::chunk_source::{resolve_chunk_source, ChunkSource};
+use super::chunk_source::StreamedFrom;
 use super::exec_util::{expect_bool_predicate, hash_value_slice};
 use super::from_unnest::validate_unique_from_aliases;
+use super::join_stream_exec::{compile_fast_projection, FastProjSlot};
 use super::project::{has_untyped_null, project_eval_rows};
 use super::schema::infer_select_columns;
 use super::sort::compare_key_slices;
-use super::window::expr_has_window;
+use super::window_dedup_match::inner_proj_is_infallible;
+pub(super) use super::window_dedup_match::{
+    expr_idents_in_schema, match_derived_rn_eq_one, match_qualify_row_number_eq_one, DedupSpec,
+};
 
 struct WinnerSlot {
     pkeys: Vec<BqValue>,
@@ -25,254 +28,239 @@ struct WinnerSlot {
     row: Row,
 }
 
-/// Extracts the [`WindowSpec`] when `select.qualify` is strictly
-/// `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) = 1` (or `1 = ROW_NUMBER() ...`),
-/// and the rest of the `SELECT` has no other window functions, grouping, or `DISTINCT`.
-pub(super) fn match_qualify_row_number_eq_one(select: &Select) -> Option<&WindowSpec> {
-    if select.distinct
-        || select.as_kind.is_some()
-        || select.from.len() != 1
-        || select_uses_grouping(select)
-    {
-        return None;
-    }
-    let only_from = select.from.first()?;
-    if !only_from.joins.is_empty() {
-        return None;
-    }
-    let proj_has_win = select.projection.iter().any(|item| match item {
-        SelectItem::Expr { expr, .. } => {
-            matches!(expr.as_ref(), Expr::ExprStar(_)) || expr_has_window(expr)
-        }
-        SelectItem::Wildcard { replace, .. } => replace.iter().any(|r| expr_has_window(&r.expr)),
-    });
-    if proj_has_win {
-        return None;
-    }
-    let qualify = select.qualify.as_ref()?;
-    let unwrapped = unwrap_grouped(qualify);
-    let Expr::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    } = unwrapped
-    else {
-        return None;
-    };
-    let fn_expr = if is_int_one(right) {
-        unwrap_grouped(left)
-    } else if is_int_one(left) {
-        unwrap_grouped(right)
-    } else {
-        return None;
-    };
-    let Expr::Function(fc) = fn_expr else {
-        return None;
-    };
-    let is_row_number = fc.name.normalized_parts().len() == 1
-        && fc
-            .name
-            .normalized_parts()
-            .first()
-            .is_some_and(|n| n.eq_ignore_ascii_case("ROW_NUMBER"));
-    if !is_row_number || !fc.args.is_empty() || fc.distinct || fc.safe_prefix {
-        return None;
-    }
-    let spec = fc.over.as_ref()?;
-    if spec.window_name.is_some() || spec.frame.is_some() {
-        return None;
-    }
-    Some(spec)
+pub(super) struct WindowDedupPlan<'a, 'ctx> {
+    select: &'a Select,
+    projected_select: Select,
+    spec: &'a WindowSpec,
+    rn_col_idx: Option<usize>,
+    source: StreamedFrom<'a, 'ctx>,
+    schema: Arc<RowSchema>,
+    columns: Vec<QueryColumn>,
+    count_only: bool,
 }
 
-fn unwrap_grouped(mut expr: &Expr) -> &Expr {
-    while let Expr::Grouped(inner) = expr {
-        expr = inner;
+impl WindowDedupPlan<'_, '_> {
+    pub(super) fn columns(&self) -> &[QueryColumn] {
+        &self.columns
     }
-    expr
-}
 
-fn is_int_one(expr: &Expr) -> bool {
-    matches!(unwrap_grouped(expr), Expr::Literal(Literal::Int(1)))
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Only simple expressions whose identifiers exist directly in the source schema qualify"
-)]
-pub(super) fn expr_idents_in_schema(expr: &Expr, schema: &RowSchema) -> bool {
-    match expr {
-        Expr::Literal(_) | Expr::Parameter(_) | Expr::PositionalParam(_) | Expr::SystemVar(_) => {
-            true
-        }
-        Expr::Ident(id) => matches!(schema.lookup_ident_slot(&id.value), Ok(Some(_))),
-        Expr::CompoundIdent(parts) => match parts.as_slice() {
-            [q, c] => schema.lookup_qualified_slot(&q.value, &c.value).is_some(),
-            _ => false,
-        },
-        Expr::Grouped(inner)
-        | Expr::Unary { expr: inner, .. }
-        | Expr::Is { expr: inner, .. }
-        | Expr::FieldAccess { expr: inner, .. } => expr_idents_in_schema(inner, schema),
-        Expr::Cast {
-            expr: inner,
-            format,
-            time_zone,
-            ..
-        } => {
-            expr_idents_in_schema(inner, schema)
-                && format
-                    .as_deref()
-                    .is_none_or(|f| expr_idents_in_schema(f, schema))
-                && time_zone
-                    .as_deref()
-                    .is_none_or(|tz| expr_idents_in_schema(tz, schema))
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_idents_in_schema(left, schema) && expr_idents_in_schema(right, schema)
-        }
-        Expr::Function(fc) => {
-            fc.over.is_none()
-                && fc
-                    .args
-                    .iter()
-                    .all(|a| expr_idents_in_schema(&a.expr, schema))
-        }
-        _ => expr_idents_in_schema_compound(expr, schema),
-    }
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Only compound scalar expressions whose identifiers exist directly in schema qualify"
-)]
-fn expr_idents_in_schema_compound(expr: &Expr, schema: &RowSchema) -> bool {
-    match expr {
-        Expr::StructLiteral { fields, .. } => fields
-            .iter()
-            .all(|f| expr_idents_in_schema(&f.expr, schema)),
-        Expr::ArrayLiteral { elements, .. } => {
-            elements.iter().all(|e| expr_idents_in_schema(e, schema))
-        }
-        Expr::Subscript {
-            expr: inner, index, ..
-        } => expr_idents_in_schema(inner, schema) && expr_idents_in_schema(index, schema),
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            expr_idents_in_schema(inner, schema)
-                && expr_idents_in_schema(low, schema)
-                && expr_idents_in_schema(high, schema)
-        }
-        Expr::Like {
-            expr: inner,
-            pattern,
-            ..
-        } => expr_idents_in_schema(inner, schema) && expr_idents_in_schema(pattern, schema),
-        Expr::Case {
-            operand,
-            whens,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_none_or(|o| expr_idents_in_schema(o, schema))
-                && whens.iter().all(|w| {
-                    expr_idents_in_schema(&w.condition, schema)
-                        && expr_idents_in_schema(&w.result, schema)
-                })
-                && else_result
-                    .as_deref()
-                    .is_none_or(|e| expr_idents_in_schema(e, schema))
-        }
-        Expr::Extract {
-            expr: inner,
-            time_zone,
-            ..
-        } => {
-            expr_idents_in_schema(inner, schema)
-                && time_zone
-                    .as_deref()
-                    .is_none_or(|tz| expr_idents_in_schema(tz, schema))
-        }
-        Expr::In {
-            expr: inner,
-            target,
-            ..
-        } => {
-            expr_idents_in_schema(inner, schema)
-                && match target {
-                    crate::ast::InTarget::List(items) => {
-                        items.iter().all(|i| expr_idents_in_schema(i, schema))
-                    }
-                    crate::ast::InTarget::Unnest(u) => expr_idents_in_schema(u, schema),
-                    crate::ast::InTarget::Subquery(_) => false,
+    pub(super) fn execute(
+        self,
+        ctx: &ExecContext<'_>,
+        mut emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
+    ) -> BqResult<()> {
+        let winners =
+            collect_partition_winners(self.select, self.spec, self.source, self.count_only, ctx)?;
+        if self.count_only {
+            let mut template = vec![BqValue::Null; self.columns.len()];
+            if let Some(rn_idx) = self.rn_col_idx {
+                if let Some(slot) = template.get_mut(rn_idx) {
+                    *slot = BqValue::Int64(1);
                 }
+            }
+            for _ in 0..winners.len() {
+                emit(template.clone())?;
+            }
+            return Ok(());
         }
-        _ => false,
+        emit_dedup_winners(
+            &self.projected_select,
+            winners,
+            &self.schema,
+            ctx,
+            &mut emit,
+        )
     }
 }
 
-/// Streams a single concrete table or chunked CTE through a `QUALIFY ROW_NUMBER() = 1`
-/// deduplicator, retaining at most one winning row per partition key in RAM and streaming the
-/// projected winners directly to `emit`.
-pub(super) fn try_stream_qualify_dedup(
-    select: &Select,
-    ctx: &ExecContext<'_>,
-    mut emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
-) -> BqResult<Option<Vec<QueryColumn>>> {
-    let Some(spec) = match_qualify_row_number_eq_one(select) else {
-        return Ok(None);
-    };
+/// Plans a streaming `ROW_NUMBER() = 1` deduplicator over any [`StreamedFrom`] source.
+pub(super) fn plan_window_dedup<'a, 'ctx>(
+    select: &'a Select,
+    dedup: DedupSpec<'a>,
+    rn_alias: Option<&str>,
+    count_only: bool,
+    ctx: &ExecContext<'ctx>,
+) -> BqResult<Option<WindowDedupPlan<'a, 'ctx>>> {
     validate_unique_from_aliases(&select.from)?;
-    let Some(only_from) = select.from.first() else {
+    let Some((source, schema)) = StreamedFrom::resolve(&select.from, ctx)? else {
         return Ok(None);
     };
-    let Some((source, schema)) = resolve_chunk_source(&only_from.relation, ctx)? else {
+    if !schema.pseudo_cols.is_empty() {
         return Ok(None);
-    };
-    let keys_in_src = spec
+    }
+    let keys_in_src = dedup
+        .spec
         .partition_by
         .iter()
         .all(|e| expr_idents_in_schema(e, &schema))
-        && spec
+        && dedup
+            .spec
             .order_by
             .iter()
             .all(|o| expr_idents_in_schema(&o.expr, &schema));
     if !keys_in_src {
         return Ok(None);
     }
+    if let Some(alias) = rn_alias {
+        if schema
+            .cols
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(alias))
+        {
+            return Ok(None);
+        }
+    }
+
+    let projected_select = build_projected_select(select, dedup.rn_proj_idx);
     let schema_row =
         EvalRow::from_schema(Arc::clone(&schema), vec![BqValue::Null; schema.cols.len()]);
-    let columns = infer_select_columns(select, &schema_row, ctx);
+    let columns = infer_select_columns(&projected_select, &schema_row, ctx);
     if columns.is_empty() || columns.iter().any(|c| has_untyped_null(&c.ty)) {
         return Ok(None);
     }
+    let rn_col_idx = if let Some(alias) = rn_alias {
+        let mut found_idx = None;
+        for (i, c) in columns.iter().enumerate() {
+            if c.name.eq_ignore_ascii_case(alias) {
+                if found_idx.is_some() {
+                    return Ok(None);
+                }
+                found_idx = Some(i);
+            }
+        }
+        let Some(idx) = found_idx else {
+            return Ok(None);
+        };
+        Some(idx)
+    } else {
+        None
+    };
+    let effective_count_only = count_only && inner_proj_is_infallible(select, dedup.rn_proj_idx);
+    Ok(Some(WindowDedupPlan {
+        select,
+        projected_select,
+        spec: dedup.spec,
+        rn_col_idx,
+        source,
+        schema,
+        columns,
+        count_only: effective_count_only,
+    }))
+}
 
-    let winners = collect_partition_winners(select, spec, &source, &schema, ctx)?;
-    emit_dedup_winners(select, winners, &schema, ctx, &mut emit)?;
+fn build_projected_select(select: &Select, rn_proj_idx: Option<usize>) -> Select {
+    let mut cloned = select.clone();
+    cloned.qualify = None;
+    if let Some(idx) = rn_proj_idx {
+        if let Some(SelectItem::Expr { expr, .. }) = cloned.projection.get_mut(idx) {
+            **expr = Expr::Literal(Literal::Int(1));
+        }
+    }
+    cloned
+}
+
+/// Streams a `StreamedFrom` source through a `QUALIFY ROW_NUMBER() = 1` (or `QUALIFY rn = 1`)
+/// deduplicator, retaining at most one winning row per partition key in RAM and streaming the
+/// projected winners directly to `emit`.
+pub(super) fn try_stream_qualify_dedup(
+    select: &Select,
+    ctx: &ExecContext<'_>,
+    emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
+) -> BqResult<Option<Vec<QueryColumn>>> {
+    let Some(dedup) = match_qualify_row_number_eq_one(select) else {
+        return Ok(None);
+    };
+    let rn_alias = dedup.rn_proj_idx.and_then(|idx| {
+        select.projection.get(idx).and_then(|item| match item {
+            SelectItem::Expr { alias, .. } => alias.as_ref().map(|a| a.value.as_str()),
+            SelectItem::Wildcard { .. } => None,
+        })
+    });
+    let Some(plan) = plan_window_dedup(select, dedup, rn_alias, false, ctx)? else {
+        return Ok(None);
+    };
+    let columns = plan.columns.clone();
+    plan.execute(ctx, emit)?;
     Ok(Some(columns))
+}
+
+pub(super) type DedupFromOut<'a> = (Vec<EvalRow>, EvalRow, Vec<&'a Expr>);
+
+/// Evaluates `FROM (SELECT ..., ROW_NUMBER() OVER (...) AS rn FROM ...) [AS sub] WHERE [sub.]rn = 1 [AND ...]`
+/// by streaming the inner query through [`WindowDedupPlan`] so only one winning row per partition is
+/// ever materialized before the outer `WHERE`, projection, and `ORDER BY` run.
+pub(super) fn try_eval_derived_dedup_from<'a>(
+    select: &'a Select,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Option<DedupFromOut<'a>>> {
+    let Some(m) = match_derived_rn_eq_one(&select.from, select.where_clause.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(plan) = plan_window_dedup(m.inner_select, m.dedup, Some(m.rn_alias), false, ctx)?
+    else {
+        return Ok(None);
+    };
+    let qual: Option<Arc<str>> = m.alias.map(|a| Arc::from(a.value.as_str()));
+    let metas: Vec<ColMeta> = plan
+        .columns()
+        .iter()
+        .map(|c| ColMeta {
+            qualifier: qual.clone(),
+            name: Arc::from(c.name.as_str()),
+            ty: c.ty.clone(),
+            is_range_var: false,
+        })
+        .collect();
+    let schema = RowSchema::from_cols(metas);
+    let schema_row =
+        EvalRow::from_schema(Arc::clone(&schema), vec![BqValue::Null; schema.cols.len()]);
+    let outer_where = if m.only_rn_pred {
+        None
+    } else {
+        select.where_clause.as_ref()
+    };
+    let mut rows = Vec::new();
+    plan.execute(ctx, |vals| {
+        if let Some(pred) = outer_where {
+            let borrowed = RowRef::Borrowed {
+                schema: &schema,
+                values: vals.as_slice(),
+                pseudo_values: &[],
+            };
+            if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
+                return Ok(());
+            }
+        }
+        rows.push(EvalRow::from_schema(Arc::clone(&schema), vals));
+        Ok(())
+    })?;
+    Ok(Some((rows, schema_row, Vec::new())))
+}
+
+fn copy_row_ref_into(row_ref: RowRef<'_>, dst: &mut Row) {
+    dst.clear();
+    match row_ref {
+        RowRef::Single(er) => dst.extend_from_slice(&er.values),
+        RowRef::Borrowed { values, .. } => dst.extend_from_slice(values),
+        RowRef::Joined { left, right } => {
+            dst.reserve(left.values.len() + right.values.len());
+            dst.extend_from_slice(&left.values);
+            dst.extend_from_slice(&right.values);
+        }
+    }
 }
 
 fn collect_partition_winners(
     select: &Select,
     spec: &WindowSpec,
-    source: &ChunkSource,
-    schema: &Arc<RowSchema>,
+    source: StreamedFrom<'_, '_>,
+    count_only: bool,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<WinnerSlot>> {
     let mut winners: Vec<WinnerSlot> = Vec::new();
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
 
-    source.for_each_row(ctx.storage, |raw_row| {
-        let borrowed = RowRef::Borrowed {
-            schema,
-            values: raw_row.as_slice(),
-            pseudo_values: &[],
-        };
+    source.for_each_row_ref(ctx, |borrowed| {
         if let Some(ref pred) = select.where_clause {
             if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
                 return Ok(true);
@@ -298,19 +286,23 @@ fn collect_partition_winners(
             }
         }
         if let Some(idx) = matched_idx {
-            if let Some(existing) = winners.get_mut(idx) {
-                if compare_key_slices(&okeys, &existing.okeys, &spec.order_by)? == Ordering::Less {
-                    existing.okeys = okeys;
-                    existing.row.clone_from(raw_row);
+            if !count_only {
+                if let Some(existing) = winners.get_mut(idx) {
+                    if compare_key_slices(&okeys, &existing.okeys, &spec.order_by)?
+                        == Ordering::Less
+                    {
+                        existing.okeys = okeys;
+                        copy_row_ref_into(borrowed, &mut existing.row);
+                    }
                 }
             }
         } else {
             let new_idx = winners.len();
-            winners.push(WinnerSlot {
-                pkeys,
-                okeys,
-                row: raw_row.clone(),
-            });
+            let mut row = Vec::new();
+            if !count_only {
+                copy_row_ref_into(borrowed, &mut row);
+            }
+            winners.push(WinnerSlot { pkeys, okeys, row });
             cands.push(new_idx);
         }
         Ok(true)
@@ -332,10 +324,6 @@ fn emit_dedup_winners(
     ctx: &ExecContext<'_>,
     emit: &mut impl FnMut(Vec<BqValue>) -> BqResult<()>,
 ) -> BqResult<()> {
-    let has_wildcard = select
-        .projection
-        .iter()
-        .any(|i| matches!(i, SelectItem::Wildcard { .. }));
     let is_plain_star = matches!(
         select.projection.as_slice(),
         [SelectItem::Wildcard {
@@ -344,30 +332,39 @@ fn emit_dedup_winners(
             replace,
         }] if except.is_empty() && replace.is_empty()
     );
-    for slot in winners {
-        if is_plain_star {
+    if is_plain_star {
+        for slot in winners {
             emit(slot.row)?;
-            continue;
         }
-        if has_wildcard {
-            let eval_row = EvalRow::from_schema(Arc::clone(schema), slot.row);
-            let mut proj = project_eval_rows(select, &[eval_row], ctx)?;
-            if let Some(r) = proj.pop() {
-                emit(r.values)?;
-            }
-        } else {
+        return Ok(());
+    }
+    if let Some(fast_slots) = compile_fast_projection(select, schema) {
+        for slot in winners {
             let borrowed = RowRef::Borrowed {
                 schema,
                 values: slot.row.as_slice(),
                 pseudo_values: &[],
             };
-            let mut vals = Vec::with_capacity(select.projection.len());
-            for item in &select.projection {
-                if let SelectItem::Expr { expr, .. } = item {
-                    vals.push(eval_expr_ref(expr, borrowed, ctx)?);
+            let mut vals = Vec::with_capacity(fast_slots.len());
+            for fs in &fast_slots {
+                match fs {
+                    FastProjSlot::Col(idx) => {
+                        vals.push(slot.row.get(*idx).cloned().unwrap_or(BqValue::Null));
+                    }
+                    FastProjSlot::Expr(expr) => {
+                        vals.push(eval_expr_ref(expr, borrowed, ctx)?);
+                    }
                 }
             }
             emit(vals)?;
+        }
+        return Ok(());
+    }
+    for slot in winners {
+        let eval_row = EvalRow::from_schema(Arc::clone(schema), slot.row);
+        let mut proj = project_eval_rows(select, &[eval_row], ctx)?;
+        if let Some(r) = proj.pop() {
+            emit(r.values)?;
         }
     }
     Ok(())
