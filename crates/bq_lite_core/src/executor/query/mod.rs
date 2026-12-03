@@ -5,6 +5,7 @@ mod agg_eval;
 mod agg_grouping;
 mod agg_stream;
 mod chunk_source;
+mod cross_stream;
 mod cte;
 mod cte_refs;
 mod exec_util;
@@ -371,6 +372,16 @@ fn try_execute_streaming_select(
             }
             if let Some((mut projected, schema_row)) =
                 unnest_stream::try_stream_unnest_select(select, scan_limit, ctx)?
+            {
+                if select.distinct {
+                    let (deduped_proj, _) = dedup_eval_rows_with_sources(projected, Vec::new())?;
+                    projected = deduped_proj;
+                }
+                apply_limit_offset(&mut projected, limit, offset, ctx)?;
+                return build_select_result(select, projected, &schema_row, ctx).map(Some);
+            }
+            if let Some((mut projected, schema_row)) =
+                cross_stream::try_stream_cross_select(select, scan_limit, ctx)?
             {
                 if select.distinct {
                     let (deduped_proj, _) = dedup_eval_rows_with_sources(projected, Vec::new())?;

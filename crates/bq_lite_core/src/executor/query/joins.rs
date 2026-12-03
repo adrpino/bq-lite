@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
-use crate::ast::{Join, JoinConstraint, JoinKind, TableFactor};
+use crate::ast::{Expr, Join, JoinConstraint, JoinKind, TableFactor};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowBinding, RowRef, RowSchema};
 use crate::executor::evaluator::{eval_expr, eval_expr_ref, values_equal};
 use crate::types::BqValue;
 
 use super::exec_util::expect_bool_predicate;
-use super::from::{eval_correlated_cross_or_factor, eval_table_factor};
+use super::from::{
+    eval_correlated_cross_or_factor, eval_table_factor, is_correlated_table_array_path,
+};
 use super::joins_hash::try_hash_join;
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
 
@@ -17,6 +19,17 @@ pub(super) fn eval_join_with_schema(
     join: &Join,
     ctx: &ExecContext<'_>,
 ) -> BqResult<(Vec<EvalRow>, EvalRow)> {
+    let (rows, schema, _) = eval_join_with_filter(left_rows, left_schema, join, None, ctx)?;
+    Ok((rows, schema))
+}
+
+pub(super) fn eval_join_with_filter(
+    left_rows: &[EvalRow],
+    left_schema: &EvalRow,
+    join: &Join,
+    trailing_where: Option<&[&Expr]>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<(Vec<EvalRow>, EvalRow, bool)> {
     let is_unnest_rhs = matches!(join.relation, TableFactor::Unnest { .. });
     if join.kind != JoinKind::Cross
         && matches!(join.constraint, JoinConstraint::None)
@@ -30,7 +43,17 @@ pub(super) fn eval_join_with_schema(
         let rows = eval_correlated_unnest_join(left_rows, join, ctx)?;
         let r_schema = infer_table_factor_schema(&join.relation, Some(left_schema), ctx)?;
         let schema = merged_join_schema(left_schema, &r_schema, &join.constraint);
-        return Ok((rows, schema));
+        return Ok((rows, schema, false));
+    }
+    if join.kind == JoinKind::Cross
+        && left_rows
+            .first()
+            .is_some_and(|l| is_correlated_table_array_path(&join.relation, l))
+    {
+        let rows = eval_correlated_cross_or_factor(left_rows, &join.relation, ctx)?;
+        let r_schema = infer_table_factor_schema(&join.relation, Some(left_schema), ctx)?;
+        let schema = merged_join_schema(left_schema, &r_schema, &join.constraint);
+        return Ok((rows, schema, false));
     }
     let right_rows = eval_table_factor(&join.relation, None, ctx)?;
     let right_schema = right_rows
@@ -40,8 +63,9 @@ pub(super) fn eval_join_with_schema(
     let out_schema = merged_join_schema(left_schema, &right_schema, &join.constraint);
 
     if join.kind == JoinKind::Cross {
-        let rows = eval_correlated_cross_or_factor(left_rows, &join.relation, ctx)?;
-        return Ok((rows, out_schema));
+        let preds = trailing_where.unwrap_or(&[]);
+        let rows = cross_product_filtered(left_rows, &right_rows, preds, ctx)?;
+        return Ok((rows, out_schema, !preds.is_empty()));
     }
     if let Some(rows) = try_hash_join(
         left_rows,
@@ -51,7 +75,7 @@ pub(super) fn eval_join_with_schema(
         join,
         ctx,
     )? {
-        return Ok((rows, out_schema));
+        return Ok((rows, out_schema, false));
     }
     let rows = nested_loop_join(
         left_rows,
@@ -61,7 +85,63 @@ pub(super) fn eval_join_with_schema(
         join,
         ctx,
     )?;
-    Ok((rows, out_schema))
+    Ok((rows, out_schema, false))
+}
+
+pub(super) fn cross_product_filtered(
+    left_rows: &[EvalRow],
+    right_rows: &[EvalRow],
+    where_preds: &[&Expr],
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<EvalRow>> {
+    if left_rows.is_empty() || right_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let init_cap = if where_preds.is_empty() {
+        left_rows.len().saturating_mul(right_rows.len())
+    } else {
+        left_rows.len().min(4_096)
+    };
+    let mut out = Vec::with_capacity(init_cap);
+    let shared_schema = left_rows
+        .first()
+        .zip(right_rows.first())
+        .map(|(l, r)| RowSchema::concat(&l.schema, &r.schema));
+    for lrow in left_rows {
+        for rrow in right_rows {
+            if !where_preds.is_empty() {
+                let joined = RowRef::Joined {
+                    left: lrow,
+                    right: rrow,
+                };
+                let mut keep = true;
+                for pred in where_preds {
+                    if !expect_bool_predicate(&eval_expr_ref(pred, joined, ctx)?, "WHERE")? {
+                        keep = false;
+                        break;
+                    }
+                }
+                if !keep {
+                    continue;
+                }
+            }
+            let schema = match &shared_schema {
+                Some(cs)
+                    if left_rows
+                        .first()
+                        .is_some_and(|l0| Arc::ptr_eq(&l0.schema, &lrow.schema))
+                        && right_rows
+                            .first()
+                            .is_some_and(|r0| Arc::ptr_eq(&r0.schema, &rrow.schema)) =>
+                {
+                    Arc::clone(cs)
+                }
+                _ => RowSchema::concat(&lrow.schema, &rrow.schema),
+            };
+            out.push(EvalRow::combine_with_schema(lrow, rrow, schema));
+        }
+    }
+    Ok(out)
 }
 
 fn nested_loop_join(
@@ -403,7 +483,7 @@ pub(super) fn try_eval_correlated_array_ref(
     if ctx.outer_rows.is_empty() || name.parts.len() < 2 {
         return Ok(None);
     }
-    let expr = crate::ast::Expr::CompoundIdent(name.parts.clone());
+    let expr = Expr::CompoundIdent(name.parts.clone());
     let empty = EvalRow::default();
     match eval_expr(&expr, &empty, ctx) {
         Ok(BqValue::Array(_) | BqValue::Null) => {
@@ -422,7 +502,7 @@ pub(super) fn try_eval_correlated_array_ref(
     reason = "FOR SYSTEM_TIME AS OF expects TIMESTAMP"
 )]
 pub(super) fn eval_system_time(
-    expr: &crate::ast::Expr,
+    expr: &Expr,
     ctx: &ExecContext<'_>,
 ) -> BqResult<chrono::DateTime<chrono::Utc>> {
     let val = eval_expr(expr, &EvalRow::default(), ctx)?;

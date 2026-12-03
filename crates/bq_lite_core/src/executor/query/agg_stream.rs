@@ -12,7 +12,7 @@ use crate::types::{BqType, BqValue};
 
 use super::agg::expr_has_aggregate;
 use super::agg_grouping::expr_eq_gb;
-use super::chunk_source::{resolve_chunk_source, ChunkSource};
+use super::chunk_source::StreamedFrom;
 use super::exec_util::{expect_bool_predicate, hash_value_slice};
 use super::from_unnest::validate_unique_from_aliases;
 use super::project::{has_untyped_null, project_eval_rows};
@@ -276,18 +276,13 @@ pub(super) fn try_stream_distinct_select(
     if !select.distinct
         || select.as_kind.is_some()
         || select.qualify.is_some()
-        || select.from.len() != 1
+        || select.from.is_empty()
+        || select_has_expr_star(select)
     {
         return Ok(None);
     }
-    let Some(only_from) = select.from.first() else {
-        return Ok(None);
-    };
-    if !only_from.joins.is_empty() || select_has_expr_star(select) {
-        return Ok(None);
-    }
     validate_unique_from_aliases(&select.from)?;
-    let Some((source, schema)) = resolve_chunk_source(&only_from.relation, ctx)? else {
+    let Some((source, schema)) = StreamedFrom::resolve(&select.from, ctx)? else {
         return Ok(None);
     };
     let schema_row =
@@ -304,7 +299,7 @@ pub(super) fn try_stream_distinct_select(
             )));
         }
     }
-    let rows = collect_distinct_rows(select, &source, &schema, scan_limit, ctx)?;
+    let rows = collect_distinct_rows(select, source, scan_limit, ctx)?;
     Ok(Some(QueryResult::new(columns, rows)))
 }
 
@@ -319,8 +314,7 @@ fn select_has_expr_star(select: &Select) -> bool {
 
 fn collect_distinct_rows(
     select: &Select,
-    source: &ChunkSource,
-    schema: &Arc<RowSchema>,
+    source: StreamedFrom<'_, '_>,
     scan_limit: Option<usize>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<Row>> {
@@ -331,21 +325,16 @@ fn collect_distinct_rows(
     let mut rows: Vec<Row> = Vec::new();
     let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
 
-    source.for_each_row(ctx.storage, |raw_row| {
+    source.for_each_row_ref(ctx, |borrowed| {
         if scan_limit.is_some_and(|cap| rows.len() >= cap) {
             return Ok(false);
         }
-        let borrowed = RowRef::Borrowed {
-            schema,
-            values: raw_row.as_slice(),
-            pseudo_values: &[],
-        };
         if let Some(ref pred) = select.where_clause {
             if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
                 return Ok(true);
             }
         }
-        let proj_vals = project_borrowed_row(select, has_wildcard, schema, raw_row, borrowed, ctx)?;
+        let proj_vals = project_borrowed_row(select, has_wildcard, borrowed, ctx)?;
         let h = hash_value_slice(&proj_vals);
         let cands = index.entry(h).or_default();
         let is_dup = cands.iter().any(|&ex_idx| {
@@ -370,13 +359,11 @@ fn collect_distinct_rows(
 fn project_borrowed_row(
     select: &Select,
     has_wildcard: bool,
-    schema: &Arc<RowSchema>,
-    raw_row: &Row,
     borrowed: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Row> {
     if has_wildcard {
-        let eval_row = EvalRow::from_schema(Arc::clone(schema), raw_row.clone());
+        let eval_row = borrowed.as_eval_row().into_owned();
         let mut p = project_eval_rows(select, &[eval_row], ctx)?;
         return Ok(p.pop().map_or_else(Vec::new, |r| r.values));
     }
@@ -389,8 +376,8 @@ fn project_borrowed_row(
     Ok(vals)
 }
 
-/// Streams a single concrete table or chunked CTE straight into O(groups) aggregate accumulators
-/// without loading all source rows into RAM.
+/// Streams a concrete table, chunked CTE, streamable derived subquery, or chunked `CROSS JOIN`
+/// straight into O(groups) aggregate accumulators without materializing all source rows in RAM.
 pub(super) fn try_stream_grouped_select(
     select: &Select,
     ctx: &ExecContext<'_>,
@@ -399,21 +386,15 @@ pub(super) fn try_stream_grouped_select(
         || select.as_kind.is_some()
         || select.qualify.is_some()
         || select.having.is_some()
-        || select.from.len() != 1
+        || select.from.is_empty()
     {
-        return Ok(None);
-    }
-    let Some(only_from) = select.from.first() else {
-        return Ok(None);
-    };
-    if !only_from.joins.is_empty() {
         return Ok(None);
     }
     let Some(group_exprs) = extract_simple_group_exprs(select.group_by.as_ref()) else {
         return Ok(None);
     };
     validate_unique_from_aliases(&select.from)?;
-    let Some((source, schema)) = resolve_chunk_source(&only_from.relation, ctx)? else {
+    let Some((source, schema)) = StreamedFrom::resolve(&select.from, ctx)? else {
         return Ok(None);
     };
     let schema_row =
@@ -439,7 +420,7 @@ pub(super) fn try_stream_grouped_select(
         return Ok(None);
     }
 
-    let rows = run_streaming_groups(select, &group_exprs, &slots, &source, &schema, ctx)?;
+    let rows = run_streaming_groups(select, &group_exprs, &slots, source, ctx)?;
     Ok(Some(QueryResult::new(columns, rows)))
 }
 
@@ -602,8 +583,7 @@ fn run_streaming_groups(
     select: &Select,
     group_exprs: &[&Expr],
     slots: &[ProjSlot<'_>],
-    source: &ChunkSource,
-    schema: &Arc<RowSchema>,
+    source: StreamedFrom<'_, '_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<Row>> {
     let agg_specs: Vec<(AggKind, Option<&Expr>)> = slots
@@ -616,12 +596,7 @@ fn run_streaming_groups(
     let mut groups: Vec<GroupBucket> = Vec::new();
     let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
 
-    source.for_each_row(ctx.storage, |raw_row| {
-        let borrowed = RowRef::Borrowed {
-            schema,
-            values: raw_row.as_slice(),
-            pseudo_values: &[],
-        };
+    source.for_each_row_ref(ctx, |borrowed| {
         if let Some(ref pred) = select.where_clause {
             if !expect_bool_predicate(&eval_expr_ref(pred, borrowed, ctx)?, "WHERE")? {
                 return Ok(true);

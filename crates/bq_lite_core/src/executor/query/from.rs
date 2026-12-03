@@ -19,7 +19,7 @@ use super::from_unnest::{
 use super::governance::{
     apply_tablesample, derived_query_to_eval_rows, mask_row_columns, policy_matches_session,
 };
-use super::joins::{combine_rows, eval_join_with_schema};
+use super::joins::{combine_rows, cross_product_filtered, eval_join_with_filter};
 use super::pivot::{apply_pivot, apply_unpivot};
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
 use super::tvf::eval_table_function;
@@ -63,12 +63,23 @@ pub(super) fn eval_from_clause_with_filter<'a>(
         }
     }
     let push_where = where_clause.filter(|_| can_push_where_to_first_table(from));
-    let (mut rows, mut schema, remaining) =
-        eval_table_with_joins_first(from.first(), push_where, where_clause, ctx)?;
-    for item in from.iter().skip(1) {
-        let (next_rows, next_schema) = cross_join_table_with_joins(&rows, &schema, item, ctx)?;
+    let (mut rows, mut schema, mut remaining) =
+        eval_table_with_joins_first(from.first(), push_where, where_clause, from.len() == 1, ctx)?;
+    let tail_len = from.len().saturating_sub(1);
+    for (idx, item) in from.iter().skip(1).enumerate() {
+        let is_last_item = idx + 1 == tail_len;
+        let trailing = if is_last_item && !remaining.is_empty() {
+            Some(remaining.as_slice())
+        } else {
+            None
+        };
+        let (next_rows, next_schema, consumed) =
+            cross_join_table_with_joins(&rows, &schema, item, trailing, ctx)?;
         rows = next_rows;
         schema = next_schema;
+        if consumed {
+            remaining.clear();
+        }
     }
     Ok((rows, schema, remaining))
 }
@@ -165,6 +176,7 @@ fn eval_table_with_joins_first<'a>(
     twj: Option<&TableWithJoins>,
     push_where: Option<&'a crate::ast::Expr>,
     orig_where: Option<&'a crate::ast::Expr>,
+    is_final_item: bool,
     ctx: &ExecContext<'_>,
 ) -> BqResult<FromFilterOut<'a>> {
     let Some(item) = twj else {
@@ -176,7 +188,7 @@ fn eval_table_with_joins_first<'a>(
         .first()
         .map(null_out_eval_row)
         .map_or_else(|| infer_table_factor_schema(&item.relation, None, ctx), Ok)?;
-    let remaining = if let Some(pred) = push_where {
+    let mut remaining = if let Some(pred) = push_where {
         let (pushable, rem) = split_pushable_where(pred, &schema);
         if !pushable.is_empty() {
             let mut kept = Vec::new();
@@ -198,10 +210,20 @@ fn eval_table_with_joins_first<'a>(
     } else {
         orig_where.into_iter().collect()
     };
-    for join in &item.joins {
-        let (next_rows, next_schema) = eval_join_with_schema(&rows, &schema, join, ctx)?;
+    let join_count = item.joins.len();
+    for (idx, join) in item.joins.iter().enumerate() {
+        let trailing = if is_final_item && idx + 1 == join_count && !remaining.is_empty() {
+            Some(remaining.as_slice())
+        } else {
+            None
+        };
+        let (next_rows, next_schema, consumed) =
+            eval_join_with_filter(&rows, &schema, join, trailing, ctx)?;
         rows = next_rows;
         schema = next_schema;
+        if consumed {
+            remaining.clear();
+        }
     }
     Ok((rows, schema, remaining))
 }
@@ -210,17 +232,49 @@ fn cross_join_table_with_joins(
     left_rows: &[EvalRow],
     left_schema: &EvalRow,
     twj: &TableWithJoins,
+    trailing_where: Option<&[&crate::ast::Expr]>,
     ctx: &ExecContext<'_>,
-) -> BqResult<(Vec<EvalRow>, EvalRow)> {
-    let mut rows = eval_correlated_cross_or_factor(left_rows, &twj.relation, ctx)?;
-    let r_schema = infer_table_factor_schema(&twj.relation, Some(left_schema), ctx)?;
-    let mut schema = combine_rows(left_schema, &r_schema);
-    for join in &twj.joins {
-        let (next_rows, next_schema) = eval_join_with_schema(&rows, &schema, join, ctx)?;
+) -> BqResult<(Vec<EvalRow>, EvalRow, bool)> {
+    let is_corr = matches!(twj.relation, TableFactor::Unnest { .. })
+        || left_rows
+            .first()
+            .is_some_and(|l| is_correlated_table_array_path(&twj.relation, l));
+    let mut consumed = false;
+    let (mut rows, mut schema) = if is_corr {
+        let r = eval_correlated_cross_or_factor(left_rows, &twj.relation, ctx)?;
+        let r_schema = infer_table_factor_schema(&twj.relation, Some(left_schema), ctx)?;
+        (r, combine_rows(left_schema, &r_schema))
+    } else {
+        let right_rows = eval_table_factor(&twj.relation, None, ctx)?;
+        let r_schema = right_rows
+            .first()
+            .map(null_out_eval_row)
+            .map_or_else(|| infer_table_factor_schema(&twj.relation, None, ctx), Ok)?;
+        let preds = if twj.joins.is_empty() {
+            trailing_where.unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let r = cross_product_filtered(left_rows, &right_rows, preds, ctx)?;
+        consumed = !preds.is_empty();
+        (r, combine_rows(left_schema, &r_schema))
+    };
+    let join_count = twj.joins.len();
+    for (idx, join) in twj.joins.iter().enumerate() {
+        let trailing = if !consumed && idx + 1 == join_count {
+            trailing_where
+        } else {
+            None
+        };
+        let (next_rows, next_schema, join_consumed) =
+            eval_join_with_filter(&rows, &schema, join, trailing, ctx)?;
         rows = next_rows;
         schema = next_schema;
+        if join_consumed {
+            consumed = true;
+        }
     }
-    Ok((rows, schema))
+    Ok((rows, schema, consumed))
 }
 
 pub(super) fn eval_correlated_cross_or_factor(
@@ -289,7 +343,7 @@ pub(super) fn eval_correlated_cross_or_factor(
     Ok(out)
 }
 
-fn is_correlated_table_array_path(factor: &TableFactor, lrow: &EvalRow) -> bool {
+pub(super) fn is_correlated_table_array_path(factor: &TableFactor, lrow: &EvalRow) -> bool {
     let TableFactor::Table { name, .. } = factor else {
         return false;
     };
@@ -396,7 +450,7 @@ pub(super) fn eval_table_factor(
             eval_table_function(name, args, alias.as_ref().map(|a| a.value.as_str()), ctx)
         }
         TableFactor::NestedJoin(twj) => {
-            Ok(eval_table_with_joins_first(Some(twj), None, None, ctx)?.0)
+            Ok(eval_table_with_joins_first(Some(twj), None, None, true, ctx)?.0)
         }
     }
 }
