@@ -10,60 +10,26 @@ use crate::executor::result::QueryColumn;
 use crate::types::{BqType, BqValue};
 
 use super::agg::select_uses_grouping;
+pub(super) use super::chunk_source::StreamBounds;
 use super::chunk_source::{resolve_chunk_source, ChunkSource};
 use super::cross_stream::{execute_cross_branch, plan_cross_branch, CrossBranchKind};
 use super::cte::eval_with_clause;
 use super::exec_util::expect_bool_predicate;
 use super::from::{eval_from_clause_with_schema, eval_table_factor};
 use super::from_unnest::validate_unique_from_aliases;
+use super::join_stream::JoinStreamPlan;
+use super::join_stream_exec::{execute_join_branch, plan_join_branch};
 use super::joins::combine_rows;
 use super::project::{build_proj_names, has_untyped_null};
 use super::schema::{infer_select_columns, infer_table_factor_schema};
-use super::sort::eval_limit_offset_bounds;
 use super::unnest_independence::unnest_tail_prefers_hash_join;
 use super::unnest_stream::{
     is_pure_left_only_expr, resolve_null_unnest, split_trailing_unnest, StreamProjector, UnnestTail,
 };
 use super::window::select_has_windows;
 
-pub(super) struct StreamBounds {
-    skip: usize,
-    take: Option<usize>,
-    seen: usize,
-    emitted: usize,
-}
-
-impl StreamBounds {
-    fn from_query(query: &Query, ctx: &ExecContext<'_>) -> BqResult<Self> {
-        let (skip, take) =
-            eval_limit_offset_bounds(query.limit.as_ref(), query.offset.as_ref(), ctx)?;
-        Ok(Self {
-            skip,
-            take,
-            seen: 0,
-            emitted: 0,
-        })
-    }
-
-    pub(super) const fn done(&self) -> bool {
-        match self.take {
-            Some(lim) => self.emitted >= lim,
-            None => false,
-        }
-    }
-
-    pub(super) fn accept(&mut self) -> bool {
-        let cur = self.seen;
-        self.seen = self.seen.saturating_add(1);
-        if cur < self.skip {
-            return false;
-        }
-        if self.done() {
-            return false;
-        }
-        self.emitted = self.emitted.saturating_add(1);
-        true
-    }
+fn stream_bounds_from_query(query: &Query, ctx: &ExecContext<'_>) -> BqResult<StreamBounds> {
+    StreamBounds::from_limit_offset(query.limit.as_ref(), query.offset.as_ref(), ctx)
 }
 
 pub(super) struct StreamQueryPlan<'a, 'ctx> {
@@ -142,7 +108,7 @@ pub(super) fn plan_streamable_query<'a, 'ctx>(
     }) {
         return Ok(None);
     }
-    let bounds = StreamBounds::from_query(query, &local_ctx)?;
+    let bounds = stream_bounds_from_query(query, &local_ctx)?;
     Ok(Some(StreamQueryPlan {
         local_ctx,
         branch_plans,
@@ -203,7 +169,7 @@ fn try_stream_special_select(
         if let Some(ref with) = query.with {
             eval_with_clause(with, Some(query), local_ctx)?;
         }
-        let mut bounds = StreamBounds::from_query(query, local_ctx)?;
+        let mut bounds = stream_bounds_from_query(query, local_ctx)?;
         return super::window_dedup::try_stream_qualify_dedup(sel, local_ctx, |row| {
             if bounds.accept() {
                 emit(row)?;
@@ -216,7 +182,7 @@ fn try_stream_special_select(
             eval_with_clause(with, Some(query), local_ctx)?;
         }
         if let Some(qr) = super::agg_stream::try_stream_grouped_select(sel, local_ctx)? {
-            let mut bounds = StreamBounds::from_query(query, local_ctx)?;
+            let mut bounds = stream_bounds_from_query(query, local_ctx)?;
             for row in qr.rows {
                 if bounds.done() {
                     break;
@@ -284,6 +250,7 @@ enum BranchKind<'a> {
         tail: UnnestTail<'a>,
     },
     Cross(CrossBranchKind),
+    JoinChain(JoinStreamPlan<'a>),
 }
 
 struct BranchPlan<'a> {
@@ -317,7 +284,16 @@ fn plan_streamable_select<'a>(
     }
 
     if let Some(tail) = split_trailing_unnest(&select.from) {
-        return plan_streamable_unnest(select, tail, ctx);
+        if let Some(plan) = plan_streamable_unnest(select, tail, ctx)? {
+            return Ok(Some(plan));
+        }
+    }
+    if let Some((columns, plan)) = plan_join_branch(select, ctx)? {
+        return Ok(Some(BranchPlan {
+            select,
+            columns,
+            kind: BranchKind::JoinChain(plan),
+        }));
     }
     if let Some((columns, kind)) = plan_cross_branch(select, ctx)? {
         return Ok(Some(BranchPlan {
@@ -429,6 +405,9 @@ fn execute_branch_plan(
             )
         }
         BranchKind::Cross(kind) => execute_cross_branch(plan.select, kind, ctx, bounds, emit),
+        BranchKind::JoinChain(join_plan) => {
+            execute_join_branch(plan.select, &join_plan, ctx, bounds, emit)
+        }
     }
 }
 

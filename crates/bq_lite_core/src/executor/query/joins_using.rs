@@ -151,6 +151,13 @@ impl JoinOutputPlan {
         }
     }
 
+    pub(super) fn out_schema(&self) -> Arc<RowSchema> {
+        match self {
+            Self::Using(plan) => Arc::clone(&plan.out_schema),
+            Self::Concat { out_schema, .. } => Arc::clone(out_schema),
+        }
+    }
+
     pub(super) fn combine(
         &self,
         lrow: &EvalRow,

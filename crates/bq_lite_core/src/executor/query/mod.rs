@@ -17,6 +17,8 @@ mod exec_util;
 mod from;
 mod from_unnest;
 mod governance;
+mod join_stream;
+mod join_stream_exec;
 mod joins;
 mod joins_hash;
 mod joins_using;
@@ -395,6 +397,10 @@ fn try_execute_streaming_select(
                 }
                 apply_limit_offset(&mut projected, limit, offset, ctx)?;
                 return build_select_result(select, projected, &schema_row, ctx).map(Some);
+            }
+            if let Some(qr) = join_stream_exec::try_stream_join_select(select, limit, offset, ctx)?
+            {
+                return Ok(Some(qr));
             }
         } else if !select.distinct && limit.is_some() {
             if let Some(qr) =
