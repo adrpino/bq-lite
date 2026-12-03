@@ -253,3 +253,136 @@ fn issue_48_wrapped_streaming_aggs_and_with_recursive_unused_cte_pruning() {
         .unwrap_err();
     assert!(err.to_string().contains("does_not_exist"));
 }
+
+#[test]
+fn repro_high_1_batch_agg_evaluates_select_aggs_before_having_filters_group() {
+    let mut eng = Engine::new();
+    eng.exec("CREATE SCHEMA ds").unwrap();
+    eng.exec("CREATE TABLE ds.t (g INT64, y INT64)").unwrap();
+    eng.exec("INSERT INTO ds.t VALUES (1, 0), (2, 1), (2, 2)")
+        .unwrap();
+
+    // Baseline: 1 aggregate total -> BatchAggPlan inactive -> HAVING filters g=1
+    // BEFORE SELECT runs, so DIV(10, 0) is never evaluated. Passes.
+    let baseline = eng
+        .exec("SELECT g, SUM(DIV(10, y)) FROM ds.t GROUP BY g HAVING g > 1")
+        .unwrap();
+    assert_eq!(
+        baseline.rows,
+        vec![vec![BqValue::Int64(2), BqValue::Int64(15)]]
+    );
+
+    // Bug: adding a second aggregate (COUNT(*)) activates BatchAggPlan (`specs.len() >= 2`).
+    // build_grouped_bucket runs eval_batch_aggs BEFORE HAVING, so g=1 evaluates DIV(10, 0)
+    // and fails the query with division by zero instead of returning [(2, 15, 2)].
+    let with_two_aggs = eng
+        .exec("SELECT g, SUM(DIV(10, y)), COUNT(*) FROM ds.t GROUP BY g HAVING g > 1")
+        .unwrap();
+    assert_eq!(
+        with_two_aggs.rows,
+        vec![vec![
+            BqValue::Int64(2),
+            BqValue::Int64(15),
+            BqValue::Int64(2)
+        ]]
+    );
+}
+
+#[test]
+fn repro_high_2_scalar_deferred_suppresses_runtime_type_errors_in_struct_fields() {
+    let mut eng = Engine::new();
+    eng.exec("CREATE SCHEMA ds").unwrap();
+    eng.exec("CREATE TABLE ds.t (g INT64, ts INT64, s STRING)")
+        .unwrap();
+    eng.exec("INSERT INTO ds.t VALUES (1, 100, 'abc'), (1, 200, 'abc')")
+        .unwrap();
+
+    // 1) Cross-type comparison `s = 1` (STRING = INT64) is a runtime error.
+    // Non-streaming (HAVING COUNT(*) > 0) properly errors:
+    assert!(eng
+        .exec(
+            "SELECT g, (ARRAY_AGG(STRUCT(ts AS ts, s = 1 AS bad) IGNORE NULLS ORDER BY ts DESC LIMIT 1))[SAFE_OFFSET(0)].ts
+             FROM ds.t GROUP BY g HAVING COUNT(*) > 0"
+        )
+        .is_err());
+
+    // Bug: streaming ScalarDeferred calls expr_is_infallible(`s = 1`) -> true,
+    // skips evaluating `bad`, and silently returns Ok([(1, 200)]) instead of Err.
+    assert!(eng
+        .exec(
+            "SELECT g, (ARRAY_AGG(STRUCT(ts AS ts, s = 1 AS bad) IGNORE NULLS ORDER BY ts DESC LIMIT 1))[SAFE_OFFSET(0)].ts
+             FROM ds.t GROUP BY g"
+        )
+        .is_err());
+
+    // 2) Same bug for `NOT s` (UnaryOp::Not on STRING):
+    assert!(eng
+        .exec(
+            "SELECT g, (ARRAY_AGG(STRUCT(ts AS ts, NOT s AS bad) IGNORE NULLS ORDER BY ts DESC LIMIT 1))[SAFE_OFFSET(0)].ts
+             FROM ds.t GROUP BY g"
+        )
+        .is_err());
+
+    // 3) Temporal vs invalid string literal comparison must also fail instead of being deferred away:
+    eng.exec("CREATE TABLE ds.td (g INT64, ts INT64, d DATE)")
+        .unwrap();
+    eng.exec("INSERT INTO ds.td VALUES (1, 100, DATE '2026-01-01')")
+        .unwrap();
+    assert!(eng
+        .exec(
+            "SELECT g, (ARRAY_AGG(STRUCT(ts AS ts, d = 'not-a-date' AS bad) IGNORE NULLS ORDER BY ts DESC LIMIT 1))[SAFE_OFFSET(0)].ts
+             FROM ds.td GROUP BY g"
+        )
+        .is_err());
+}
+
+#[test]
+fn issue_48_streaming_coalesce_and_json_extract_path_validation() {
+    let mut eng = Engine::new();
+    eng.exec("CREATE SCHEMA ds").unwrap();
+    eng.exec("CREATE TABLE ds.j (g INT64, a INT64, doc STRING, path STRING)")
+        .unwrap();
+    eng.exec("INSERT INTO ds.j VALUES (1, NULL, '{\"k\":1}', '$.k'), (2, 10, '{\"k\":2}', '$.k')")
+        .unwrap();
+
+    // COALESCE(SUM(a), 0) + COUNT(*) and IFNULL(SUM(a), -1) stay on the streaming path.
+    let res = eng
+        .exec(
+            "SELECT g,
+                    COALESCE(SUM(a), 0) + COUNT(*) AS s,
+                    IFNULL(SUM(a), -1) AS n,
+                    CASE WHEN COUNT(*) > 0 THEN 1 ELSE 2.5 END AS c,
+                    STRUCT(COUNT(*) AS cnt).cnt AS st
+             FROM ds.j
+             GROUP BY g
+             ORDER BY g",
+        )
+        .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                BqValue::Int64(1),
+                BqValue::Int64(1),
+                BqValue::Int64(-1),
+                BqValue::Float64(1.0),
+                BqValue::Int64(1),
+            ],
+            vec![
+                BqValue::Int64(2),
+                BqValue::Int64(11),
+                BqValue::Int64(10),
+                BqValue::Float64(1.0),
+                BqValue::Int64(1),
+            ],
+        ]
+    );
+
+    // JSON_EXTRACT with non-constant path must fail on the streaming path just like non-streaming.
+    let err = eng
+        .exec("SELECT g, JSON_EXTRACT(MAX(doc), path) FROM ds.j GROUP BY g, path")
+        .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("must be a literal or query parameter"));
+}

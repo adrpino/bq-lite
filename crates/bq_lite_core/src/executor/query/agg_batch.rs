@@ -14,16 +14,16 @@ use super::agg_stream_plan::{classify_stream_agg, StreamAggKind};
 use super::exec_util::RowSlice;
 
 pub(super) struct BatchAggPlan<'a> {
-    specs: Vec<(&'a FunctionCall, StreamAggKind<'a>)>,
+    having_specs: Vec<(&'a FunctionCall, StreamAggKind<'a>)>,
+    post_having_specs: Vec<(&'a FunctionCall, StreamAggKind<'a>)>,
 }
 
 impl BatchAggPlan<'_> {
     pub(super) const fn empty() -> Self {
-        Self { specs: Vec::new() }
-    }
-
-    pub(super) fn is_active(&self) -> bool {
-        self.specs.len() >= 2
+        Self {
+            having_specs: Vec::new(),
+            post_having_specs: Vec::new(),
+        }
     }
 }
 
@@ -33,47 +33,68 @@ pub(super) fn plan_batch_aggs<'a>(
     schema_row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BatchAggPlan<'a>> {
-    let mut specs = Vec::new();
+    let mut having_specs = Vec::new();
+    if let Some(ref having) = select.having {
+        collect_expr_aggs(having, schema_row, ctx, &mut having_specs)?;
+    }
+    let mut post_having_specs = Vec::new();
     for item in &select.projection {
         match item {
-            SelectItem::Expr { expr, .. } => collect_expr_aggs(expr, schema_row, ctx, &mut specs)?,
+            SelectItem::Expr { expr, .. } => {
+                collect_expr_aggs(expr, schema_row, ctx, &mut post_having_specs)?;
+            }
             SelectItem::Wildcard { replace, .. } => {
                 for r in replace {
-                    collect_expr_aggs(&r.expr, schema_row, ctx, &mut specs)?;
+                    collect_expr_aggs(&r.expr, schema_row, ctx, &mut post_having_specs)?;
                 }
             }
         }
     }
-    if let Some(ref having) = select.having {
-        collect_expr_aggs(having, schema_row, ctx, &mut specs)?;
-    }
     for ob in order_by {
-        collect_expr_aggs(&ob.expr, schema_row, ctx, &mut specs)?;
+        collect_expr_aggs(&ob.expr, schema_row, ctx, &mut post_having_specs)?;
     }
-    Ok(BatchAggPlan { specs })
+    Ok(BatchAggPlan {
+        having_specs,
+        post_having_specs,
+    })
 }
 
-pub(super) fn eval_batch_aggs<'a>(
+pub(super) fn eval_having_batch_aggs<'a>(
     plan: &BatchAggPlan<'a>,
     bucket: RowSlice<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<(&'a FunctionCall, BqValue)>> {
-    if !plan.is_active() {
+    eval_agg_specs(&plan.having_specs, bucket, ctx)
+}
+
+pub(super) fn eval_post_having_batch_aggs<'a>(
+    plan: &BatchAggPlan<'a>,
+    bucket: RowSlice<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<(&'a FunctionCall, BqValue)>> {
+    eval_agg_specs(&plan.post_having_specs, bucket, ctx)
+}
+
+fn eval_agg_specs<'a>(
+    specs: &[(&'a FunctionCall, StreamAggKind<'a>)],
+    bucket: RowSlice<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<(&'a FunctionCall, BqValue)>> {
+    if specs.len() < 2 {
         return Ok(Vec::new());
     }
-    let mut states: Vec<StreamAggState> = plan
-        .specs
+    let mut states: Vec<StreamAggState> = specs
         .iter()
         .map(|(_, kind)| StreamAggState::new(kind))
         .collect();
     for row in bucket.iter() {
         let rref = RowRef::Single(row);
-        for ((_, kind), state) in plan.specs.iter().zip(states.iter_mut()) {
+        for ((_, kind), state) in specs.iter().zip(states.iter_mut()) {
             state.update_row(kind, rref, ctx)?;
         }
     }
-    let mut out = Vec::with_capacity(plan.specs.len());
-    for ((fc, kind), state) in plan.specs.iter().zip(states) {
+    let mut out = Vec::with_capacity(specs.len());
+    for ((fc, kind), state) in specs.iter().zip(states) {
         out.push((*fc, state.finalize(kind)?));
     }
     Ok(out)
@@ -109,10 +130,8 @@ fn collect_expr_aggs<'a>(
                     return Ok(());
                 }
                 if matches!(upper.as_str(), "IF" | "COALESCE" | "IFNULL") {
-                    if upper == "IF" {
-                        if let Some(cond) = fc.args.first() {
-                            collect_expr_aggs(&cond.expr, schema_row, ctx, specs)?;
-                        }
+                    if let Some(first) = fc.args.first() {
+                        collect_expr_aggs(&first.expr, schema_row, ctx, specs)?;
                     }
                     return Ok(());
                 }

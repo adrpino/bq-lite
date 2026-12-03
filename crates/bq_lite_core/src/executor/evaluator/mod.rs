@@ -17,6 +17,7 @@ use crate::types::BqValue;
 use calls::{eval_array_literal, eval_function_expr, eval_struct_literal};
 pub(super) use calls::{
     is_date_part_arg_pos, lookup_udf_return_type, validate_date_add_sub_interval_unit,
+    validate_json_extract_path,
 };
 pub(super) use lambda::infer_expr_col_name;
 pub(super) use ops::{

@@ -62,7 +62,8 @@ impl GroupedBucket<'_> {
 }
 
 use super::agg_batch::{
-    eval_batch_aggs, plan_batch_aggs, validate_having_alias_rules, BatchAggPlan,
+    eval_having_batch_aggs, eval_post_having_batch_aggs, plan_batch_aggs,
+    validate_having_alias_rules, BatchAggPlan,
 };
 use super::agg_builtins::is_aggregate_name;
 use super::agg_eval::eval_grouped_expr;
@@ -338,7 +339,7 @@ fn build_grouped_bucket<'ast>(
             rolled_full.push(Expr::Ident(Ident::unquoted(alias.clone())));
         }
     }
-    let precomputed = eval_batch_aggs(bctx.batch_plan, bucket.as_slice(), bctx.exec)?;
+    let mut precomputed = eval_having_batch_aggs(bctx.batch_plan, bucket.as_slice(), bctx.exec)?;
     if let Some(ref having) = bctx.select.having {
         let keys = GroupedKeys {
             active: &active_pairs,
@@ -352,6 +353,11 @@ fn build_grouped_bucket<'ast>(
             return Ok(None);
         }
     }
+    precomputed.extend(eval_post_having_batch_aggs(
+        bctx.batch_plan,
+        bucket.as_slice(),
+        bctx.exec,
+    )?);
     Ok(Some(GroupedBucket {
         active_keys: active_pairs,
         rolled_up_keys: rolled_full,

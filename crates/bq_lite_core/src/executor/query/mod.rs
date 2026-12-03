@@ -7,6 +7,7 @@ mod agg_eval;
 mod agg_grouping;
 mod agg_stream;
 mod agg_stream_eval;
+mod agg_stream_fuse;
 mod agg_stream_plan;
 mod chunk_source;
 mod cross_stream;

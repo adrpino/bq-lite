@@ -26,7 +26,10 @@ fn is_constant_json_path_expr(expr: &Expr) -> bool {
     }
 }
 
-fn validate_json_extract_path(upper: &str, call: &FunctionCall) -> BqResult<()> {
+pub(in crate::executor) fn validate_json_extract_path(
+    upper: &str,
+    call: &FunctionCall,
+) -> BqResult<()> {
     if matches!(
         upper,
         "JSON_EXTRACT" | "JSON_EXTRACT_SCALAR" | "JSON_EXTRACT_ARRAY" | "JSON_EXTRACT_STRING_ARRAY"
