@@ -93,6 +93,10 @@ pub(super) fn try_stream_unnest_select(
 
     let (left_rows, left_schema) = eval_from_clause_with_schema(&tail.prefix_from, ctx)?;
     let right_schema = infer_table_factor_schema(tail.unnest_factor, Some(&left_schema), ctx)?;
+    if super::unnest_independence::unnest_tail_prefers_hash_join(&tail, &left_schema, &right_schema)
+    {
+        return Ok(None);
+    }
     let combined_schema_row = combine_rows(&left_schema, &right_schema);
 
     let proj_names = build_proj_names(select);

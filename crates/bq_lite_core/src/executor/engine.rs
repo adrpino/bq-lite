@@ -7,7 +7,7 @@ use crate::ast::{
 };
 use crate::catalog::{Catalog, DatasetMeta, ForkMergeStatus, JobInfoProvider, TableMeta, TableRef};
 use crate::error::{BqError, BqResult};
-use crate::parser::{parse_expr, parse_query, parse_script, parse_statement};
+use crate::parser::{parse_expr, parse_query, parse_script_with_spans, parse_statement};
 use crate::storage::{Row, StorageEngine};
 use crate::types::BqValue;
 
@@ -16,7 +16,9 @@ use super::ddl::execute_ddl_with_bindings;
 use super::dml::execute_dml;
 use super::query::execute_query;
 use super::result::QueryResult;
-use super::script::{execute_script_stmts, execute_script_stmts_with_governance};
+use super::script::{
+    execute_script_stmts, execute_spanned_script_with_observer, ScriptStatementObserver,
+};
 
 /// Embedded `BigQuery` (`GoogleSQL`) engine with copy-on-write isolation.
 #[derive(Debug, Clone)]
@@ -417,15 +419,27 @@ impl Engine {
         params: &BTreeMap<String, BqValue>,
         positional: &[BqValue],
     ) -> BqResult<QueryResult> {
+        self.exec_script_with_params_and_observer(sql, params, positional, None)
+    }
+
+    /// Executes a multi-statement `GoogleSQL` script with parameters and an optional statement
+    /// lifecycle observer for tracking `BigQuery` script child jobs.
+    pub fn exec_script_with_params_and_observer(
+        &mut self,
+        sql: &str,
+        params: &BTreeMap<String, BqValue>,
+        positional: &[BqValue],
+        observer: Option<&mut dyn ScriptStatementObserver>,
+    ) -> BqResult<QueryResult> {
         let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
-        let stmts = parse_script(sql)?;
-        let res = execute_script_stmts_with_governance(
+        let stmts = parse_script_with_spans(sql)?;
+        let res = execute_spanned_script_with_observer(
             &stmts,
             &mut self.catalog,
             &mut self.storage,
-            params,
-            positional,
+            (params, positional),
             &self.governance,
+            observer,
         );
         self.clear_temp_objects();
         res

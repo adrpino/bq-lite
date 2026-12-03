@@ -32,8 +32,42 @@ use script::{
 };
 use token::TokenKind;
 
-/// Parses a multi-statement `GoogleSQL` script separated by `;`.
-pub fn parse_script(sql: &str) -> BqResult<Vec<Statement>> {
+/// 1-based source location and trimmed SQL text for a parsed script statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementSpan {
+    pub start_line: usize,
+    pub start_column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub text: String,
+}
+
+/// A parsed `GoogleSQL` statement paired with its source span in the script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpannedStatement {
+    pub stmt: Statement,
+    pub span: StatementSpan,
+}
+
+fn offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(source.len());
+    let prefix = source.get(..clamped).unwrap_or(source);
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in prefix.chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Parses a multi-statement `GoogleSQL` script separated by `;`, preserving 1-based line/column
+/// spans and SQL slices for each top-level statement.
+pub fn parse_script_with_spans(sql: &str) -> BqResult<Vec<SpannedStatement>> {
     let tokens = tokenize(sql)?;
     let mut p = Parser::with_source(tokens, sql.to_owned());
     let mut stmts = Vec::new();
@@ -41,7 +75,21 @@ pub fn parse_script(sql: &str) -> BqResult<Vec<Statement>> {
         if p.eat(&TokenKind::Semicolon) {
             continue;
         }
-        stmts.push(parse_single_statement(&mut p)?);
+        let start = p.current_span();
+        let stmt = parse_single_statement(&mut p)?;
+        let end_offset = p.prev_end_offset();
+        let (end_line, end_column) = offset_to_line_col(p.source_text(), end_offset);
+        let text = p.slice_from(start.offset).unwrap_or_default();
+        stmts.push(SpannedStatement {
+            stmt,
+            span: StatementSpan {
+                start_line: start.line,
+                start_column: start.column,
+                end_line,
+                end_column,
+                text,
+            },
+        });
         if !p.eat(&TokenKind::Semicolon) && !p.at_eof() {
             return Err(BqError::syntax(
                 "Expected ';' or end of input after statement",
@@ -50,6 +98,14 @@ pub fn parse_script(sql: &str) -> BqResult<Vec<Statement>> {
         }
     }
     Ok(stmts)
+}
+
+/// Parses a multi-statement `GoogleSQL` script separated by `;`.
+pub fn parse_script(sql: &str) -> BqResult<Vec<Statement>> {
+    Ok(parse_script_with_spans(sql)?
+        .into_iter()
+        .map(|s| s.stmt)
+        .collect())
 }
 
 /// Parses a single `GoogleSQL` statement.

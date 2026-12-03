@@ -18,6 +18,7 @@ use jobs::{
     encode_single_job, evict_job_results_over_budget, load_persisted_jobs,
     strip_duplicate_config_query,
 };
+pub use jobs::{JobScriptMeta, JobStackFrame};
 
 pub const MAX_RETAINED_JOBS: usize = 500;
 pub const DEFAULT_MAX_RETAINED_RESULT_BYTES: usize = 32 * 1024 * 1024;
@@ -39,6 +40,7 @@ pub struct JobRecord {
     pub query: Option<String>,
     pub configuration: Option<serde_json::Value>,
     pub load_output_rows: Option<usize>,
+    pub script_meta: JobScriptMeta,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,6 +611,7 @@ mod tests {
             query: Some(format!("SELECT '{job_id}'")),
             configuration: None,
             load_output_rows: None,
+            script_meta: JobScriptMeta::default(),
         }
     }
 

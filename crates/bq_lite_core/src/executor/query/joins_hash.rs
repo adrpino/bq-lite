@@ -448,6 +448,12 @@ fn canonical_f64_bits(f: f64) -> u64 {
     }
 }
 
+pub(super) fn on_has_equi_join(expr: &Expr, left_schema: &EvalRow, right_schema: &EvalRow) -> bool {
+    let mut out = Vec::new();
+    let _ = collect_conjunct_pairs(expr, left_schema, right_schema, &mut out);
+    !out.is_empty()
+}
+
 fn extract_equi_pairs(
     constraint: &JoinConstraint,
     left_schema: &EvalRow,

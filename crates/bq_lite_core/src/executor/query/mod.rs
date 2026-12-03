@@ -31,6 +31,7 @@ mod sort_stream;
 mod stream_sink;
 mod tvf;
 mod type_infer;
+mod unnest_independence;
 mod unnest_stream;
 mod window;
 mod window_dedup;

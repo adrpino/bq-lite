@@ -1,5 +1,6 @@
 mod datasets;
 mod gcs;
+mod job_json;
 mod jobs_copy;
 mod jobs_queries;
 mod load_arrow;

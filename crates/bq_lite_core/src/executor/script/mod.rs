@@ -1,4 +1,5 @@
 mod control;
+mod observer;
 
 use std::collections::BTreeMap;
 
@@ -12,6 +13,7 @@ use crate::executor::ddl::execute_ddl_with_bindings;
 use crate::executor::dml::execute_dml_with_bindings;
 use crate::executor::query::execute_query;
 use crate::executor::result::QueryResult;
+use crate::parser::SpannedStatement;
 use crate::storage::StorageEngine;
 use crate::types::coercion::coerce_value;
 use crate::types::BqValue;
@@ -19,6 +21,10 @@ use crate::types::BqValue;
 use control::{
     eval_in_state, exec_assert, exec_begin_end, exec_call, exec_case_stmt, exec_execute_immediate,
     exec_for_in, exec_if, exec_loop, exec_raise, exec_repeat, exec_while,
+};
+pub use observer::{
+    classify_sql, is_child_job_statement, is_script_statement, is_script_stmts,
+    statement_type_name, ScriptStackFrame, ScriptStatementEvent, ScriptStatementObserver,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,8 +35,8 @@ pub(super) enum FlowSignal {
     Return,
 }
 
-#[derive(Debug, Default)]
-pub(in crate::executor) struct ScriptState {
+#[derive(Default)]
+pub(in crate::executor) struct ScriptState<'obs> {
     pub vars: BTreeMap<String, BqValue>,
     pub sys_vars: BTreeMap<String, BqValue>,
     pub params: BTreeMap<String, BqValue>,
@@ -39,9 +45,12 @@ pub(in crate::executor) struct ScriptState {
     pub last_result: QueryResult,
     pub governance: super::context::GovernanceConfig,
     pub call_depth: usize,
+    pub observer: Option<&'obs mut dyn ScriptStatementObserver>,
+    pub current_frame: Option<ScriptStackFrame>,
+    pub parent_frames: Vec<ScriptStackFrame>,
 }
 
-impl ScriptState {
+impl ScriptState<'_> {
     pub(in crate::executor) fn make_ctx<'a>(
         &'a self,
         catalog: &'a Catalog,
@@ -62,6 +71,15 @@ impl ScriptState {
             subquery_cache: std::cell::RefCell::default(),
             active_frames: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    fn build_stack_frames(&self) -> Vec<ScriptStackFrame> {
+        let mut frames = Vec::with_capacity(self.parent_frames.len() + 1);
+        if let Some(ref cur) = self.current_frame {
+            frames.push(cur.clone());
+        }
+        frames.extend(self.parent_frames.iter().rev().cloned());
+        frames
     }
 }
 
@@ -111,11 +129,58 @@ pub(in crate::executor) fn execute_script_stmts_with_governance(
     Ok(state.last_result)
 }
 
+pub(in crate::executor) fn execute_spanned_script_with_observer(
+    stmts: &[SpannedStatement],
+    catalog: &mut Catalog,
+    storage: &mut StorageEngine,
+    params: (&BTreeMap<String, BqValue>, &[BqValue]),
+    governance: &super::context::GovernanceConfig,
+    observer: Option<&mut dyn ScriptStatementObserver>,
+) -> BqResult<QueryResult> {
+    let mut state = ScriptState {
+        params: params.0.clone(),
+        positional_params: params.1.to_vec(),
+        governance: governance.clone(),
+        observer,
+        ..ScriptState::default()
+    };
+    state
+        .sys_vars
+        .insert("row_count".to_owned(), BqValue::Int64(0));
+    let _ = exec_block_spanned(stmts, catalog, storage, &mut state)?;
+    Ok(state.last_result)
+}
+
+pub(super) fn exec_block_spanned(
+    stmts: &[SpannedStatement],
+    catalog: &mut Catalog,
+    storage: &mut StorageEngine,
+    state: &mut ScriptState<'_>,
+) -> BqResult<FlowSignal> {
+    for spanned in stmts {
+        let prev = state.current_frame.replace(ScriptStackFrame {
+            start_line: spanned.span.start_line,
+            start_column: spanned.span.start_column,
+            end_line: spanned.span.end_line,
+            end_column: spanned.span.end_column,
+            text: spanned.span.text.clone(),
+            procedure_id: None,
+        });
+        let res = exec_single_stmt(&spanned.stmt, catalog, storage, state);
+        state.current_frame = prev;
+        let sig = res?;
+        if sig != FlowSignal::Normal {
+            return Ok(sig);
+        }
+    }
+    Ok(FlowSignal::Normal)
+}
+
 pub(super) fn exec_block(
     stmts: &[Statement],
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     for stmt in stmts {
         let sig = exec_single_stmt(stmt, catalog, storage, state)?;
@@ -130,7 +195,45 @@ pub(super) fn exec_single_stmt(
     stmt: &Statement,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
+) -> BqResult<FlowSignal> {
+    if state.observer.is_none() || !is_child_job_statement(stmt) {
+        return exec_single_stmt_body(stmt, catalog, storage, state);
+    }
+    let event = ScriptStatementEvent {
+        statement_type: statement_type_name(stmt),
+        sql: state
+            .current_frame
+            .as_ref()
+            .map(|f| f.text.clone())
+            .unwrap_or_default(),
+        stack_frames: state.build_stack_frames(),
+    };
+    let handle = state
+        .observer
+        .as_mut()
+        .and_then(|obs| obs.on_statement_start(&event));
+    match exec_single_stmt_body(stmt, catalog, storage, state) {
+        Ok(sig) => {
+            if let Some(obs) = state.observer.as_mut() {
+                obs.on_statement_end(handle.as_deref(), Some(&state.last_result), None);
+            }
+            Ok(sig)
+        }
+        Err(err) => {
+            if let Some(obs) = state.observer.as_mut() {
+                obs.on_statement_end(handle.as_deref(), None, Some(&err));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn exec_single_stmt_body(
+    stmt: &Statement,
+    catalog: &mut Catalog,
+    storage: &mut StorageEngine,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     if let Statement::Query(q) = stmt {
         let ctx = state.make_ctx(catalog, storage);
@@ -205,7 +308,7 @@ fn exec_declare(
     stmt: &DeclareStmt,
     catalog: &Catalog,
     storage: &StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     let default_val = match &stmt.default_expr {
         Some(e) => {
@@ -234,7 +337,7 @@ fn exec_set(
     stmt: &SetStmt,
     catalog: &Catalog,
     storage: &StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     if !stmt.parenthesized && stmt.targets.len() == 1 {
         let val = eval_in_state(&stmt.value, catalog, storage, state)?;
@@ -318,7 +421,7 @@ fn exec_transaction(
     tx: TransactionStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> FlowSignal {
     match tx {
         TransactionStmt::Begin => {

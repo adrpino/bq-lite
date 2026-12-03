@@ -7,11 +7,11 @@ use crate::error::{BqError, BqResult};
 use crate::executor::context::EvalRow;
 use crate::executor::evaluator::{eval_expr, values_equal};
 use crate::executor::query::execute_query;
-use crate::parser::parse_script;
+use crate::parser::parse_script_with_spans;
 use crate::storage::StorageEngine;
 use crate::types::BqValue;
 
-use super::{exec_block, exec_single_stmt, FlowSignal, ScriptState};
+use super::{exec_block, exec_block_spanned, FlowSignal, ScriptStackFrame, ScriptState};
 
 const MAX_LOOP_ITERS: usize = 100_000;
 const MAX_SCRIPT_CALL_DEPTH: usize = 64;
@@ -20,7 +20,7 @@ pub(super) fn exec_if(
     stmt: &IfStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     for branch in &stmt.branches {
         let cond = eval_in_state(&branch.condition, catalog, storage, state)?;
@@ -38,7 +38,7 @@ pub(super) fn exec_case_stmt(
     stmt: &CaseStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     let op_val = stmt
         .operand
@@ -65,7 +65,7 @@ pub(super) fn exec_loop(
     body: &[Statement],
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     for _ in 0..MAX_LOOP_ITERS {
         match exec_block(body, catalog, storage, state)? {
@@ -81,7 +81,7 @@ pub(super) fn exec_while(
     stmt: &WhileStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     for _ in 0..MAX_LOOP_ITERS {
         let cond = eval_in_state(&stmt.condition, catalog, storage, state)?;
@@ -103,7 +103,7 @@ pub(super) fn exec_repeat(
     stmt: &RepeatStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     for _ in 0..MAX_LOOP_ITERS {
         match exec_block(&stmt.body, catalog, storage, state)? {
@@ -125,7 +125,7 @@ pub(super) fn exec_for_in(
     stmt: &ForInStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     let qr = {
         let ctx = state.make_ctx(catalog, storage);
@@ -158,7 +158,7 @@ pub(super) fn exec_for_in(
     Ok(FlowSignal::Normal)
 }
 
-fn restore_var(state: &mut ScriptState, key: &str, prev: Option<BqValue>) {
+fn restore_var(state: &mut ScriptState<'_>, key: &str, prev: Option<BqValue>) {
     match prev {
         Some(v) => {
             state.vars.insert(key.to_owned(), v);
@@ -173,7 +173,7 @@ pub(super) fn exec_begin_end(
     block: &BeginEndBlock,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     match exec_block(&block.body, catalog, storage, state) {
         Ok(sig) => Ok(sig),
@@ -197,7 +197,7 @@ pub(super) fn exec_execute_immediate(
     stmt: &ExecuteImmediateStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     if state.call_depth >= MAX_SCRIPT_CALL_DEPTH {
         return Err(BqError::semantic(format!(
@@ -220,18 +220,21 @@ pub(super) fn exec_execute_immediate(
         }
     }
 
-    let stmts = parse_script(&sql_str)?;
+    let stmts = parse_script_with_spans(&sql_str)?;
     let prev_params = std::mem::replace(&mut state.params, named);
     let prev_pos = std::mem::replace(&mut state.positional_params, positional);
+    let pushed_parent = if let Some(frame) = state.current_frame.clone() {
+        state.parent_frames.push(frame);
+        true
+    } else {
+        false
+    };
     state.call_depth += 1;
-    let mut res = Ok(FlowSignal::Normal);
-    for s in &stmts {
-        res = exec_single_stmt(s, catalog, storage, state);
-        if res.is_err() {
-            break;
-        }
-    }
+    let res = exec_block_spanned(&stmts, catalog, storage, state);
     state.call_depth -= 1;
+    if pushed_parent {
+        let _ = state.parent_frames.pop();
+    }
     state.params = prev_params;
     state.positional_params = prev_pos;
     let sig = res?;
@@ -254,7 +257,7 @@ pub(super) fn exec_call(
     stmt: &CallStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
-    state: &mut ScriptState,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     if state.call_depth >= MAX_SCRIPT_CALL_DEPTH {
         return Err(BqError::semantic(format!(
@@ -284,15 +287,32 @@ pub(super) fn exec_call(
         )));
     }
 
-    let mut proc_state = ScriptState {
-        governance: state.governance.clone(),
-        call_depth: state.call_depth + 1,
-        ..ScriptState::default()
+    let mut parent_frames = state.parent_frames.clone();
+    if let Some(cur) = state.current_frame.clone() {
+        parent_frames.push(cur);
+    }
+    let proc_frame = ScriptStackFrame {
+        start_line: 1,
+        start_column: 1,
+        end_line: 1,
+        end_column: 1,
+        text: String::new(),
+        procedure_id: Some(format!("{}.{}.{}", tref.project, tref.dataset, tref.table)),
     };
+    parent_frames.push(proc_frame);
+
     let mut arg_vals = Vec::with_capacity(stmt.args.len());
     for arg in &stmt.args {
         arg_vals.push(eval_in_state(arg, catalog, storage, state)?);
     }
+
+    let mut proc_state = ScriptState {
+        governance: state.governance.clone(),
+        call_depth: state.call_depth + 1,
+        observer: state.observer.take(),
+        parent_frames,
+        ..ScriptState::default()
+    };
     for (param, val) in proc_def.params.iter().zip(arg_vals) {
         let init = if param.mode == Some(ParamMode::Out) {
             BqValue::Null
@@ -304,7 +324,9 @@ pub(super) fn exec_call(
             .insert(param.name.value.to_ascii_lowercase(), init);
     }
 
-    let _ = exec_block(&proc_def.body, catalog, storage, &mut proc_state)?;
+    let body_res = exec_block(&proc_def.body, catalog, storage, &mut proc_state);
+    state.observer = proc_state.observer;
+    let _ = body_res?;
     for (param, arg_expr) in proc_def.params.iter().zip(&stmt.args) {
         if matches!(param.mode, Some(ParamMode::Out | ParamMode::InOut)) {
             let out_val = proc_state
@@ -325,7 +347,7 @@ pub(super) fn exec_raise(
     stmt: &RaiseStmt,
     catalog: &Catalog,
     storage: &StorageEngine,
-    state: &ScriptState,
+    state: &ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     let msg = match &stmt.message {
         Some(expr) => eval_in_state(expr, catalog, storage, state)?.to_string(),
@@ -338,7 +360,7 @@ pub(super) fn exec_assert(
     stmt: &AssertStmt,
     catalog: &Catalog,
     storage: &StorageEngine,
-    state: &ScriptState,
+    state: &ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
     let cond = eval_in_state(&stmt.condition, catalog, storage, state)?;
     if matches!(cond, BqValue::Bool(true)) {
@@ -355,7 +377,7 @@ pub(super) fn eval_in_state(
     expr: &crate::ast::Expr,
     catalog: &Catalog,
     storage: &StorageEngine,
-    state: &ScriptState,
+    state: &ScriptState<'_>,
 ) -> BqResult<BqValue> {
     let ctx = state.make_ctx(catalog, storage);
     eval_expr(expr, &EvalRow::default(), &ctx)

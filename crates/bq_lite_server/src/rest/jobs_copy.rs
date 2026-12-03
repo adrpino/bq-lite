@@ -1,13 +1,52 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bq_lite_core::ast::{CreateTableKind, CreateTableStmt, Statement};
 use bq_lite_core::catalog::{ColumnSchema, TableKind, TableMeta, TableRef};
+use bq_lite_core::executor::{is_script_stmts, ScriptStatementEvent, ScriptStatementObserver};
 use bq_lite_core::parser::parse_script;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, ForkMergeStatus, QueryResult};
 use chrono::Utc;
 use serde_json::Value as JsonValue;
 
-use crate::state::{JobRecord, JobStatus, ServerState};
+use crate::state::{JobRecord, JobScriptMeta, JobStatus, ServerState};
+
+/// Identifies the parent script job when executing a multi-statement/procedural script so each
+/// child statement is recorded as a live `BigQuery` child job.
+#[derive(Debug, Clone)]
+pub(super) struct ScriptParentCtx {
+    pub job_id: String,
+    pub project_id: String,
+    pub location: String,
+}
+
+struct ServerScriptObserver {
+    state: ServerState,
+    parent: ScriptParentCtx,
+}
+
+impl ScriptStatementObserver for ServerScriptObserver {
+    fn on_statement_start(&mut self, event: &ScriptStatementEvent) -> Option<String> {
+        Some(self.state.create_child_job(
+            &self.parent.job_id,
+            &self.parent.project_id,
+            &self.parent.location,
+            event,
+        ))
+    }
+
+    fn on_statement_end(
+        &mut self,
+        handle: Option<&str>,
+        result: Option<&QueryResult>,
+        error: Option<&BqError>,
+    ) {
+        if let Some(child_id) = handle {
+            self.state
+                .finish_job(child_id, result.cloned().map(Arc::new), error.cloned(), 0);
+        }
+    }
+}
 
 /// Executes SQL against `ServerState` without blocking concurrent readers, metadata calls, or
 /// disjoint DDL/DML/scripts:
@@ -20,28 +59,47 @@ use crate::state::{JobRecord, JobStatus, ServerState};
 ///   an O(1) `CoW` fork and commit via 3-way per-object merge under a microsecond write lock,
 ///   falling back to a single serialized retry only on a true write-write conflict to the same
 ///   object.
+pub(super) struct ParallelQueryReq {
+    pub sql: String,
+    pub default_ds: Option<String>,
+    pub named: BTreeMap<String, BqValue>,
+    pub pos: Vec<BqValue>,
+    pub dest: Option<(String, JsonValue)>,
+    pub script_parent: Option<ScriptParentCtx>,
+}
+
 pub(super) async fn execute_query_parallel(
     state: &ServerState,
-    sql: String,
-    default_ds: Option<String>,
-    named: BTreeMap<String, BqValue>,
-    pos: Vec<BqValue>,
-    dest: Option<(String, JsonValue)>,
+    req: ParallelQueryReq,
 ) -> BqResult<(QueryResult, bool)> {
-    let stmts = parse_script(&sql)?;
+    let stmts = parse_script(&req.sql)?;
     if stmts.len() == 1 {
         match stmts.first() {
             Some(Statement::Query(_)) => {
-                return execute_single_query_lock_free(state, sql, default_ds, named, pos, dest)
-                    .await;
+                return execute_single_query_lock_free(
+                    state,
+                    req.sql,
+                    req.default_ds,
+                    req.named,
+                    req.pos,
+                    req.dest,
+                )
+                .await;
             }
             Some(Statement::CreateTable(ct))
-                if dest.is_none()
+                if req.dest.is_none()
                     && !ct.temp
                     && ct.kind == CreateTableKind::Table
                     && ct.as_query.is_some() =>
             {
-                return execute_ctas_lock_free(state, (**ct).clone(), default_ds, named, pos).await;
+                return execute_ctas_lock_free(
+                    state,
+                    (**ct).clone(),
+                    req.default_ds,
+                    req.named,
+                    req.pos,
+                )
+                .await;
             }
             _ => {}
         }
@@ -49,13 +107,6 @@ pub(super) async fn execute_query_parallel(
 
     let state_clone = state.clone();
     let start_epoch = state.reset_epoch();
-    let req = OptimisticExecReq {
-        sql,
-        default_ds,
-        named,
-        pos,
-        dest,
-    };
     let (qr, mutated) = tokio::task::spawn_blocking(move || {
         execute_mutating_optimistic(&state_clone, start_epoch, &req)
     })
@@ -64,22 +115,14 @@ pub(super) async fn execute_query_parallel(
     Ok((qr, mutated))
 }
 
-struct OptimisticExecReq {
-    sql: String,
-    default_ds: Option<String>,
-    named: BTreeMap<String, BqValue>,
-    pos: Vec<BqValue>,
-    dest: Option<(String, JsonValue)>,
-}
-
 fn execute_mutating_optimistic(
     state: &ServerState,
     start_epoch: u64,
-    req: &OptimisticExecReq,
+    req: &ParallelQueryReq,
 ) -> BqResult<(QueryResult, bool)> {
     let base = state.engine.read().fork_isolated();
     let mut fork = base.fork_isolated();
-    let qr = match run_sql_and_dest(&mut fork, req) {
+    let qr = match run_sql_and_dest(state, &mut fork, req) {
         Ok(qr) => qr,
         Err(err) => {
             drop(fork);
@@ -111,8 +154,11 @@ fn execute_mutating_optimistic(
         ForkMergeStatus::Conflict => {
             // Rare true write-write conflict on the exact same object: re-execute once serially
             // while holding `state.write_lock` to preserve strict serializability.
+            if let Some(ref parent) = req.script_parent {
+                state.clear_child_jobs(&parent.job_id);
+            }
             let mut retry_fork = state.engine.read().fork_isolated();
-            let retry_qr = run_sql_and_dest(&mut retry_fork, req)?;
+            let retry_qr = run_sql_and_dest(state, &mut retry_fork, req)?;
             let mut eng = state.engine.write();
             *eng = retry_fork;
             drop(eng);
@@ -122,8 +168,19 @@ fn execute_mutating_optimistic(
     }
 }
 
-fn run_sql_and_dest(fork: &mut Engine, req: &OptimisticExecReq) -> BqResult<QueryResult> {
-    let qr = run_sql_on_fork(fork, &req.sql, req.default_ds.clone(), &req.named, &req.pos)?;
+fn run_sql_and_dest(
+    state: &ServerState,
+    fork: &mut Engine,
+    req: &ParallelQueryReq,
+) -> BqResult<QueryResult> {
+    let qr = run_sql_on_fork(
+        fork,
+        &req.sql,
+        req.default_ds.clone(),
+        &req.named,
+        &req.pos,
+        req.script_parent.as_ref().map(|p| (state, p)),
+    )?;
     if let Some((ref project_id, ref query_cfg)) = req.dest {
         apply_query_destination(fork, project_id, query_cfg, &qr)?;
     }
@@ -207,9 +264,11 @@ pub(super) async fn dry_run_sql_async(
     pos: Vec<BqValue>,
 ) -> BqResult<QueryResult> {
     let mut fork = state.engine.read().fork_isolated();
-    tokio::task::spawn_blocking(move || run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos))
-        .await
-        .map_err(|e| BqError::internal(format!("Dry-run worker join error: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos, None)
+    })
+    .await
+    .map_err(|e| BqError::internal(format!("Dry-run worker join error: {e}")))?
 }
 
 fn run_sql_on_fork(
@@ -218,6 +277,7 @@ fn run_sql_on_fork(
     default_ds: Option<String>,
     named: &BTreeMap<String, BqValue>,
     pos: &[BqValue],
+    observer_ctx: Option<(&ServerState, &ScriptParentCtx)>,
 ) -> BqResult<QueryResult> {
     let prev_ds = fork.catalog().default_dataset().map(str::to_owned);
     let stmts = parse_script(sql)?;
@@ -226,6 +286,14 @@ fn run_sql_on_fork(
     }
     let res = if stmts.len() == 1 && matches!(stmts.first(), Some(Statement::Query(_))) {
         fork.query_with_params(sql, named, pos)
+    } else if let Some((state, parent)) = observer_ctx.filter(|_| is_script_stmts(&stmts)) {
+        let mut obs = ServerScriptObserver {
+            state: state.clone(),
+            parent: parent.clone(),
+        };
+        let r = fork.exec_script_with_params_and_observer(sql, named, pos, Some(&mut obs));
+        fork.clear_temp_objects();
+        r
     } else {
         let r = fork.exec_script_with_params(sql, named, pos);
         fork.clear_temp_objects();
@@ -302,12 +370,13 @@ pub(super) fn execute_copy_job(
         created_at: now,
         started_at: Some(now),
         ended_at: Some(now),
-        result: Some(std::sync::Arc::new(QueryResult::empty())),
+        result: Some(Arc::new(QueryResult::empty())),
         error: None,
         total_bytes_processed: 0,
         query: None,
         configuration: Some(serde_json::json!({ "copy": copy_cfg })),
         load_output_rows: None,
+        script_meta: JobScriptMeta::default(),
     })
 }
 

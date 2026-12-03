@@ -20,6 +20,7 @@ use super::joins::combine_rows;
 use super::project::{build_proj_names, has_untyped_null};
 use super::schema::{infer_select_columns, infer_table_factor_schema};
 use super::sort::eval_limit_offset_bounds;
+use super::unnest_independence::unnest_tail_prefers_hash_join;
 use super::unnest_stream::{
     is_pure_left_only_expr, resolve_null_unnest, split_trailing_unnest, StreamProjector, UnnestTail,
 };
@@ -342,6 +343,9 @@ fn plan_streamable_unnest<'a>(
                 );
                 let right_schema =
                     infer_table_factor_schema(tail.unnest_factor, Some(&left_schema_row), ctx)?;
+                if unnest_tail_prefers_hash_join(&tail, &left_schema_row, &right_schema) {
+                    return Ok(None);
+                }
                 let combined_schema = combine_rows(&left_schema_row, &right_schema);
                 let columns = infer_select_columns(select, &combined_schema, ctx);
                 if columns.is_empty() || columns.iter().any(|c| has_untyped_null(&c.ty)) {
@@ -363,6 +367,9 @@ fn plan_streamable_unnest<'a>(
 
     let (_, left_schema) = eval_from_clause_with_schema(&tail.prefix_from, ctx)?;
     let right_schema = infer_table_factor_schema(tail.unnest_factor, Some(&left_schema), ctx)?;
+    if unnest_tail_prefers_hash_join(&tail, &left_schema, &right_schema) {
+        return Ok(None);
+    }
     let combined_schema = combine_rows(&left_schema, &right_schema);
     let columns = infer_select_columns(select, &combined_schema, ctx);
     if columns.is_empty() || columns.iter().any(|c| has_untyped_null(&c.ty)) {
