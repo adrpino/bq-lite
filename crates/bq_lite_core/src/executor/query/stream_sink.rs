@@ -11,6 +11,7 @@ use crate::types::{BqType, BqValue};
 
 use super::agg::select_uses_grouping;
 use super::chunk_source::{resolve_chunk_source, ChunkSource};
+use super::cross_stream::{execute_cross_branch, plan_cross_branch, CrossBranchKind};
 use super::cte::eval_with_clause;
 use super::exec_util::expect_bool_predicate;
 use super::from::{eval_from_clause_with_schema, eval_table_factor};
@@ -24,7 +25,7 @@ use super::unnest_stream::{
 };
 use super::window::select_has_windows;
 
-struct StreamBounds {
+pub(super) struct StreamBounds {
     skip: usize,
     take: Option<usize>,
     seen: usize,
@@ -43,14 +44,14 @@ impl StreamBounds {
         })
     }
 
-    const fn done(&self) -> bool {
+    pub(super) const fn done(&self) -> bool {
         match self.take {
             Some(lim) => self.emitted >= lim,
             None => false,
         }
     }
 
-    fn accept(&mut self) -> bool {
+    pub(super) fn accept(&mut self) -> bool {
         let cur = self.seen;
         self.seen = self.seen.saturating_add(1);
         if cur < self.skip {
@@ -64,18 +65,34 @@ impl StreamBounds {
     }
 }
 
-/// Attempts to stream `query` directly into `emit` chunk-by-chunk without materializing the full
-/// output table in RAM. Returns `Ok(Some(columns))` when streamed, or `Ok(None)` when the caller
-/// should fall back to standard [`super::execute_query`].
-pub(in crate::executor) fn try_stream_query_rows(
-    query: &Query,
-    ctx: &ExecContext<'_>,
-    mut emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
-) -> BqResult<Option<Vec<QueryColumn>>> {
-    if !query.pipe_ops.is_empty() {
-        return Ok(None);
+pub(super) struct StreamQueryPlan<'a, 'ctx> {
+    local_ctx: ExecContext<'ctx>,
+    branch_plans: Vec<BranchPlan<'a>>,
+    bounds: StreamBounds,
+    columns: Vec<QueryColumn>,
+}
+
+impl StreamQueryPlan<'_, '_> {
+    pub(super) fn columns(&self) -> &[QueryColumn] {
+        &self.columns
     }
-    let mut local_ctx = ExecContext {
+
+    pub(super) fn execute(
+        mut self,
+        mut emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
+    ) -> BqResult<()> {
+        for plan in self.branch_plans {
+            if self.bounds.done() {
+                break;
+            }
+            execute_branch_plan(plan, &self.local_ctx, &mut self.bounds, &mut emit)?;
+        }
+        Ok(())
+    }
+}
+
+fn clone_local_ctx<'ctx>(ctx: &ExecContext<'ctx>) -> ExecContext<'ctx> {
+    ExecContext {
         catalog: ctx.catalog,
         storage: ctx.storage,
         ctes: ctx.ctes.clone(),
@@ -89,24 +106,26 @@ pub(in crate::executor) fn try_stream_query_rows(
         impure: ctx.impure,
         subquery_cache: std::cell::RefCell::default(),
         active_frames: std::cell::RefCell::new(ctx.active_frames.borrow().clone()),
-    };
-
-    if let Some(cols) = try_stream_special_select(query, &mut local_ctx, &mut emit)? {
-        return Ok(Some(cols));
     }
-    if !query.order_by.is_empty() {
+}
+
+pub(super) fn plan_streamable_query<'a, 'ctx>(
+    query: &'a Query,
+    ctx: &ExecContext<'ctx>,
+) -> BqResult<Option<StreamQueryPlan<'a, 'ctx>>> {
+    if !query.pipe_ops.is_empty() || !query.order_by.is_empty() {
         return Ok(None);
     }
-
     let mut branches: Vec<&Select> = Vec::new();
     if !collect_streamable_union_all(&query.body, &mut branches) {
         return Ok(None);
     }
+    let mut local_ctx = clone_local_ctx(ctx);
     if let Some(ref with) = query.with {
         eval_with_clause(with, Some(query), &mut local_ctx)?;
     }
 
-    let mut branch_plans: Vec<BranchPlan<'_>> = Vec::with_capacity(branches.len());
+    let mut branch_plans: Vec<BranchPlan<'a>> = Vec::with_capacity(branches.len());
     for sel in &branches {
         let Some(plan) = plan_streamable_select(sel, &local_ctx)? else {
             return Ok(None);
@@ -122,15 +141,37 @@ pub(in crate::executor) fn try_stream_query_rows(
     }) {
         return Ok(None);
     }
+    let bounds = StreamBounds::from_query(query, &local_ctx)?;
+    Ok(Some(StreamQueryPlan {
+        local_ctx,
+        branch_plans,
+        bounds,
+        columns: first_cols,
+    }))
+}
 
-    let mut bounds = StreamBounds::from_query(query, &local_ctx)?;
-    for plan in branch_plans {
-        if bounds.done() {
-            break;
-        }
-        execute_branch_plan(plan, &local_ctx, &mut bounds, &mut emit)?;
+/// Attempts to stream `query` directly into `emit` chunk-by-chunk without materializing the full
+/// output table in RAM. Returns `Ok(Some(columns))` when streamed, or `Ok(None)` when the caller
+/// should fall back to standard [`super::execute_query`].
+pub(in crate::executor) fn try_stream_query_rows(
+    query: &Query,
+    ctx: &ExecContext<'_>,
+    mut emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
+) -> BqResult<Option<Vec<QueryColumn>>> {
+    if !query.pipe_ops.is_empty() {
+        return Ok(None);
     }
-    Ok(Some(first_cols))
+    let mut local_ctx = clone_local_ctx(ctx);
+
+    if let Some(cols) = try_stream_special_select(query, &mut local_ctx, &mut emit)? {
+        return Ok(Some(cols));
+    }
+    let Some(plan) = plan_streamable_query(query, ctx)? else {
+        return Ok(None);
+    };
+    let cols = plan.columns.clone();
+    plan.execute(emit)?;
+    Ok(Some(cols))
 }
 
 fn try_stream_special_select(
@@ -241,6 +282,7 @@ enum BranchKind<'a> {
         right_schema: EvalRow,
         tail: UnnestTail<'a>,
     },
+    Cross(CrossBranchKind),
 }
 
 struct BranchPlan<'a> {
@@ -273,9 +315,24 @@ fn plan_streamable_select<'a>(
         }
     }
 
-    let Some(tail) = split_trailing_unnest(&select.from) else {
-        return Ok(None);
-    };
+    if let Some(tail) = split_trailing_unnest(&select.from) {
+        return plan_streamable_unnest(select, tail, ctx);
+    }
+    if let Some((columns, kind)) = plan_cross_branch(select, ctx)? {
+        return Ok(Some(BranchPlan {
+            select,
+            columns,
+            kind: BranchKind::Cross(kind),
+        }));
+    }
+    Ok(None)
+}
+
+fn plan_streamable_unnest<'a>(
+    select: &'a Select,
+    tail: UnnestTail<'a>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Option<BranchPlan<'a>>> {
     if let [only_prefix] = tail.prefix_from.as_slice() {
         if only_prefix.joins.is_empty() {
             if let Some((source, left_schema)) = resolve_chunk_source(&only_prefix.relation, ctx)? {
@@ -364,6 +421,7 @@ fn execute_branch_plan(
                 emit,
             )
         }
+        BranchKind::Cross(kind) => execute_cross_branch(plan.select, kind, ctx, bounds, emit),
     }
 }
 

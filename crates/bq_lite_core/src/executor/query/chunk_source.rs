@@ -1,12 +1,15 @@
 use std::sync::Arc;
 
-use crate::ast::TableFactor;
+use crate::ast::{TableFactor, TableWithJoins};
 use crate::catalog::{TableKind, TableRef};
 use crate::error::BqResult;
-use crate::executor::context::{CteData, ExecContext, RowSchema};
+use crate::executor::context::{ColMeta, CteData, EvalRow, ExecContext, RowRef, RowSchema};
 use crate::storage::{Row, StorageEngine};
 
-use super::from::build_concrete_schema;
+use super::cross_stream::{is_correlated_array_for_schema, split_trailing_cross};
+use super::from::{build_concrete_schema, eval_table_factor};
+use super::schema::{infer_table_factor_schema, null_out_eval_row};
+use super::stream_sink::{plan_streamable_query, StreamQueryPlan};
 
 /// Unified chunked scan source over either a concrete table or a (possibly spilled) CTE.
 pub(super) enum ChunkSource {
@@ -110,4 +113,153 @@ pub(super) fn resolve_chunk_source(
         ChunkSource::Table(tref),
         build_concrete_schema(meta, qual),
     )))
+}
+
+/// Streaming input adapter for `agg_stream` (`GROUP BY`, `COUNT(*)`, `SELECT DISTINCT`) over a
+/// concrete table/CTE, a streamable derived subquery, or a chunked `CROSS JOIN`.
+pub(super) enum StreamedFrom<'a, 'ctx> {
+    Chunk {
+        source: ChunkSource,
+        schema: Arc<RowSchema>,
+    },
+    Derived {
+        plan: Box<StreamQueryPlan<'a, 'ctx>>,
+        schema: Arc<RowSchema>,
+    },
+    Cross {
+        source: ChunkSource,
+        left_schema: Arc<RowSchema>,
+        right_rows: Vec<EvalRow>,
+    },
+}
+
+impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
+    pub(super) fn resolve(
+        from: &'a [TableWithJoins],
+        ctx: &ExecContext<'ctx>,
+    ) -> BqResult<Option<(Self, Arc<RowSchema>)>> {
+        if let [only] = from {
+            if only.joins.is_empty() {
+                if let Some((source, schema)) = resolve_chunk_source(&only.relation, ctx)? {
+                    return Ok(Some((
+                        Self::Chunk {
+                            source,
+                            schema: Arc::clone(&schema),
+                        },
+                        schema,
+                    )));
+                }
+                if let TableFactor::Derived { query, alias, .. } = &only.relation {
+                    if let Some(plan) = plan_streamable_query(query, ctx)? {
+                        let qual: Option<Arc<str>> =
+                            alias.as_ref().map(|a| Arc::from(a.value.as_str()));
+                        let metas: Vec<ColMeta> = plan
+                            .columns()
+                            .iter()
+                            .map(|c| ColMeta {
+                                qualifier: qual.clone(),
+                                name: Arc::from(c.name.as_str()),
+                                ty: c.ty.clone(),
+                                is_range_var: false,
+                            })
+                            .collect();
+                        let schema = RowSchema::from_cols(metas);
+                        return Ok(Some((
+                            Self::Derived {
+                                plan: Box::new(plan),
+                                schema: Arc::clone(&schema),
+                            },
+                            schema,
+                        )));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+
+        let Some(tail) = split_trailing_cross(from) else {
+            return Ok(None);
+        };
+        let [only_prefix] = tail.prefix_from.as_slice() else {
+            return Ok(None);
+        };
+        if !only_prefix.joins.is_empty() {
+            return Ok(None);
+        }
+        let Some((source, left_schema)) = resolve_chunk_source(&only_prefix.relation, ctx)? else {
+            return Ok(None);
+        };
+        if is_correlated_array_for_schema(tail.right_factor, &left_schema) {
+            return Ok(None);
+        }
+        let right_rows = eval_table_factor(tail.right_factor, None, ctx)?;
+        let right_schema = right_rows.first().map(null_out_eval_row).map_or_else(
+            || infer_table_factor_schema(tail.right_factor, None, ctx),
+            Ok,
+        )?;
+        let combined = RowSchema::concat(&left_schema, &right_schema.schema);
+        Ok(Some((
+            Self::Cross {
+                source,
+                left_schema,
+                right_rows,
+            },
+            combined,
+        )))
+    }
+
+    pub(super) fn for_each_row_ref(
+        self,
+        ctx: &ExecContext<'_>,
+        mut f: impl FnMut(RowRef<'_>) -> BqResult<bool>,
+    ) -> BqResult<()> {
+        match self {
+            Self::Chunk { source, schema } => source.for_each_row(ctx.storage, |raw_row| {
+                f(RowRef::Borrowed {
+                    schema: &schema,
+                    values: raw_row.as_slice(),
+                    pseudo_values: &[],
+                })
+            }),
+            Self::Derived { plan, schema } => {
+                let mut stopped = false;
+                plan.execute(|row_vals| {
+                    if stopped {
+                        return Ok(());
+                    }
+                    let keep = f(RowRef::Borrowed {
+                        schema: &schema,
+                        values: row_vals.as_slice(),
+                        pseudo_values: &[],
+                    })?;
+                    if !keep {
+                        stopped = true;
+                    }
+                    Ok(())
+                })
+            }
+            Self::Cross {
+                source,
+                left_schema,
+                right_rows,
+            } => {
+                if right_rows.is_empty() {
+                    return Ok(());
+                }
+                let mut lrow = EvalRow::from_schema(left_schema, Vec::new());
+                source.for_each_row(ctx.storage, |raw_row| {
+                    lrow.values.clone_from(raw_row);
+                    for rrow in &right_rows {
+                        if !f(RowRef::Joined {
+                            left: &lrow,
+                            right: rrow,
+                        })? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })
+            }
+        }
+    }
 }
