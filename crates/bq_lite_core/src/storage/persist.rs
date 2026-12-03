@@ -12,6 +12,7 @@ use crate::storage::chunk_store::{
     advance_chunk_id_past, ChunkHandle, ChunkId, ChunkStore, MemoryCompressedStore, RedbSpillStore,
     CHUNKS_V3_TABLE, DEFAULT_COMPRESSED_CACHE_BYTES, DEFAULT_DISK_CACHE_BYTES,
 };
+use crate::storage::persist_jobs;
 use crate::storage::{Row, RowChunk, StorageEngine, TableSnapshot, TableStorage, TableVersion};
 
 const SNAPSHOT_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_snapshot");
@@ -22,8 +23,6 @@ const CATALOG_V2_TABLE: TableDefinition<'_, &str, &[u8]> =
 const CATALOG_V2_KEY: &str = "catalog";
 const TABLES_V2_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_tables_v2");
 const TABLES_V3_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_tables_v3");
-const JOBS_META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_jobs_v1");
-const JOBS_META_KEY: &str = "jobs";
 
 const REDB_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
 const COMPACT_EVERY_WRITES: usize = 256;
@@ -115,37 +114,40 @@ impl PersistHandle {
         self.writes_since_compact = 0;
     }
 
-    /// Persists an opaque job-history metadata blob alongside catalog/table state.
-    pub fn save_jobs_blob(&self, bytes: &[u8]) -> BqResult<()> {
-        let write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| BqError::internal(format!("redb jobs write txn failed: {e}")))?;
-        {
-            let mut tbl = write_txn
-                .open_table(JOBS_META_TABLE)
-                .map_err(|e| BqError::internal(format!("redb open jobs table failed: {e}")))?;
-            tbl.insert(JOBS_META_KEY, bytes)
-                .map_err(|e| BqError::internal(format!("redb jobs insert failed: {e}")))?;
-        }
-        write_txn
-            .commit()
-            .map_err(|e| BqError::internal(format!("redb jobs commit failed: {e}")))?;
-        Ok(())
+    /// Persists one finished job record by monotonic sequence key and deletes evicted keys.
+    pub fn put_job(&self, seq: u64, payload: &[u8], evict_seqs: &[u64]) -> BqResult<()> {
+        persist_jobs::put_job(&self.db, seq, payload, evict_seqs)
     }
 
-    /// Loads the previously persisted job-history metadata blob, if any.
+    /// Migrates legacy V1 job records into V2 per-job keys and drops the legacy V1 table.
+    pub fn migrate_jobs_to_v2(&self, entries: &[(u64, Vec<u8>)]) -> BqResult<()> {
+        persist_jobs::migrate_jobs_to_v2(&self.db, entries)
+    }
+
+    /// Loads all persisted V2 job records in ascending sequence order.
+    pub fn load_jobs_v2(&self) -> BqResult<Vec<(u64, Vec<u8>)>> {
+        persist_jobs::load_jobs_v2(&self.db)
+    }
+
+    /// Returns the total compressed bytes stored across all entries in the V2 jobs table.
+    pub fn persisted_jobs_bytes(&self) -> BqResult<u64> {
+        persist_jobs::persisted_jobs_bytes(&self.db)
+    }
+
+    /// Loads the legacy V1 single-blob job-history payload, if present (for migration).
     pub fn load_jobs_blob(&self) -> BqResult<Option<Vec<u8>>> {
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| BqError::internal(format!("redb jobs read txn failed: {e}")))?;
-        let Ok(tbl) = read_txn.open_table(JOBS_META_TABLE) else {
-            return Ok(None);
-        };
-        tbl.get(JOBS_META_KEY)
-            .map_err(|e| BqError::internal(format!("redb jobs get failed: {e}")))
-            .map(|opt| opt.map(|g| g.value().to_vec()))
+        persist_jobs::load_jobs_v1_blob(&self.db)
+    }
+
+    /// Writes a legacy V1 single-blob job payload (for migration compatibility tests).
+    #[doc(hidden)]
+    pub fn save_legacy_jobs_v1_blob(&self, bytes: &[u8]) -> BqResult<()> {
+        persist_jobs::save_jobs_v1_blob(&self.db, bytes)
+    }
+
+    /// Deletes all persisted job history (both V2 and any legacy V1 table).
+    pub fn clear_jobs(&self) -> BqResult<()> {
+        persist_jobs::clear_jobs(&self.db)
     }
 }
 
