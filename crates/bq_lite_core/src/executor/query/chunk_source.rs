@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::ast::{TableFactor, TableWithJoins};
+use crate::ast::{Expr, TableFactor, TableWithJoins};
 use crate::catalog::{TableKind, TableRef};
 use crate::error::BqResult;
 use crate::executor::context::{ColMeta, CteData, EvalRow, ExecContext, RowRef, RowSchema};
@@ -8,8 +8,50 @@ use crate::storage::{Row, StorageEngine};
 
 use super::cross_stream::{is_correlated_array_for_schema, split_trailing_cross};
 use super::from::{build_concrete_schema, eval_table_factor};
+use super::join_stream::{plan_join_stream, JoinStreamPlan};
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
+use super::sort::eval_limit_offset_bounds;
 use super::stream_sink::{plan_streamable_query, StreamQueryPlan};
+
+pub(super) struct StreamBounds {
+    skip: usize,
+    take: Option<usize>,
+    seen: usize,
+    emitted: usize,
+}
+
+impl StreamBounds {
+    pub(super) fn from_limit_offset(
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+        ctx: &ExecContext<'_>,
+    ) -> BqResult<Self> {
+        let (skip, take) = eval_limit_offset_bounds(limit, offset, ctx)?;
+        Ok(Self {
+            skip,
+            take,
+            seen: 0,
+            emitted: 0,
+        })
+    }
+
+    pub(super) const fn done(&self) -> bool {
+        match self.take {
+            Some(lim) => self.emitted >= lim,
+            None => false,
+        }
+    }
+
+    pub(super) fn accept(&mut self) -> bool {
+        let cur = self.seen;
+        self.seen = self.seen.saturating_add(1);
+        if cur < self.skip || self.done() {
+            return false;
+        }
+        self.emitted = self.emitted.saturating_add(1);
+        true
+    }
+}
 
 /// Unified chunked scan source over either a concrete table or a (possibly spilled) CTE.
 pub(super) enum ChunkSource {
@@ -131,6 +173,7 @@ pub(super) enum StreamedFrom<'a, 'ctx> {
         left_schema: Arc<RowSchema>,
         right_rows: Vec<EvalRow>,
     },
+    JoinChain(JoinStreamPlan<'a>),
 }
 
 impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
@@ -175,6 +218,11 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                 }
                 return Ok(None);
             }
+        }
+
+        if let Some(plan) = plan_join_stream(from, ctx)? {
+            let schema = Arc::clone(plan.out_schema());
+            return Ok(Some((Self::JoinChain(plan), schema)));
         }
 
         let Some(tail) = split_trailing_cross(from) else {
@@ -260,6 +308,13 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                     Ok(true)
                 })
             }
+            Self::JoinChain(plan) => plan.for_each_row(ctx, |row| {
+                f(RowRef::Borrowed {
+                    schema: &row.schema,
+                    values: row.values.as_slice(),
+                    pseudo_values: row.pseudo_values.as_slice(),
+                })
+            }),
         }
     }
 }
