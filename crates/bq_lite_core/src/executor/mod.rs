@@ -13,6 +13,7 @@ mod row_schema;
 mod scalar;
 mod script;
 
+pub use ddl::PreparedCtas;
 pub use engine::Engine;
 pub use result::{QueryColumn, QueryResult};
 pub use scalar::{is_scalar_registered, registered_scalar_functions};

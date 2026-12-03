@@ -21,6 +21,8 @@ use crate::types::{BqType, BqValue};
 
 pub(in crate::executor) use external_load::load_external_rows;
 use external_load::{exec_alter_schema, exec_alter_view, exec_load_data};
+pub use table::PreparedCtas;
+pub(in crate::executor) use table::{commit_prepared_ctas, prepare_ctas_table};
 use table::{eval_options, exec_alter_table, exec_create_table};
 
 #[expect(

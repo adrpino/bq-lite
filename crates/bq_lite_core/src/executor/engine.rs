@@ -302,6 +302,32 @@ impl Engine {
     }
 
     /// Executes a single `GoogleSQL` statement.
+    /// Prepares a non-temp standard `CREATE [OR REPLACE] TABLE ... AS SELECT ...` statement
+    /// lock-free on a read snapshot so callers only hold a write lock during [`Self::commit_prepared_ctas`].
+    pub fn prepare_ctas_with_params(
+        &self,
+        stmt: &crate::ast::CreateTableStmt,
+        named_params: &BTreeMap<String, BqValue>,
+        positional_params: &[BqValue],
+    ) -> BqResult<super::ddl::PreparedCtas> {
+        let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
+        let bindings = ScriptBindings {
+            vars: None,
+            params: Some(named_params),
+            positional: positional_params,
+            allow_local_file_uris: self.governance.allow_local_file_uris,
+        };
+        super::ddl::prepare_ctas_table(stmt, &self.catalog, &self.storage, bindings)
+    }
+
+    /// Atomically commits a [`super::ddl::PreparedCtas`] into this engine.
+    pub fn commit_prepared_ctas(
+        &mut self,
+        prepared: super::ddl::PreparedCtas,
+    ) -> BqResult<QueryResult> {
+        super::ddl::commit_prepared_ctas(prepared, &mut self.catalog, &mut self.storage)
+    }
+
     pub fn exec(&mut self, sql: &str) -> BqResult<QueryResult> {
         let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
         let stmt = parse_statement(sql)?;

@@ -463,6 +463,18 @@ pub(super) fn build_jobs(
                 ),
                 binding(
                     qual,
+                    "start_time",
+                    BqType::Timestamp,
+                    j.start_time.map_or(BqValue::Null, BqValue::Timestamp),
+                ),
+                binding(
+                    qual,
+                    "end_time",
+                    BqType::Timestamp,
+                    j.end_time.map_or(BqValue::Null, BqValue::Timestamp),
+                ),
+                binding(
+                    qual,
                     "total_bytes_processed",
                     BqType::Int64,
                     BqValue::Int64(j.total_bytes_processed),

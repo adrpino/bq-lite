@@ -78,6 +78,8 @@ pub struct JobMetadataEntry {
     pub state: String,
     pub query: Option<String>,
     pub creation_time: DateTime<Utc>,
+    pub start_time: Option<DateTime<Utc>>,
+    pub end_time: Option<DateTime<Utc>>,
     pub total_bytes_processed: i64,
     pub error_message: Option<String>,
 }

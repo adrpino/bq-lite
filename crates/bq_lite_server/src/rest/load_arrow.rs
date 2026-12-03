@@ -294,12 +294,15 @@ fn execute_load_job(
         .and_then(JsonValue::as_str)
         .unwrap_or("US")
         .to_owned();
+    let now = Utc::now();
     Ok(JobRecord {
         job_id,
         project_id: project_id.to_owned(),
         location,
         state: JobStatus::Done,
-        created_at: Utc::now(),
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
         result: Some(std::sync::Arc::new(QueryResult::empty())),
         error: None,
         total_bytes_processed: 0,

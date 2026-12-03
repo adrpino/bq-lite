@@ -22,6 +22,8 @@ const CATALOG_V2_TABLE: TableDefinition<'_, &str, &[u8]> =
 const CATALOG_V2_KEY: &str = "catalog";
 const TABLES_V2_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_tables_v2");
 const TABLES_V3_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_tables_v3");
+const JOBS_META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("bq_lite_jobs_v1");
+const JOBS_META_KEY: &str = "jobs";
 
 const REDB_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
 const COMPACT_EVERY_WRITES: usize = 256;
@@ -111,6 +113,39 @@ impl PersistHandle {
     pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.writes_since_compact = 0;
+    }
+
+    /// Persists an opaque job-history metadata blob alongside catalog/table state.
+    pub fn save_jobs_blob(&self, bytes: &[u8]) -> BqResult<()> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| BqError::internal(format!("redb jobs write txn failed: {e}")))?;
+        {
+            let mut tbl = write_txn
+                .open_table(JOBS_META_TABLE)
+                .map_err(|e| BqError::internal(format!("redb open jobs table failed: {e}")))?;
+            tbl.insert(JOBS_META_KEY, bytes)
+                .map_err(|e| BqError::internal(format!("redb jobs insert failed: {e}")))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| BqError::internal(format!("redb jobs commit failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads the previously persisted job-history metadata blob, if any.
+    pub fn load_jobs_blob(&self) -> BqResult<Option<Vec<u8>>> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| BqError::internal(format!("redb jobs read txn failed: {e}")))?;
+        let Ok(tbl) = read_txn.open_table(JOBS_META_TABLE) else {
+            return Ok(None);
+        };
+        tbl.get(JOBS_META_KEY)
+            .map_err(|e| BqError::internal(format!("redb jobs get failed: {e}")))
+            .map(|opt| opt.map(|g| g.value().to_vec()))
     }
 }
 

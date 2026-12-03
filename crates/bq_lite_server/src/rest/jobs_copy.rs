@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use bq_lite_core::ast::{CreateTableKind, CreateTableStmt, Statement};
 use bq_lite_core::catalog::{ColumnSchema, TableKind, TableMeta, TableRef};
 use bq_lite_core::parser::parse_script;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, QueryResult};
@@ -8,10 +9,14 @@ use serde_json::Value as JsonValue;
 
 use crate::state::{JobRecord, JobStatus, ServerState};
 
-/// Executes SQL against `ServerState`. Pure read-only queries (`SELECT`/`WITH`/`FROM` without a
-/// `destinationTable`) execute lock-free on an O(1) `CoW` snapshot via `spawn_blocking` so
-/// concurrent readers parallelize across CPU cores without blocking each other or writers.
-/// Returns `(QueryResult, mutated)` so callers skip persistence on read-only queries.
+/// Executes SQL against `ServerState` without blocking concurrent readers or metadata calls:
+/// - Read-only `SELECT`s and `SELECT`s with `destinationTable` execute lock-free on an O(1) `CoW`
+///   snapshot, taking the write lock only for the brief destination table commit.
+/// - Single-statement non-temp `CREATE [OR REPLACE] TABLE ... AS SELECT ...` prepares chunks
+///   lock-free on a read snapshot and commits table metadata atomically under a sub-millisecond
+///   write lock.
+/// - Other DML/DDL/scripts serialize via `state.write_lock`, run on a `CoW` fork outside
+///   `state.engine.write()`, and swap the fork back under a microsecond write lock.
 pub(super) async fn execute_query_parallel(
     state: &ServerState,
     sql: String,
@@ -21,37 +26,112 @@ pub(super) async fn execute_query_parallel(
     dest: Option<(String, JsonValue)>,
 ) -> BqResult<(QueryResult, bool)> {
     let stmts = parse_script(&sql)?;
-    let is_read_only = dest.is_none()
-        && stmts.len() == 1
-        && matches!(stmts.first(), Some(bq_lite_core::ast::Statement::Query(_)));
-
-    if is_read_only {
-        let mut snapshot = state.engine.read().fork_isolated();
-        let qr = tokio::task::spawn_blocking(move || {
-            if default_ds.is_some() {
-                snapshot.catalog_mut().set_default_dataset(default_ds);
+    if stmts.len() == 1 {
+        match stmts.first() {
+            Some(Statement::Query(_)) => {
+                return execute_single_query_lock_free(state, sql, default_ds, named, pos, dest)
+                    .await;
             }
-            snapshot.query_with_params(&sql, &named, &pos)
-        })
-        .await
-        .map_err(|e| BqError::internal(format!("Query worker join error: {e}")))??;
-        return Ok((qr, false));
+            Some(Statement::CreateTable(ct))
+                if dest.is_none()
+                    && !ct.temp
+                    && ct.kind == CreateTableKind::Table
+                    && ct.as_query.is_some() =>
+            {
+                return execute_ctas_lock_free(state, (**ct).clone(), default_ds, named, pos).await;
+            }
+            _ => {}
+        }
     }
 
     let state_clone = state.clone();
+    let start_epoch = state.reset_epoch();
     let qr = tokio::task::spawn_blocking(move || {
-        let mut eng = state_clone.engine.write();
-        let mut fork = eng.fork_isolated();
+        let _w = state_clone.write_lock.lock();
+        if state_clone.reset_epoch() != start_epoch {
+            return Err(BqError::internal("Server was reset during job execution"));
+        }
+        let mut fork = state_clone.engine.read().fork_isolated();
         let qr = run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos)?;
         if let Some((project_id, query_cfg)) = dest {
             apply_query_destination(&mut fork, &project_id, &query_cfg, &qr)?;
         }
+        let mut eng = state_clone.engine.write();
         *eng = fork;
         drop(eng);
         BqResult::Ok(qr)
     })
     .await
     .map_err(|e| BqError::internal(format!("Query worker join error: {e}")))??;
+    Ok((qr, true))
+}
+
+async fn execute_single_query_lock_free(
+    state: &ServerState,
+    sql: String,
+    default_ds: Option<String>,
+    named: BTreeMap<String, BqValue>,
+    pos: Vec<BqValue>,
+    dest: Option<(String, JsonValue)>,
+) -> BqResult<(QueryResult, bool)> {
+    let start_epoch = state.reset_epoch();
+    let mut snapshot = state.engine.read().fork_isolated();
+    let state_clone = state.clone();
+    let has_dest = dest.is_some();
+    let qr = tokio::task::spawn_blocking(move || {
+        if default_ds.is_some() {
+            snapshot.catalog_mut().set_default_dataset(default_ds);
+        }
+        let qr = snapshot.query_with_params(&sql, &named, &pos)?;
+        drop(snapshot);
+        if let Some((project_id, query_cfg)) = dest {
+            let _w = state_clone.write_lock.lock();
+            if state_clone.reset_epoch() != start_epoch {
+                return Err(BqError::internal("Server was reset during job execution"));
+            }
+            let mut eng = state_clone.engine.write();
+            apply_query_destination(&mut eng, &project_id, &query_cfg, &qr)?;
+        }
+        BqResult::Ok(qr)
+    })
+    .await
+    .map_err(|e| BqError::internal(format!("Query worker join error: {e}")))??;
+    Ok((qr, has_dest))
+}
+
+async fn execute_ctas_lock_free(
+    state: &ServerState,
+    ct: CreateTableStmt,
+    default_ds: Option<String>,
+    named: BTreeMap<String, BqValue>,
+    pos: Vec<BqValue>,
+) -> BqResult<(QueryResult, bool)> {
+    let start_epoch = state.reset_epoch();
+    let mut snapshot = state.engine.read().fork_isolated();
+    let state_clone = state.clone();
+    let qr = tokio::task::spawn_blocking(move || {
+        if default_ds.is_some() {
+            snapshot.catalog_mut().set_default_dataset(default_ds);
+        }
+        let prepared = match snapshot.prepare_ctas_with_params(&ct, &named, &pos) {
+            Ok(p) => p,
+            Err(err) => {
+                drop(snapshot);
+                state_clone.engine.read().storage().gc_orphaned_chunks();
+                return Err(err);
+            }
+        };
+        drop(snapshot);
+        let _w = state_clone.write_lock.lock();
+        if state_clone.reset_epoch() != start_epoch {
+            state_clone.engine.read().storage().gc_orphaned_chunks();
+            return Err(BqError::internal("Server was reset during job execution"));
+        }
+        let mut eng = state_clone.engine.write();
+        eng.commit_prepared_ctas(prepared)
+    })
+    .await
+    .map_err(|e| BqError::internal(format!("CTAS worker join error: {e}")))??;
     Ok((qr, true))
 }
 
@@ -80,9 +160,7 @@ fn run_sql_on_fork(
     if default_ds.is_some() {
         fork.catalog_mut().set_default_dataset(default_ds);
     }
-    let res = if stmts.len() == 1
-        && matches!(stmts.first(), Some(bq_lite_core::ast::Statement::Query(_)))
-    {
+    let res = if stmts.len() == 1 && matches!(stmts.first(), Some(Statement::Query(_))) {
         fork.query_with_params(sql, named, pos)
     } else {
         let r = fork.exec_script_with_params(sql, named, pos);
@@ -151,12 +229,15 @@ pub(super) fn execute_copy_job(
     drop(eng);
     state.persist_if_enabled();
 
+    let now = Utc::now();
     Ok(JobRecord {
         job_id,
         project_id: project_id.to_owned(),
         location,
         state: JobStatus::Done,
-        created_at: Utc::now(),
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
         result: Some(std::sync::Arc::new(QueryResult::empty())),
         error: None,
         total_bytes_processed: 0,
