@@ -8,7 +8,7 @@ use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::{BqStructFieldValue, BqType, BqValue};
 
 use super::lambda::infer_expr_col_name;
-use super::{coerce_to_expr_supertype, eval_expr, eval_expr_ref};
+use super::{coerce_to_expr_supertype_ref, eval_expr, eval_expr_ref};
 
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -186,13 +186,12 @@ fn eval_short_circuit_fn(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let owned = row.as_eval_row();
     let res = match upper {
-        "IF" => eval_if_short_circuit(call, owned.as_ref(), ctx),
-        "COALESCE" => eval_coalesce_short_circuit(call, owned.as_ref(), ctx),
-        "IFNULL" => eval_ifnull_short_circuit(call, owned.as_ref(), ctx),
-        "NULLIF" => eval_nullif_typed(call, owned.as_ref(), ctx),
-        _ => eval_range_call_typed(call, owned.as_ref(), ctx),
+        "IF" => eval_if_short_circuit(call, row, ctx),
+        "COALESCE" => eval_coalesce_short_circuit(call, row, ctx),
+        "IFNULL" => eval_ifnull_short_circuit(call, row, ctx),
+        "NULLIF" => eval_nullif_typed(call, row, ctx),
+        _ => eval_range_call_typed(call, row, ctx),
     };
     match res {
         Ok(val) => Ok(val),
@@ -268,16 +267,16 @@ fn extract_date_part_arg(expr: &Expr) -> Option<String> {
 )]
 fn eval_if_short_circuit(
     call: &FunctionCall,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let [cond_arg, t_arg, f_arg] = call.args.as_slice() else {
         return Err(BqError::query("IF expects 3 arguments"));
     };
-    let cond = eval_expr(&cond_arg.expr, row, ctx)?;
+    let cond = eval_expr_ref(&cond_arg.expr, row, ctx)?;
     let val = match cond {
-        BqValue::Bool(true) => eval_expr(&t_arg.expr, row, ctx)?,
-        BqValue::Bool(false) | BqValue::Null => eval_expr(&f_arg.expr, row, ctx)?,
+        BqValue::Bool(true) => eval_expr_ref(&t_arg.expr, row, ctx)?,
+        BqValue::Bool(false) | BqValue::Null => eval_expr_ref(&f_arg.expr, row, ctx)?,
         other => {
             return Err(BqError::query(format!(
                 "IF condition must be BOOL, got {}",
@@ -285,7 +284,7 @@ fn eval_if_short_circuit(
             )))
         }
     };
-    coerce_to_expr_supertype(val, &[&t_arg.expr, &f_arg.expr], row, ctx)
+    coerce_to_expr_supertype_ref(val, &[&t_arg.expr, &f_arg.expr], row, ctx)
 }
 
 #[expect(
@@ -294,17 +293,18 @@ fn eval_if_short_circuit(
 )]
 fn eval_range_call_typed(
     call: &FunctionCall,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let [s_arg, e_arg] = call.args.as_slice() else {
         return Err(BqError::query("RANGE expects 2 arguments"));
     };
-    let start = eval_expr(&s_arg.expr, row, ctx)?;
-    let end = eval_expr(&e_arg.expr, row, ctx)?;
+    let start = eval_expr_ref(&s_arg.expr, row, ctx)?;
+    let end = eval_expr_ref(&e_arg.expr, row, ctx)?;
     if start.is_null() && end.is_null() {
-        let t1 = crate::executor::query::infer_expr_type_public(&s_arg.expr, row, ctx);
-        let t2 = crate::executor::query::infer_expr_type_public(&e_arg.expr, row, ctx);
+        let owned = row.as_eval_row();
+        let t1 = crate::executor::query::infer_expr_type_public(&s_arg.expr, owned.as_ref(), ctx);
+        let t2 = crate::executor::query::infer_expr_type_public(&e_arg.expr, owned.as_ref(), ctx);
         let inferred = if matches!(t1, BqType::UntypedNull) {
             t2
         } else {
@@ -330,14 +330,14 @@ fn eval_range_call_typed(
 
 fn eval_coalesce_short_circuit(
     call: &FunctionCall,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let branch_exprs: Vec<&Expr> = call.args.iter().map(|a| &a.expr).collect();
     for arg in &call.args {
-        let val = eval_expr(&arg.expr, row, ctx)?;
+        let val = eval_expr_ref(&arg.expr, row, ctx)?;
         if !val.is_null() {
-            return coerce_to_expr_supertype(val, &branch_exprs, row, ctx);
+            return coerce_to_expr_supertype_ref(val, &branch_exprs, row, ctx);
         }
     }
     Ok(BqValue::Null)
@@ -345,31 +345,31 @@ fn eval_coalesce_short_circuit(
 
 fn eval_ifnull_short_circuit(
     call: &FunctionCall,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let [a_arg, b_arg] = call.args.as_slice() else {
         return Err(BqError::query("IFNULL expects 2 arguments"));
     };
-    let a = eval_expr(&a_arg.expr, row, ctx)?;
+    let a = eval_expr_ref(&a_arg.expr, row, ctx)?;
     let val = if a.is_null() {
-        eval_expr(&b_arg.expr, row, ctx)?
+        eval_expr_ref(&b_arg.expr, row, ctx)?
     } else {
         a
     };
-    coerce_to_expr_supertype(val, &[&a_arg.expr, &b_arg.expr], row, ctx)
+    coerce_to_expr_supertype_ref(val, &[&a_arg.expr, &b_arg.expr], row, ctx)
 }
 
 fn eval_nullif_typed(
     call: &FunctionCall,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let [a_arg, b_arg] = call.args.as_slice() else {
         return Err(BqError::query("NULLIF expects 2 arguments"));
     };
-    let a = eval_expr(&a_arg.expr, row, ctx)?;
-    let b = eval_expr(&b_arg.expr, row, ctx)?;
+    let a = eval_expr_ref(&a_arg.expr, row, ctx)?;
+    let b = eval_expr_ref(&b_arg.expr, row, ctx)?;
     let val = if a.is_null() || b.is_null() {
         a
     } else if super::values_equal(&a, &b)? {
@@ -377,7 +377,7 @@ fn eval_nullif_typed(
     } else {
         a
     };
-    coerce_to_expr_supertype(val, &[&a_arg.expr, &b_arg.expr], row, ctx)
+    coerce_to_expr_supertype_ref(val, &[&a_arg.expr, &b_arg.expr], row, ctx)
 }
 
 pub(in crate::executor) fn lookup_udf_return_type(
@@ -561,13 +561,13 @@ fn eval_js_udf_dispatch(
 pub(super) fn eval_array_literal(
     elem_type: Option<&crate::ast::DataTypeAst>,
     elements: &[Expr],
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let mut values = Vec::with_capacity(elements.len());
     let mut types = Vec::with_capacity(elements.len());
     for el in elements {
-        let v = eval_expr(el, row, ctx)?;
+        let v = eval_expr_ref(el, row, ctx)?;
         types.push(v.infer_type()?);
         values.push(v);
     }
@@ -647,12 +647,12 @@ fn infer_array_elem_type(types: &[BqType], elements: &[Expr]) -> BqResult<BqType
 pub(super) fn eval_struct_literal(
     explicit_type: Option<&crate::ast::DataTypeAst>,
     fields: &[StructFieldExpr],
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let mut out = Vec::with_capacity(fields.len());
     for field in fields {
-        let value = eval_expr(&field.expr, row, ctx)?;
+        let value = eval_expr_ref(&field.expr, row, ctx)?;
         let name = field
             .name
             .as_ref()

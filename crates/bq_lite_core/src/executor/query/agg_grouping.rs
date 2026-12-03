@@ -537,6 +537,7 @@ pub(super) fn attach_grouped_order_by(
                 rolled_up: &bucket.rolled_up_keys,
                 direct_select: &bucket.direct_select_keys,
                 select_aliases: Some(alias_map),
+                precomputed: &bucket.precomputed,
             };
             if let Ok(val) = eval_grouped_expr(&ob.expr, bucket.rows.as_slice(), &keys, ctx) {
                 vals.push(val);

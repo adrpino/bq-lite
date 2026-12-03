@@ -1,15 +1,15 @@
-use crate::ast::{BinaryOp, Expr, InTarget, StructFieldExpr, UnaryOp, WhenBranch};
+use crate::ast::{BinaryOp, Expr, InTarget, StructFieldExpr};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext};
 use crate::executor::evaluator::{
     access_struct_field, combine_logical, eval_binary, eval_expr, eval_extract_value,
     eval_in_values, eval_is_test, eval_subscript_values, like_match_values, to_opt_bool,
-    values_equal,
 };
 use crate::executor::query::execute_query;
 use crate::types::{BqStructFieldValue, BqValue};
 
 use super::agg::GroupedKeys;
+use super::agg_batch::{eval_grouped_case, eval_unary_val};
 use super::agg_builtins::{eval_aggregate_call, is_aggregate_name};
 use super::agg_grouping::{expr_eq_gb, expr_subcols_covered_by_keys};
 use super::exec_util::RowSlice;
@@ -119,6 +119,7 @@ fn eval_grouped_with_expr(
             rolled_up: keys.rolled_up,
             direct_select: keys.direct_select,
             select_aliases: keys.select_aliases,
+            precomputed: keys.precomputed,
         };
         let val = eval_grouped_expr(b_expr, bucket, &cur_keys, ctx)?;
         let ident_expr = Expr::Ident(name.clone());
@@ -130,6 +131,7 @@ fn eval_grouped_with_expr(
         rolled_up: keys.rolled_up,
         direct_select: keys.direct_select,
         select_aliases: keys.select_aliases,
+        precomputed: keys.precomputed,
     };
     eval_grouped_expr(body, bucket, &final_keys, ctx)
 }
@@ -148,6 +150,7 @@ fn eval_grouped_ident(
                 rolled_up: keys.rolled_up,
                 direct_select: keys.direct_select,
                 select_aliases: None,
+                precomputed: keys.precomputed,
             };
             return eval_grouped_expr(aliased, bucket, &next_keys, ctx);
         }
@@ -317,7 +320,7 @@ fn eval_grouped_compound(
             let le = to_opt_bool(&eval_binary(BinaryOp::Lte, v, hi)?)?;
             let res = combine_logical(BinaryOp::And, ge, le);
             if *negated {
-                eval_unary_val(UnaryOp::Not, res)
+                eval_unary_val(crate::ast::UnaryOp::Not, res)
             } else {
                 Ok(res)
             }
@@ -497,6 +500,13 @@ fn eval_grouped_fn(
         return eval_grouping_fn(call, keys);
     }
     if is_aggregate_name(&name) {
+        if let Some((_, val)) = keys
+            .precomputed
+            .iter()
+            .find(|(fc, _)| std::ptr::eq(*fc, call))
+        {
+            return Ok(val.clone());
+        }
         let nested_agg = call
             .args
             .iter()
@@ -634,58 +644,4 @@ fn eval_grouping_fn(call: &crate::ast::FunctionCall, keys: &GroupedKeys<'_>) -> 
         ));
     }
     Ok(BqValue::Int64(i64::from(!is_active)))
-}
-
-fn eval_unary_val(op: UnaryOp, val: BqValue) -> BqResult<BqValue> {
-    if val.is_null() {
-        return Ok(BqValue::Null);
-    }
-    match (op, val) {
-        (UnaryOp::Not, BqValue::Bool(b)) => Ok(BqValue::Bool(!b)),
-        (UnaryOp::Minus, BqValue::Int64(n)) => Ok(BqValue::Int64(-n)),
-        (UnaryOp::Minus, BqValue::Float64(f)) => Ok(BqValue::Float64(-f)),
-        (UnaryOp::Plus, v) => Ok(v),
-        _ => Err(BqError::query(
-            "Unsupported unary operator in grouped expression",
-        )),
-    }
-}
-
-fn eval_grouped_case(
-    operand: Option<&Expr>,
-    whens: &[WhenBranch],
-    else_result: Option<&Expr>,
-    bucket: RowSlice<'_>,
-    keys: &GroupedKeys<'_>,
-    ctx: &ExecContext<'_>,
-) -> BqResult<BqValue> {
-    let op_val = operand
-        .map(|e| eval_grouped_expr(e, bucket, keys, ctx))
-        .transpose()?;
-    let empty_row = EvalRow::default();
-    let sample = bucket.first().unwrap_or(&empty_row);
-    let mut result_exprs: Vec<&Expr> = whens.iter().map(|w| &w.result).collect();
-    if let Some(e) = else_result {
-        result_exprs.push(e);
-    }
-    for w in whens {
-        let cond = eval_grouped_expr(&w.condition, bucket, keys, ctx)?;
-        let matched = match &op_val {
-            Some(ov) => !ov.is_null() && !cond.is_null() && values_equal(ov, &cond)?,
-            None => matches!(cond, BqValue::Bool(true)),
-        };
-        if matched {
-            let val = eval_grouped_expr(&w.result, bucket, keys, ctx)?;
-            return crate::executor::evaluator::coerce_to_expr_supertype(
-                val,
-                &result_exprs,
-                sample,
-                ctx,
-            );
-        }
-    }
-    let val = else_result.map_or(Ok(BqValue::Null), |e| {
-        eval_grouped_expr(e, bucket, keys, ctx)
-    })?;
-    crate::executor::evaluator::coerce_to_expr_supertype(val, &result_exprs, sample, ctx)
 }

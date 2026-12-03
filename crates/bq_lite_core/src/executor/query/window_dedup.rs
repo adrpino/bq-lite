@@ -138,6 +138,80 @@ pub(super) fn expr_idents_in_schema(expr: &Expr, schema: &RowSchema) -> bool {
                     .iter()
                     .all(|a| expr_idents_in_schema(&a.expr, schema))
         }
+        _ => expr_idents_in_schema_compound(expr, schema),
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only compound scalar expressions whose identifiers exist directly in schema qualify"
+)]
+fn expr_idents_in_schema_compound(expr: &Expr, schema: &RowSchema) -> bool {
+    match expr {
+        Expr::StructLiteral { fields, .. } => fields
+            .iter()
+            .all(|f| expr_idents_in_schema(&f.expr, schema)),
+        Expr::ArrayLiteral { elements, .. } => {
+            elements.iter().all(|e| expr_idents_in_schema(e, schema))
+        }
+        Expr::Subscript {
+            expr: inner, index, ..
+        } => expr_idents_in_schema(inner, schema) && expr_idents_in_schema(index, schema),
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            expr_idents_in_schema(inner, schema)
+                && expr_idents_in_schema(low, schema)
+                && expr_idents_in_schema(high, schema)
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            ..
+        } => expr_idents_in_schema(inner, schema) && expr_idents_in_schema(pattern, schema),
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|o| expr_idents_in_schema(o, schema))
+                && whens.iter().all(|w| {
+                    expr_idents_in_schema(&w.condition, schema)
+                        && expr_idents_in_schema(&w.result, schema)
+                })
+                && else_result
+                    .as_deref()
+                    .is_none_or(|e| expr_idents_in_schema(e, schema))
+        }
+        Expr::Extract {
+            expr: inner,
+            time_zone,
+            ..
+        } => {
+            expr_idents_in_schema(inner, schema)
+                && time_zone
+                    .as_deref()
+                    .is_none_or(|tz| expr_idents_in_schema(tz, schema))
+        }
+        Expr::In {
+            expr: inner,
+            target,
+            ..
+        } => {
+            expr_idents_in_schema(inner, schema)
+                && match target {
+                    crate::ast::InTarget::List(items) => {
+                        items.iter().all(|i| expr_idents_in_schema(i, schema))
+                    }
+                    crate::ast::InTarget::Unnest(u) => expr_idents_in_schema(u, schema),
+                    crate::ast::InTarget::Subquery(_) => false,
+                }
+        }
         _ => false,
     }
 }

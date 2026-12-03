@@ -33,31 +33,34 @@ pub(in crate::executor) fn eval_with_clause(
             )));
         }
     }
-    let needed = enclosing_query
-        .filter(|_| !with.recursive)
-        .map(|q| compute_referenced_ctes(with, q));
+    let needed = enclosing_query.map(|q| compute_referenced_ctes(with, q));
     let order = if with.recursive {
         topo_order_ctes(&with.ctes)
     } else {
         (0..with.ctes.len()).collect()
     };
     let mut visible_ctes: BTreeSet<String> = ctx.ctes.keys().cloned().collect();
+    if with.recursive {
+        for cte in &with.ctes {
+            visible_ctes.insert(cte.name.value.to_ascii_lowercase());
+        }
+    }
     for idx in order {
         let Some(cte) = with.ctes.get(idx) else {
             continue;
         };
         let key = cte.name.value.to_ascii_lowercase();
-        if needed.as_ref().is_some_and(|set| !set.contains(&key)) {
-            validate_unused_cte_tables(&cte.query, &visible_ctes, ctx)?;
-            visible_ctes.insert(key);
-            continue;
-        }
         let is_self_rec = with.recursive && query_references_table(&cte.query, &key);
         if !is_self_rec && cte.depth_spec.is_some() {
             return Err(BqError::query(format!(
                 "Recursion depth modifier is not allowed for non-recursive CTE named {}",
                 cte.name.value
             )));
+        }
+        if needed.as_ref().is_some_and(|set| !set.contains(&key)) {
+            validate_unused_cte_tables(&cte.query, &visible_ctes, ctx)?;
+            visible_ctes.insert(key);
+            continue;
         }
         let cte_data = if is_self_rec {
             let mut qr = eval_recursive_cte(cte, ctx)?;
@@ -165,11 +168,17 @@ fn validate_unused_cte_tables(
 fn compute_referenced_ctes(with: &WithClause, query: &Query) -> BTreeSet<String> {
     let mut reachable = BTreeSet::new();
     collect_query_outer_refs(query, &mut reachable);
-    // Transitively pull in CTEs referenced by reachable CTEs (reverse order handles chaining).
-    for cte in with.ctes.iter().rev() {
-        let key = cte.name.value.to_ascii_lowercase();
-        if reachable.contains(&key) {
-            collect_query_table_refs(&cte.query, &mut reachable);
+    // Transitively pull in CTEs referenced by reachable CTEs (fixed-point handles forward/recursive chains).
+    loop {
+        let before = reachable.len();
+        for cte in &with.ctes {
+            let key = cte.name.value.to_ascii_lowercase();
+            if reachable.contains(&key) {
+                collect_query_table_refs(&cte.query, &mut reachable);
+            }
+        }
+        if reachable.len() == before {
+            break;
         }
     }
     reachable

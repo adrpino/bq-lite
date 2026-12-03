@@ -23,7 +23,9 @@ pub(super) use ops::{
     combine_logical, compare_values, eval_binary, eval_is_test, eval_unary, to_opt_bool,
     values_distinct_eq, values_equal,
 };
-pub(in crate::executor) use subquery::{coerce_to_expr_supertype, eval_like_quantified_values};
+pub(in crate::executor) use subquery::{
+    coerce_to_expr_supertype, coerce_to_expr_supertype_ref, eval_like_quantified_values,
+};
 use subquery::{
     eval_case_expr, eval_extract, eval_in_expr, eval_like_quantified_expr, eval_subscript,
     eval_with_expr,
@@ -122,35 +124,17 @@ pub(super) fn eval_expr_ref(
             operand,
             whens,
             else_result,
-        } => eval_case_expr(
-            operand.as_deref(),
-            whens,
-            else_result.as_deref(),
-            row.as_eval_row().as_ref(),
-            ctx,
-        ),
+        } => eval_case_expr(operand.as_deref(), whens, else_result.as_deref(), row, ctx),
         Expr::Function(call) => eval_function_expr(call, row, ctx),
         Expr::ArrayLiteral {
             elem_type,
             elements,
-        } => eval_array_literal(
-            elem_type.as_ref(),
-            elements,
-            row.as_eval_row().as_ref(),
-            ctx,
-        ),
+        } => eval_array_literal(elem_type.as_ref(), elements, row, ctx),
         Expr::StructLiteral {
             explicit_type,
             fields,
-        } => eval_struct_literal(
-            explicit_type.as_ref(),
-            fields,
-            row.as_eval_row().as_ref(),
-            ctx,
-        ),
-        Expr::Subscript { expr, kind, index } => {
-            eval_subscript(expr, *kind, index, row.as_eval_row().as_ref(), ctx)
-        }
+        } => eval_struct_literal(explicit_type.as_ref(), fields, row, ctx),
+        Expr::Subscript { expr, kind, index } => eval_subscript(expr, *kind, index, row, ctx),
         Expr::FieldAccess { expr, field } => {
             access_struct_field(&eval_expr_ref(expr, row, ctx)?, &field.value)
         }
@@ -158,13 +142,7 @@ pub(super) fn eval_expr_ref(
             part,
             expr,
             time_zone,
-        } => eval_extract(
-            &part.value,
-            expr,
-            time_zone.as_deref(),
-            row.as_eval_row().as_ref(),
-            ctx,
-        ),
+        } => eval_extract(&part.value, expr, time_zone.as_deref(), row, ctx),
         Expr::Exists(q) => eval_exists_subquery(q, row, ctx),
         Expr::Subquery(q) => eval_scalar_subquery_cached(q, row.as_eval_row().as_ref(), ctx),
         Expr::ArraySubquery(q) => eval_array_subquery_cached(q, row.as_eval_row().as_ref(), ctx),

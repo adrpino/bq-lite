@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use crate::ast::{FunctionCall, HavingKind, NullHandling};
+use crate::ast::{FunctionCall, HavingKind};
 use crate::error::{BqError, BqResult};
-use crate::executor::context::{EvalRow, ExecContext};
+use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::executor::evaluator::{compare_values, eval_expr, values_distinct_eq};
 use crate::types::BqValue;
 
@@ -12,6 +12,7 @@ use super::agg_approx::{
     eval_avg, eval_bitwise_bytes_agg, eval_bivariate_stat_agg, eval_stat_agg, sum_collected_values,
     try_stream_sum, BivariateStatKind,
 };
+use super::agg_array::{build_array_agg_spec, ArrayAggAcc};
 use super::exec_util::{hash_single_value, RowSlice};
 use super::sort::sort_with_order_keys;
 
@@ -342,51 +343,14 @@ fn eval_array_agg(
     rows: RowSlice<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let arg = call
-        .args
-        .first()
-        .ok_or_else(|| BqError::query("ARRAY_AGG requires 1 argument"))?;
     let empty_row = EvalRow::default();
     let sample = rows.first().unwrap_or(&empty_row);
-    if let crate::types::BqType::Array(inner) =
-        super::type_infer::infer_expr_type(&arg.expr, sample, ctx)
-    {
-        return Err(BqError::query(format!(
-            "The argument to ARRAY_AGG must not be an array type but was ARRAY<{inner}>"
-        )));
-    }
-    let ignore_nulls = call.null_handling == Some(NullHandling::IgnoreNulls);
-    let mut items = Vec::new();
+    let spec = build_array_agg_spec(call, sample, ctx)?;
+    let mut acc = ArrayAggAcc::new(&spec);
     for row in rows.iter() {
-        let val = eval_expr(&arg.expr, row, ctx)?;
-        if ignore_nulls && val.is_null() {
-            continue;
-        }
-        let keys = call
-            .order_by
-            .iter()
-            .map(|ob| eval_expr(&ob.expr, row, ctx))
-            .collect::<BqResult<Vec<_>>>()?;
-        items.push((val, keys));
+        acc.push_row(&spec, RowRef::Single(row), ctx)?;
     }
-    if !call.order_by.is_empty() {
-        sort_with_order_keys(&mut items, &call.order_by)?;
-    }
-    let mut vals: Vec<BqValue> = items.into_iter().map(|(v, _)| v).collect();
-    if call.distinct {
-        dedup_values(&mut vals)?;
-    }
-    if let Some(ref lim_expr) = call.limit {
-        if let BqValue::Int64(n) = eval_expr(lim_expr, &EvalRow::default(), ctx)? {
-            let cap = usize::try_from(n.max(0)).unwrap_or(0);
-            vals.truncate(cap);
-        }
-    }
-    if vals.is_empty() {
-        Ok(BqValue::Null)
-    } else {
-        Ok(BqValue::Array(vals))
-    }
+    acc.finalize(&spec)
 }
 
 #[expect(
