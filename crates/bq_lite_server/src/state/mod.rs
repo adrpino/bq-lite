@@ -14,7 +14,10 @@ use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 
-use jobs::{encode_done_jobs, evict_job_results_over_budget, load_persisted_jobs};
+use jobs::{
+    encode_single_job, evict_job_results_over_budget, load_persisted_jobs,
+    strip_duplicate_config_query,
+};
 
 pub const MAX_RETAINED_JOBS: usize = 500;
 pub const DEFAULT_MAX_RETAINED_RESULT_BYTES: usize = 32 * 1024 * 1024;
@@ -92,6 +95,9 @@ pub struct ServerState {
     pub job_order: Arc<RwLock<VecDeque<String>>>,
     job_result_bytes: Arc<Mutex<BTreeMap<String, usize>>>,
     job_notifiers: Arc<Mutex<BTreeMap<String, Arc<Notify>>>>,
+    next_job_seq: Arc<AtomicU64>,
+    job_persist_seqs: Arc<Mutex<BTreeMap<String, u64>>>,
+    pending_evicted_job_seqs: Arc<Mutex<Vec<u64>>>,
     pub insert_dedup: Arc<RwLock<BTreeSet<(String, String)>>>,
     pub dedup_order: Arc<RwLock<VecDeque<(String, String)>>>,
     pub resumable_uploads: Arc<RwLock<BTreeMap<String, serde_json::Value>>>,
@@ -170,9 +176,12 @@ impl ServerState {
         let db_file = dir.join("bq_lite.redb");
         let mut handle = PersistHandle::open_with_cache(&db_file, cache_bytes)?;
         let eng = Engine::from_persist_handle(&mut handle, proj.clone())?;
-        let persisted_jobs = load_persisted_jobs(&handle);
+        let (persisted_jobs, next_seq) = load_persisted_jobs(&handle);
         let state = Self::from_engine(proj, Some(dir), Some(handle), |_| eng);
-        for job in persisted_jobs {
+        state.next_job_seq.store(next_seq, Ordering::Release);
+        for (seq, job) in persisted_jobs {
+            let id = job.job_id.clone();
+            state.job_persist_seqs.lock().insert(id, seq);
             state.record_job_without_persist(job);
         }
         Ok(state)
@@ -201,6 +210,9 @@ impl ServerState {
             job_order: Arc::new(RwLock::new(VecDeque::new())),
             job_result_bytes: Arc::new(Mutex::new(BTreeMap::new())),
             job_notifiers: Arc::new(Mutex::new(BTreeMap::new())),
+            next_job_seq: Arc::new(AtomicU64::new(1)),
+            job_persist_seqs: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_evicted_job_seqs: Arc::new(Mutex::new(Vec::new())),
             insert_dedup: Arc::new(RwLock::new(BTreeSet::new())),
             dedup_order: Arc::new(RwLock::new(VecDeque::new())),
             resumable_uploads: Arc::new(RwLock::new(BTreeMap::new())),
@@ -254,6 +266,13 @@ impl ServerState {
     }
 
     #[must_use]
+    pub fn persisted_jobs_bytes(&self) -> u64 {
+        self.persist_handle.as_ref().map_or(0, |handle_lock| {
+            handle_lock.lock().persisted_jobs_bytes().unwrap_or(0)
+        })
+    }
+
+    #[must_use]
     pub fn reset_epoch(&self) -> u64 {
         self.reset_epoch.load(Ordering::Acquire)
     }
@@ -304,7 +323,7 @@ impl ServerState {
         if let Some(n) = notify {
             n.notify_waiters();
         }
-        self.persist_jobs_if_enabled();
+        self.persist_job_if_enabled(job_id);
     }
 
     pub fn notify_job_cancelled(&self, job_id: &str) {
@@ -312,7 +331,7 @@ impl ServerState {
         if let Some(n) = notify {
             n.notify_waiters();
         }
-        self.persist_jobs_if_enabled();
+        self.persist_job_if_enabled(job_id);
     }
 
     /// Waits up to `timeout` for `job_id` to leave `RUNNING` state. Returns `true` if the job is
@@ -341,19 +360,22 @@ impl ServerState {
 
     pub fn record_job(&self, rec: JobRecord) {
         let is_done = rec.state == JobStatus::Done;
+        let id = rec.job_id.clone();
         self.record_job_without_persist(rec);
         if is_done {
-            self.persist_jobs_if_enabled();
+            self.persist_job_if_enabled(&id);
         }
     }
 
-    fn record_job_without_persist(&self, rec: JobRecord) {
+    fn record_job_without_persist(&self, mut rec: JobRecord) {
+        strip_duplicate_config_query(rec.query.as_deref(), &mut rec.configuration);
         let id = rec.job_id.clone();
         let bytes = rec.result.as_ref().map_or(0, |r| r.estimated_bytes());
         let mut jobs = self.jobs.write();
         let is_new = jobs.insert(id.clone(), rec).is_none();
         let mut order = self.job_order.write();
         let mut byte_map = self.job_result_bytes.lock();
+        let mut evicted_ids = Vec::new();
         if bytes > 0 {
             byte_map.insert(id.clone(), bytes);
         } else {
@@ -365,6 +387,7 @@ impl ServerState {
                 if let Some(evicted) = order.pop_front() {
                     jobs.remove(&evicted);
                     byte_map.remove(&evicted);
+                    evicted_ids.push(evicted);
                 }
             }
         }
@@ -378,22 +401,38 @@ impl ServerState {
         drop(byte_map);
         drop(order);
         drop(jobs);
+        if !evicted_ids.is_empty() {
+            let mut seqs = self.job_persist_seqs.lock();
+            let mut pending = self.pending_evicted_job_seqs.lock();
+            for evicted in evicted_ids {
+                if let Some(seq) = seqs.remove(&evicted) {
+                    pending.push(seq);
+                }
+            }
+        }
     }
 
-    pub fn persist_jobs_if_enabled(&self) {
+    pub fn persist_job_if_enabled(&self, job_id: &str) {
         let Some(ref handle_lock) = self.persist_handle else {
             return;
         };
-        let encoded = {
-            let jobs = self.jobs.read();
-            let order = self.job_order.read();
-            encode_done_jobs(&jobs, &order)
+        let encoded = self.jobs.read().get(job_id).and_then(encode_single_job);
+        let Some(bytes) = encoded else {
+            return;
         };
-        if let Some(bytes) = encoded {
-            let handle = handle_lock.lock();
-            if let Err(err) = handle.save_jobs_blob(&bytes) {
-                tracing::error!(error = %err, "Failed to persist job history");
-            }
+        let seq = {
+            let mut seqs = self.job_persist_seqs.lock();
+            *seqs
+                .entry(job_id.to_owned())
+                .or_insert_with(|| self.next_job_seq.fetch_add(1, Ordering::AcqRel))
+        };
+        let evicted = {
+            let mut pending = self.pending_evicted_job_seqs.lock();
+            std::mem::take(&mut *pending)
+        };
+        let handle = handle_lock.lock();
+        if let Err(err) = handle.put_job(seq, &bytes, &evicted) {
+            tracing::error!(error = %err, job_id = %job_id, "Failed to persist job record");
         }
     }
 
@@ -495,6 +534,8 @@ impl ServerState {
         self.jobs.write().clear();
         self.job_order.write().clear();
         self.job_result_bytes.lock().clear();
+        self.job_persist_seqs.lock().clear();
+        self.pending_evicted_job_seqs.lock().clear();
         let old_notifiers: Vec<Arc<Notify>> = self.job_notifiers.lock().values().cloned().collect();
         self.job_notifiers.lock().clear();
         for n in old_notifiers {
@@ -510,10 +551,13 @@ impl ServerState {
         self.write_streams.write().clear();
         self.write_stream_order.write().clear();
         if let Some(ref handle_lock) = self.persist_handle {
-            handle_lock.lock().clear_cache();
+            let mut handle = handle_lock.lock();
+            handle.clear_cache();
+            if let Err(err) = handle.clear_jobs() {
+                tracing::error!(error = %err, "Failed to clear persisted job history");
+            }
         }
         self.persist_if_enabled();
-        self.persist_jobs_if_enabled();
     }
 }
 

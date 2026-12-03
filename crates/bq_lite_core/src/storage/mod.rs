@@ -2,6 +2,8 @@ pub mod chunk_codec;
 pub mod chunk_store;
 #[cfg(feature = "persistence")]
 pub mod persist;
+#[cfg(feature = "persistence")]
+mod persist_jobs;
 mod table;
 pub mod temp_arena;
 pub mod writer;
