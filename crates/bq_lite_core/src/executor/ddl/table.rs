@@ -52,6 +52,126 @@ pub(super) fn exec_create_table(
     }
 }
 
+/// Pre-materialized result of a `CREATE [OR REPLACE] TABLE ... AS SELECT ...` statement
+/// prepared lock-free on a read snapshot, ready for a fast atomic commit under the write lock.
+#[derive(Debug)]
+pub struct PreparedCtas {
+    pub(crate) tref: TableRef,
+    pub(crate) meta: TableMeta,
+    pub(crate) snapshot: TableSnapshot,
+    pub(crate) or_replace: bool,
+    pub(crate) if_not_exists: bool,
+}
+
+/// Executes the `AS SELECT ...` query and options of a non-temp standard CTAS statement against a
+/// read-only catalog/storage snapshot without holding any engine write lock.
+pub(in crate::executor) fn prepare_ctas_table(
+    stmt: &CreateTableStmt,
+    catalog: &crate::catalog::Catalog,
+    storage: &StorageEngine,
+    bindings: ScriptBindings<'_>,
+) -> BqResult<PreparedCtas> {
+    if stmt.temp || stmt.kind != CreateTableKind::Table || stmt.as_query.is_none() {
+        return Err(BqError::internal(
+            "prepare_ctas_table requires non-temp standard CTAS",
+        ));
+    }
+    let tref = catalog.resolve_table_name(&stmt.name)?;
+    // Fail fast if dataset does not exist or table already exists without OR REPLACE / IF NOT EXISTS.
+    let ds = catalog.get_dataset(&tref.project, &tref.dataset)?;
+    if ds.tables.contains_key(&tref.table) && !stmt.or_replace && !stmt.if_not_exists {
+        return Err(BqError::already_exists(format!(
+            "Already Exists: Table {}:{}.{}",
+            tref.project, tref.dataset, tref.table
+        )));
+    }
+    let mut columns = build_columns(&stmt.columns)?;
+    let now = Utc::now();
+    let Some(ref query) = stmt.as_query else {
+        return Err(BqError::internal("CTAS missing query"));
+    };
+    let snapshot = materialize_ctas_snapshot(query, &mut columns, now, catalog, storage, bindings)?;
+    let options = eval_options(&stmt.options, catalog, storage, bindings)?;
+    let primary_key = extract_enforced_pk(&stmt.constraints);
+    let meta = build_table_meta(tref.table.clone(), columns, now, options, primary_key, stmt);
+    Ok(PreparedCtas {
+        tref,
+        meta,
+        snapshot,
+        or_replace: stmt.or_replace,
+        if_not_exists: stmt.if_not_exists,
+    })
+}
+
+/// Atomically installs a [`PreparedCtas`] into the live catalog and storage engine.
+pub(in crate::executor) fn commit_prepared_ctas(
+    prepared: PreparedCtas,
+    catalog: &mut crate::catalog::Catalog,
+    storage: &mut StorageEngine,
+) -> BqResult<QueryResult> {
+    let created = catalog.put_table(
+        &prepared.tref,
+        prepared.meta,
+        prepared.or_replace,
+        prepared.if_not_exists,
+    )?;
+    if created {
+        if prepared.or_replace {
+            storage.reset_table_snapshot(&prepared.tref, prepared.snapshot);
+        } else {
+            storage.replace_table_snapshot(&prepared.tref, prepared.snapshot);
+        }
+    } else {
+        storage.gc_orphaned_chunks();
+    }
+    Ok(QueryResult::empty())
+}
+
+fn extract_enforced_pk(constraints: &[crate::ast::TableConstraint]) -> Vec<String> {
+    constraints
+        .iter()
+        .find_map(|c| match c {
+            crate::ast::TableConstraint::PrimaryKey {
+                columns,
+                enforced: true,
+            } => Some(columns.iter().map(|id| id.value.clone()).collect()),
+            crate::ast::TableConstraint::PrimaryKey {
+                enforced: false, ..
+            }
+            | crate::ast::TableConstraint::ForeignKey { .. } => None,
+        })
+        .unwrap_or_default()
+}
+
+fn build_table_meta(
+    name: String,
+    columns: Vec<ColumnSchema>,
+    now: chrono::DateTime<Utc>,
+    options: BTreeMap<String, BqValue>,
+    primary_key: Vec<String>,
+    stmt: &CreateTableStmt,
+) -> TableMeta {
+    TableMeta {
+        name,
+        kind: TableKind::Table,
+        columns,
+        partition_by: stmt.partition_by.as_ref().map(format_partition_expr),
+        cluster_by: stmt.cluster_by.iter().map(|i| i.value.clone()).collect(),
+        view_query: None,
+        created_at: now,
+        updated_at: now,
+        options,
+        description: None,
+        friendly_name: None,
+        labels: BTreeMap::new(),
+        view_sql: None,
+        expiration_ms: None,
+        external_uris: Vec::new(),
+        external_format: None,
+        primary_key,
+    }
+}
+
 fn exec_standard_create_table(
     stmt: &CreateTableStmt,
     tref: &TableRef,
@@ -74,39 +194,8 @@ fn exec_standard_create_table(
         None
     };
     let options = eval_options(&stmt.options, catalog, storage, bindings)?;
-    let primary_key = stmt
-        .constraints
-        .iter()
-        .find_map(|c| match c {
-            crate::ast::TableConstraint::PrimaryKey {
-                columns,
-                enforced: true,
-            } => Some(columns.iter().map(|id| id.value.clone()).collect()),
-            crate::ast::TableConstraint::PrimaryKey {
-                enforced: false, ..
-            }
-            | crate::ast::TableConstraint::ForeignKey { .. } => None,
-        })
-        .unwrap_or_default();
-    let meta = TableMeta {
-        name: tref.table.clone(),
-        kind: TableKind::Table,
-        columns,
-        partition_by: stmt.partition_by.as_ref().map(format_partition_expr),
-        cluster_by: stmt.cluster_by.iter().map(|i| i.value.clone()).collect(),
-        view_query: None,
-        created_at: now,
-        updated_at: now,
-        options,
-        description: None,
-        friendly_name: None,
-        labels: BTreeMap::new(),
-        view_sql: None,
-        expiration_ms: None,
-        external_uris: Vec::new(),
-        external_format: None,
-        primary_key,
-    };
+    let primary_key = extract_enforced_pk(&stmt.constraints);
+    let meta = build_table_meta(tref.table.clone(), columns, now, options, primary_key, stmt);
     let created = catalog.put_table(tref, meta, stmt.or_replace, stmt.if_not_exists)?;
     if created {
         let snap = initial_snapshot.unwrap_or_default();

@@ -8,7 +8,7 @@ pub mod storage;
 pub mod types;
 
 pub use error::{BqError, BqErrorKind, BqResult, SourceSpan};
-pub use executor::{Engine, QueryColumn, QueryResult};
+pub use executor::{Engine, PreparedCtas, QueryColumn, QueryResult};
 pub use types::{
     coercion, BqBigNumeric, BqInterval, BqNumeric, BqRange, BqStructFieldValue, BqType, BqValue,
     RangeElementType, StructField, BIGNUMERIC_SCALE, NUMERIC_SCALE,

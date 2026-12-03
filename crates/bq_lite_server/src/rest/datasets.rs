@@ -18,6 +18,7 @@ pub(super) struct PaginationParams {
     pub max_results: Option<usize>,
     pub page_token: Option<String>,
     pub start_index: Option<usize>,
+    pub timeout_ms: Option<u64>,
     pub filter: Option<String>,
     #[serde(
         default,

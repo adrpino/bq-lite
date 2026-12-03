@@ -253,12 +253,15 @@ pub(super) async fn execute_uri_load_job(
     drop(eng);
     state.persist_if_enabled();
 
+    let now = Utc::now();
     Ok(JobRecord {
         job_id,
         project_id: project_id.to_owned(),
         location,
         state: JobStatus::Done,
-        created_at: Utc::now(),
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
         result: Some(std::sync::Arc::new(QueryResult::empty())),
         error: None,
         total_bytes_processed: 0,
@@ -322,12 +325,15 @@ pub(super) async fn execute_extract_job(
     let expanded = dest_uri.replace('*', "000000000000");
     write_uri_bytes(state, &expanded, &payload).await?;
 
+    let now = Utc::now();
     Ok(JobRecord {
         job_id,
         project_id: project_id.to_owned(),
         location,
         state: JobStatus::Done,
-        created_at: Utc::now(),
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
         result: Some(std::sync::Arc::new(QueryResult::empty())),
         error: None,
         total_bytes_processed: 0,

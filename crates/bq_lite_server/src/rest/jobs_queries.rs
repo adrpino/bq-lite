@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -80,6 +82,8 @@ pub(super) async fn sync_query(
         };
     }
 
+    let job_id = register_running_query_job(&state, &project_id, "US", sql, None);
+
     let (qr, mutated) = match execute_query_parallel(
         &state,
         sql.to_owned(),
@@ -91,7 +95,10 @@ pub(super) async fn sync_query(
     .await
     {
         Ok(pair) => pair,
-        Err(err) => return bq_error_response(&err),
+        Err(err) => {
+            state.finish_job(&job_id, None, Some((*err).clone()), 0);
+            return bq_error_response(&err);
+        }
     };
     if mutated {
         state.persist_if_enabled();
@@ -103,18 +110,44 @@ pub(super) async fn sync_query(
             .or(pag.use_int64_timestamp)
             .unwrap_or(false),
     };
-    build_sync_query_response(&state, &project_id, sql, qr, max_results, fmt_opts)
+    build_sync_query_response(&state, &project_id, &job_id, qr, max_results, fmt_opts)
+}
+
+fn register_running_query_job(
+    state: &ServerState,
+    project_id: &str,
+    location: &str,
+    sql: &str,
+    configuration: Option<JsonValue>,
+) -> String {
+    let job_id = format!("job_{}", uuid::Uuid::new_v4());
+    let now = Utc::now();
+    let _ = state.start_running_job(JobRecord {
+        job_id: job_id.clone(),
+        project_id: project_id.to_owned(),
+        location: location.to_owned(),
+        state: JobStatus::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        result: None,
+        error: None,
+        total_bytes_processed: 0,
+        query: Some(sql.to_owned()),
+        configuration,
+        load_output_rows: None,
+    });
+    job_id
 }
 
 fn build_sync_query_response(
     state: &ServerState,
     project_id: &str,
-    sql: &str,
+    job_id: &str,
     qr: QueryResult,
     max_results: usize,
     fmt_opts: WireFormatOptions,
 ) -> Response {
-    let job_id = format!("job_{}", uuid::Uuid::new_v4());
     let total_rows = qr.rows.len();
     let page_end = max_results.min(total_rows);
     let encoded_rows = encode_rows_with_options(
@@ -125,19 +158,7 @@ fn build_sync_query_response(
     let schema = encode_schema(&qr.columns);
     let dml_affected = qr.rows_affected;
 
-    state.record_job(JobRecord {
-        job_id: job_id.clone(),
-        project_id: project_id.to_owned(),
-        location: "US".to_owned(),
-        state: JobStatus::Done,
-        created_at: Utc::now(),
-        result: Some(std::sync::Arc::new(qr)),
-        error: None,
-        total_bytes_processed: 0,
-        query: Some(sql.to_owned()),
-        configuration: None,
-        load_output_rows: None,
-    });
+    state.finish_job(job_id, Some(std::sync::Arc::new(qr)), None, 0);
 
     let mut resp = json!({
         "kind": "bigquery#queryResponse",
@@ -250,12 +271,15 @@ pub(super) async fn insert_job(
     }
 
     let Some(query_cfg) = body.get("configuration").and_then(|c| c.get("query")) else {
+        let now = Utc::now();
         let rec = JobRecord {
             job_id,
             project_id,
             location,
             state: JobStatus::Done,
-            created_at: Utc::now(),
+            created_at: now,
+            started_at: Some(now),
+            ended_at: Some(now),
             result: Some(std::sync::Arc::new(QueryResult::empty())),
             error: None,
             total_bytes_processed: 0,
@@ -271,6 +295,8 @@ pub(super) async fn insert_job(
     run_insert_query_job(&state, project_id, job_id, location, &body, query_cfg).await
 }
 
+const INSERT_JOB_GRACE_WAIT: Duration = Duration::from_millis(50);
+
 async fn run_insert_query_job(
     state: &ServerState,
     project_id: String,
@@ -282,7 +308,8 @@ async fn run_insert_query_job(
     let sql = query_cfg
         .get("query")
         .and_then(JsonValue::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
     let dry_run = body
         .get("configuration")
         .and_then(|c| c.get("dryRun"))
@@ -298,33 +325,6 @@ async fn run_insert_query_job(
         Err(err) => return bq_error_response(&err),
     };
 
-    let (result, error, mutated) = if dry_run {
-        match dry_run_sql_async(state, sql.to_owned(), default_ds, named_params, pos_params).await {
-            Ok(qr) => (Some(std::sync::Arc::new(qr)), None, false),
-            Err(err) => (None, Some(*err), false),
-        }
-    } else {
-        let dest = query_cfg
-            .get("destinationTable")
-            .map(|_| (project_id.clone(), query_cfg.clone()));
-        match execute_query_parallel(
-            state,
-            sql.to_owned(),
-            default_ds,
-            named_params,
-            pos_params,
-            dest,
-        )
-        .await
-        {
-            Ok((qr, did_mutate)) => (Some(std::sync::Arc::new(qr)), None, did_mutate),
-            Err(err) => (None, Some(*err), false),
-        }
-    };
-
-    if mutated && error.is_none() {
-        state.persist_if_enabled();
-    }
     let mut stored_cfg = body.get("configuration").cloned();
     if let Some(qobj) = stored_cfg
         .as_mut()
@@ -334,16 +334,139 @@ async fn run_insert_query_job(
         // Avoid retaining a second copy of the SQL text; build_job_configuration re-attaches rec.query.
         qobj.remove("query");
     }
+
+    if dry_run {
+        return run_dry_run_query_job(
+            state,
+            (project_id, job_id, location, sql, default_ds),
+            named_params,
+            pos_params,
+            stored_cfg,
+        )
+        .await;
+    }
+
+    let initial_rec = make_running_job_record(
+        job_id.clone(),
+        project_id.clone(),
+        location,
+        sql.clone(),
+        stored_cfg,
+    );
+    let _ = state.start_running_job(initial_rec.clone());
+
+    let dest = query_cfg
+        .get("destinationTable")
+        .map(|_| (project_id, query_cfg.clone()));
+    spawn_query_job_worker(
+        state.clone(),
+        job_id.clone(),
+        sql,
+        default_ds,
+        named_params,
+        pos_params,
+        dest,
+    );
+
+    let _ = state.wait_for_job(&job_id, INSERT_JOB_GRACE_WAIT).await;
+    let current = state
+        .jobs
+        .read()
+        .get(&job_id)
+        .cloned()
+        .unwrap_or(initial_rec);
+    Json(job_json(&current)).into_response()
+}
+
+fn make_running_job_record(
+    job_id: String,
+    project_id: String,
+    location: String,
+    sql: String,
+    configuration: Option<JsonValue>,
+) -> JobRecord {
+    let now = Utc::now();
+    JobRecord {
+        job_id,
+        project_id,
+        location,
+        state: JobStatus::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        result: None,
+        error: None,
+        total_bytes_processed: 0,
+        query: Some(sql),
+        configuration,
+        load_output_rows: None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Background job worker needs owned server state, job id, SQL, dataset, params, and destination"
+)]
+fn spawn_query_job_worker(
+    bg_state: ServerState,
+    bg_job_id: String,
+    sql: String,
+    default_ds: Option<String>,
+    named_params: std::collections::BTreeMap<String, bq_lite_core::BqValue>,
+    pos_params: Vec<bq_lite_core::BqValue>,
+    dest: Option<(String, JsonValue)>,
+) {
+    let start_epoch = bg_state.reset_epoch();
+    tokio::spawn(async move {
+        let (result, error, mutated) = match execute_query_parallel(
+            &bg_state,
+            sql,
+            default_ds,
+            named_params,
+            pos_params,
+            dest,
+        )
+        .await
+        {
+            Ok((qr, did_mutate)) => (Some(std::sync::Arc::new(qr)), None, did_mutate),
+            Err(err) => (None, Some(*err), false),
+        };
+        if bg_state.reset_epoch() != start_epoch {
+            return;
+        }
+        if mutated && error.is_none() {
+            bg_state.persist_if_enabled();
+        }
+        bg_state.finish_job(&bg_job_id, result, error, 0);
+    });
+}
+
+async fn run_dry_run_query_job(
+    state: &ServerState,
+    meta: (String, String, String, String, Option<String>),
+    named_params: std::collections::BTreeMap<String, bq_lite_core::BqValue>,
+    pos_params: Vec<bq_lite_core::BqValue>,
+    stored_cfg: Option<JsonValue>,
+) -> Response {
+    let (project_id, job_id, location, sql, default_ds) = meta;
+    let started = Utc::now();
+    let (result, error) =
+        match dry_run_sql_async(state, sql.clone(), default_ds, named_params, pos_params).await {
+            Ok(qr) => (Some(std::sync::Arc::new(qr)), None),
+            Err(err) => (None, Some(*err)),
+        };
     let rec = JobRecord {
         job_id,
         project_id,
         location,
         state: JobStatus::Done,
-        created_at: Utc::now(),
+        created_at: started,
+        started_at: Some(started),
+        ended_at: Some(Utc::now()),
         result,
         error,
         total_bytes_processed: 0,
-        query: Some(sql.to_owned()),
+        query: Some(sql),
         configuration: stored_cfg,
         load_output_rows: None,
     };
@@ -370,16 +493,30 @@ pub(super) async fn cancel_job(
     State(state): State<ServerState>,
     Path((project_id, job_id)): Path<(String, String)>,
 ) -> Response {
-    match state.jobs.write().get_mut(&job_id) {
-        Some(rec) => {
-            rec.state = JobStatus::Done;
-            Json(json!({ "kind": "bigquery#jobCancelResponse", "job": job_json(rec) }))
-                .into_response()
+    let resp = {
+        let mut jobs = state.jobs.write();
+        match jobs.get_mut(&job_id) {
+            Some(rec) => {
+                rec.state = JobStatus::Done;
+                if rec.ended_at.is_none() {
+                    rec.ended_at = Some(Utc::now());
+                }
+                Some(json!({ "kind": "bigquery#jobCancelResponse", "job": job_json(rec) }))
+            }
+            None => None,
         }
-        None => bq_error_response(&BqError::not_found(format!(
-            "Not found: Job {project_id}:{job_id}"
-        ))),
-    }
+    };
+    resp.map_or_else(
+        || {
+            bq_error_response(&BqError::not_found(format!(
+                "Not found: Job {project_id}:{job_id}"
+            )))
+        },
+        |body| {
+            state.notify_job_cancelled(&job_id);
+            Json(body).into_response()
+        },
+    )
 }
 
 pub(super) async fn get_query_results(
@@ -387,11 +524,36 @@ pub(super) async fn get_query_results(
     Path((project_id, job_id)): Path<(String, String)>,
     Query(pag): Query<PaginationParams>,
 ) -> Response {
-    let Some(rec) = state.jobs.read().get(&job_id).cloned() else {
+    let initial = state.jobs.read().get(&job_id).cloned();
+    let Some(mut rec) = initial else {
         return bq_error_response(&BqError::not_found(format!(
             "Not found: Job {project_id}:{job_id}"
         )));
     };
+    if rec.state == JobStatus::Running {
+        let timeout_ms = pag.timeout_ms.unwrap_or(10_000);
+        let _ = state
+            .wait_for_job(&job_id, Duration::from_millis(timeout_ms))
+            .await;
+        let Some(updated) = state.jobs.read().get(&job_id).cloned() else {
+            return bq_error_response(&BqError::not_found(format!(
+                "Not found: Job {project_id}:{job_id}"
+            )));
+        };
+        rec = updated;
+        if rec.state == JobStatus::Running {
+            return Json(json!({
+                "kind": "bigquery#getQueryResultsResponse",
+                "jobReference": {
+                    "projectId": project_id,
+                    "jobId": job_id,
+                    "location": rec.location,
+                },
+                "jobComplete": false,
+            }))
+            .into_response();
+        }
+    }
     if let Some(ref err) = rec.error {
         return bq_error_response(err);
     }
@@ -459,6 +621,20 @@ pub(super) fn job_json(rec: &JobRecord) -> JsonValue {
         "totalBytesProcessed": rec.total_bytes_processed.to_string(),
         "query": query_stats,
     });
+    if let Some(obj) = job_stats.as_object_mut() {
+        if let Some(start) = rec.started_at {
+            obj.insert(
+                "startTime".to_owned(),
+                json!(start.timestamp_millis().to_string()),
+            );
+        }
+        if let Some(end) = rec.ended_at {
+            obj.insert(
+                "endTime".to_owned(),
+                json!(end.timestamp_millis().to_string()),
+            );
+        }
+    }
     if let Some(out_rows) = rec.load_output_rows {
         if let Some(obj) = job_stats.as_object_mut() {
             obj.insert(

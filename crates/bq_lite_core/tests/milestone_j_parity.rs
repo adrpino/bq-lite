@@ -16,6 +16,8 @@ impl JobInfoProvider for MockJobs {
             state: "DONE".to_owned(),
             query: Some("SELECT 1".to_owned()),
             creation_time: Utc::now(),
+            start_time: Some(Utc::now()),
+            end_time: Some(Utc::now()),
             total_bytes_processed: 128,
             error_message: None,
         }]

@@ -1,6 +1,10 @@
+mod jobs;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bq_lite_core::catalog::{JobInfoProvider, JobMetadataEntry, TableRef};
 use bq_lite_core::storage::persist::PersistHandle;
@@ -8,6 +12,9 @@ use bq_lite_core::storage::DEFAULT_DISK_CACHE_BYTES;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, QueryResult};
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
+use tokio::sync::Notify;
+
+use jobs::{encode_done_jobs, evict_job_results_over_budget, load_persisted_jobs};
 
 pub const MAX_RETAINED_JOBS: usize = 500;
 pub const DEFAULT_MAX_RETAINED_RESULT_BYTES: usize = 32 * 1024 * 1024;
@@ -21,6 +28,8 @@ pub struct JobRecord {
     pub location: String,
     pub state: JobStatus,
     pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
     pub result: Option<Arc<QueryResult>>,
     pub error: Option<BqError>,
     pub total_bytes_processed: u64,
@@ -77,9 +86,12 @@ pub struct ServerState {
     pub data_dir: Option<PathBuf>,
     pub storage_emulator_host: Option<String>,
     pub engine: Arc<RwLock<Engine>>,
+    pub write_lock: Arc<Mutex<()>>,
+    reset_epoch: Arc<AtomicU64>,
     pub jobs: Arc<RwLock<BTreeMap<String, JobRecord>>>,
     pub job_order: Arc<RwLock<VecDeque<String>>>,
     job_result_bytes: Arc<Mutex<BTreeMap<String, usize>>>,
+    job_notifiers: Arc<Mutex<BTreeMap<String, Arc<Notify>>>>,
     pub insert_dedup: Arc<RwLock<BTreeSet<(String, String)>>>,
     pub dedup_order: Arc<RwLock<VecDeque<(String, String)>>>,
     pub resumable_uploads: Arc<RwLock<BTreeMap<String, serde_json::Value>>>,
@@ -120,6 +132,8 @@ impl JobInfoProvider for ServerJobProvider {
                 state: j.state.as_str().to_owned(),
                 query: j.query.clone(),
                 creation_time: j.created_at,
+                start_time: j.started_at,
+                end_time: j.ended_at,
                 total_bytes_processed: i64::try_from(j.total_bytes_processed).unwrap_or(i64::MAX),
                 error_message: j.error.as_ref().map(|e| e.message.clone()),
             })
@@ -156,7 +170,12 @@ impl ServerState {
         let db_file = dir.join("bq_lite.redb");
         let mut handle = PersistHandle::open_with_cache(&db_file, cache_bytes)?;
         let eng = Engine::from_persist_handle(&mut handle, proj.clone())?;
-        Ok(Self::from_engine(proj, Some(dir), Some(handle), |_| eng))
+        let persisted_jobs = load_persisted_jobs(&handle);
+        let state = Self::from_engine(proj, Some(dir), Some(handle), |_| eng);
+        for job in persisted_jobs {
+            state.record_job_without_persist(job);
+        }
+        Ok(state)
     }
 
     fn from_engine(
@@ -176,9 +195,12 @@ impl ServerState {
             data_dir,
             storage_emulator_host: std::env::var("STORAGE_EMULATOR_HOST").ok(),
             engine: Arc::new(RwLock::new(eng)),
+            write_lock: Arc::new(Mutex::new(())),
+            reset_epoch: Arc::new(AtomicU64::new(0)),
             jobs,
             job_order: Arc::new(RwLock::new(VecDeque::new())),
             job_result_bytes: Arc::new(Mutex::new(BTreeMap::new())),
+            job_notifiers: Arc::new(Mutex::new(BTreeMap::new())),
             insert_dedup: Arc::new(RwLock::new(BTreeSet::new())),
             dedup_order: Arc::new(RwLock::new(VecDeque::new())),
             resumable_uploads: Arc::new(RwLock::new(BTreeMap::new())),
@@ -231,7 +253,101 @@ impl ServerState {
         self.read_session_bytes.lock().values().sum()
     }
 
+    #[must_use]
+    pub fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn start_running_job(&self, rec: JobRecord) -> Arc<Notify> {
+        let id = rec.job_id.clone();
+        let notify = Arc::new(Notify::new());
+        self.job_notifiers.lock().insert(id, Arc::clone(&notify));
+        self.record_job_without_persist(rec);
+        notify
+    }
+
+    pub fn finish_job(
+        &self,
+        job_id: &str,
+        result: Option<Arc<QueryResult>>,
+        error: Option<BqError>,
+        total_bytes_processed: u64,
+    ) {
+        let ended_at = Utc::now();
+        let bytes = result.as_ref().map_or(0, |r| r.estimated_bytes());
+        {
+            let mut jobs = self.jobs.write();
+            if let Some(rec) = jobs.get_mut(job_id) {
+                rec.state = JobStatus::Done;
+                rec.ended_at = Some(ended_at);
+                rec.result = result;
+                rec.error = error;
+                rec.total_bytes_processed = total_bytes_processed;
+            }
+            if bytes > 0 {
+                let mut byte_map = self.job_result_bytes.lock();
+                byte_map.insert(job_id.to_owned(), bytes);
+                let order = self.job_order.read();
+                evict_job_results_over_budget(
+                    job_id,
+                    &order,
+                    &mut byte_map,
+                    &mut jobs,
+                    self.max_retained_result_bytes,
+                );
+                drop(order);
+                drop(byte_map);
+            }
+            drop(jobs);
+        }
+        let notify = self.job_notifiers.lock().remove(job_id);
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        self.persist_jobs_if_enabled();
+    }
+
+    pub fn notify_job_cancelled(&self, job_id: &str) {
+        let notify = self.job_notifiers.lock().remove(job_id);
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        self.persist_jobs_if_enabled();
+    }
+
+    /// Waits up to `timeout` for `job_id` to leave `RUNNING` state. Returns `true` if the job is
+    /// no longer running when this returns.
+    pub async fn wait_for_job(&self, job_id: &str, timeout: Duration) -> bool {
+        let notify_opt = self.job_notifiers.lock().get(job_id).cloned();
+        let Some(notify) = notify_opt else {
+            return true;
+        };
+        let fut = notify.notified();
+        // Re-check after registering the future to avoid a lost wakeup.
+        let still_running = self
+            .jobs
+            .read()
+            .get(job_id)
+            .is_some_and(|j| j.state == JobStatus::Running);
+        if !still_running {
+            return true;
+        }
+        let _ = tokio::time::timeout(timeout, fut).await;
+        self.jobs
+            .read()
+            .get(job_id)
+            .is_none_or(|j| j.state != JobStatus::Running)
+    }
+
     pub fn record_job(&self, rec: JobRecord) {
+        let is_done = rec.state == JobStatus::Done;
+        self.record_job_without_persist(rec);
+        if is_done {
+            self.persist_jobs_if_enabled();
+        }
+    }
+
+    fn record_job_without_persist(&self, rec: JobRecord) {
         let id = rec.job_id.clone();
         let bytes = rec.result.as_ref().map_or(0, |r| r.estimated_bytes());
         let mut jobs = self.jobs.write();
@@ -252,26 +368,33 @@ impl ServerState {
                 }
             }
         }
-        let mut total_bytes: usize = byte_map.values().sum();
-        if total_bytes > self.max_retained_result_bytes {
-            for old_id in order.iter() {
-                if total_bytes <= self.max_retained_result_bytes {
-                    break;
-                }
-                if old_id == &id {
-                    continue;
-                }
-                if let Some(removed_bytes) = byte_map.remove(old_id) {
-                    if let Some(old_job) = jobs.get_mut(old_id) {
-                        old_job.result = None;
-                    }
-                    total_bytes = total_bytes.saturating_sub(removed_bytes);
-                }
-            }
-        }
+        evict_job_results_over_budget(
+            &id,
+            &order,
+            &mut byte_map,
+            &mut jobs,
+            self.max_retained_result_bytes,
+        );
         drop(byte_map);
         drop(order);
         drop(jobs);
+    }
+
+    pub fn persist_jobs_if_enabled(&self) {
+        let Some(ref handle_lock) = self.persist_handle else {
+            return;
+        };
+        let encoded = {
+            let jobs = self.jobs.read();
+            let order = self.job_order.read();
+            encode_done_jobs(&jobs, &order)
+        };
+        if let Some(bytes) = encoded {
+            let handle = handle_lock.lock();
+            if let Err(err) = handle.save_jobs_blob(&bytes) {
+                tracing::error!(error = %err, "Failed to persist job history");
+            }
+        }
     }
 
     #[must_use]
@@ -350,7 +473,20 @@ impl ServerState {
     }
 
     pub fn reset(&self) {
-        let mut eng = Engine::with_project(self.default_project.clone());
+        let _w = self.write_lock.lock();
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
+        let mut eng = self.persist_handle.as_ref().map_or_else(
+            || {
+                Engine::with_compressed_memory(
+                    self.default_project.clone(),
+                    DEFAULT_DISK_CACHE_BYTES,
+                )
+            },
+            |handle_lock| {
+                let store = handle_lock.lock().make_chunk_store();
+                Engine::with_chunk_store(self.default_project.clone(), store)
+            },
+        );
         eng.set_allow_local_file_uris(self.allow_local_file_uris);
         eng.set_job_provider(Arc::new(ServerJobProvider {
             jobs: Arc::clone(&self.jobs),
@@ -359,6 +495,11 @@ impl ServerState {
         self.jobs.write().clear();
         self.job_order.write().clear();
         self.job_result_bytes.lock().clear();
+        let old_notifiers: Vec<Arc<Notify>> = self.job_notifiers.lock().values().cloned().collect();
+        self.job_notifiers.lock().clear();
+        for n in old_notifiers {
+            n.notify_waiters();
+        }
         self.insert_dedup.write().clear();
         self.dedup_order.write().clear();
         self.resumable_uploads.write().clear();
@@ -372,6 +513,7 @@ impl ServerState {
             handle_lock.lock().clear_cache();
         }
         self.persist_if_enabled();
+        self.persist_jobs_if_enabled();
     }
 }
 
@@ -408,12 +550,15 @@ mod tests {
     }
 
     fn make_job(job_id: &str, payload_len: usize) -> JobRecord {
+        let now = Utc::now();
         JobRecord {
             job_id: job_id.to_owned(),
             project_id: "local".to_owned(),
             location: "US".to_owned(),
             state: JobStatus::Done,
-            created_at: Utc::now(),
+            created_at: now,
+            started_at: Some(now),
+            ended_at: Some(now),
             result: Some(make_sized_result(payload_len)),
             error: None,
             total_bytes_processed: 0,
