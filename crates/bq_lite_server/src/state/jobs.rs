@@ -1,14 +1,130 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use bq_lite_core::executor::{ScriptStackFrame, ScriptStatementEvent};
 use bq_lite_core::storage::persist::PersistHandle;
 use bq_lite_core::BqError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{JobRecord, JobStatus};
+use crate::state::{JobRecord, JobStatus, ServerState};
 
 pub(super) const MAX_PERSISTED_QUERY_BYTES: usize = 64 * 1024;
 const TRUNCATED_QUERY_SUFFIX: &str = "\n-- [truncated by bq-lite]";
+
+/// Serializable representation of a `BigQuery` `scriptStatistics.stackFrames` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStackFrame {
+    pub start_line: usize,
+    pub start_column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure_id: Option<String>,
+}
+
+impl From<&ScriptStackFrame> for JobStackFrame {
+    fn from(f: &ScriptStackFrame) -> Self {
+        Self {
+            start_line: f.start_line,
+            start_column: f.start_column,
+            end_line: f.end_line,
+            end_column: f.end_column,
+            text: f.text.clone(),
+            procedure_id: f.procedure_id.clone(),
+        }
+    }
+}
+
+/// `BigQuery` script/statement metadata attached to a [`JobRecord`].
+#[derive(Debug, Clone, Default)]
+pub struct JobScriptMeta {
+    pub parent_job_id: Option<String>,
+    pub statement_type: Option<String>,
+    pub num_child_jobs: Option<u64>,
+    pub stack_frames: Vec<JobStackFrame>,
+}
+
+impl ServerState {
+    /// Creates a `RUNNING` child job for a statement inside a running script and increments the
+    /// parent job's `num_child_jobs` counter.
+    pub fn create_child_job(
+        &self,
+        parent_job_id: &str,
+        project_id: &str,
+        location: &str,
+        event: &ScriptStatementEvent,
+    ) -> String {
+        let seq = {
+            let mut jobs = self.jobs.write();
+            if let Some(parent) = jobs.get_mut(parent_job_id) {
+                let next = parent
+                    .script_meta
+                    .num_child_jobs
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                parent.script_meta.num_child_jobs = Some(next);
+                next
+            } else {
+                1
+            }
+        };
+        let child_id = format!("{parent_job_id}_child_{seq:04}");
+        let now = Utc::now();
+        let rec = JobRecord {
+            job_id: child_id.clone(),
+            project_id: project_id.to_owned(),
+            location: location.to_owned(),
+            state: JobStatus::Running,
+            created_at: now,
+            started_at: Some(now),
+            ended_at: None,
+            result: None,
+            error: None,
+            total_bytes_processed: 0,
+            query: if event.sql.is_empty() {
+                None
+            } else {
+                Some(event.sql.clone())
+            },
+            configuration: None,
+            load_output_rows: None,
+            script_meta: JobScriptMeta {
+                parent_job_id: Some(parent_job_id.to_owned()),
+                statement_type: Some(event.statement_type.to_owned()),
+                num_child_jobs: None,
+                stack_frames: event.stack_frames.iter().map(JobStackFrame::from).collect(),
+            },
+        };
+        let _ = self.start_running_job(rec);
+        child_id
+    }
+
+    /// Removes any child jobs recorded for `parent_job_id` and resets its `num_child_jobs` to 0
+    /// (used when an optimistic script execution retries after a write-write conflict).
+    pub fn clear_child_jobs(&self, parent_job_id: &str) {
+        let child_ids: Vec<String> = {
+            let mut jobs = self.jobs.write();
+            let ids: Vec<String> = jobs
+                .iter()
+                .filter(|(_, r)| r.script_meta.parent_job_id.as_deref() == Some(parent_job_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in &ids {
+                jobs.remove(id);
+            }
+            if let Some(parent) = jobs.get_mut(parent_job_id) {
+                parent.script_meta.num_child_jobs = Some(0);
+            }
+            drop(jobs);
+            ids
+        };
+        if !child_ids.is_empty() {
+            let mut order = self.job_order.write();
+            order.retain(|id| !child_ids.contains(id));
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedJobRecord {
@@ -24,6 +140,14 @@ struct PersistedJobRecord {
     query: Option<String>,
     configuration: Option<serde_json::Value>,
     load_output_rows: Option<usize>,
+    #[serde(default)]
+    parent_job_id: Option<String>,
+    #[serde(default)]
+    statement_type: Option<String>,
+    #[serde(default)]
+    num_child_jobs: Option<u64>,
+    #[serde(default)]
+    script_stack_frames: Vec<JobStackFrame>,
 }
 
 impl PersistedJobRecord {
@@ -43,6 +167,10 @@ impl PersistedJobRecord {
             query: j.query.as_deref().map(truncate_persisted_query),
             configuration: cfg,
             load_output_rows: j.load_output_rows,
+            parent_job_id: j.script_meta.parent_job_id.clone(),
+            statement_type: j.script_meta.statement_type.clone(),
+            num_child_jobs: j.script_meta.num_child_jobs,
+            script_stack_frames: j.script_meta.stack_frames.clone(),
         }
     }
 
@@ -62,6 +190,12 @@ impl PersistedJobRecord {
             query: self.query,
             configuration: self.configuration,
             load_output_rows: self.load_output_rows,
+            script_meta: JobScriptMeta {
+                parent_job_id: self.parent_job_id,
+                statement_type: self.statement_type,
+                num_child_jobs: self.num_child_jobs,
+                stack_frames: self.script_stack_frames,
+            },
         }
     }
 }

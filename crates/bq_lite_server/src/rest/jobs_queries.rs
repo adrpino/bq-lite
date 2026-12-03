@@ -3,19 +3,23 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bq_lite_core::executor::classify_sql;
 use bq_lite_core::{BqError, QueryResult};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
-use crate::state::{JobRecord, JobStatus, ServerState};
+use crate::state::{JobRecord, JobScriptMeta, JobStatus, ServerState};
 use crate::wire_json::{
     bq_error_response, encode_rows_with_options, encode_schema, WireFormatOptions,
 };
 
 use super::datasets::PaginationParams;
 use super::gcs::{execute_extract_job, execute_uri_load_job};
-use super::jobs_copy::{dry_run_sql_async, execute_copy_job, execute_query_parallel};
+use super::job_json::job_json;
+use super::jobs_copy::{
+    dry_run_sql_async, execute_copy_job, execute_query_parallel, ParallelQueryReq, ScriptParentCtx,
+};
 use super::params::parse_query_params;
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +30,7 @@ pub(super) struct ListJobsQuery {
     pub state_filter: Option<String>,
     pub min_creation_time: Option<i64>,
     pub max_creation_time: Option<i64>,
+    pub parent_job_id: Option<String>,
 }
 
 pub(super) async fn sync_query(
@@ -83,17 +88,19 @@ pub(super) async fn sync_query(
     }
 
     let job_id = register_running_query_job(&state, &project_id, "US", sql, None);
-
-    let (qr, mutated) = match execute_query_parallel(
-        &state,
-        sql.to_owned(),
+    let req = ParallelQueryReq {
+        sql: sql.to_owned(),
         default_ds,
-        named_params,
-        pos_params,
-        None,
-    )
-    .await
-    {
+        named: named_params,
+        pos: pos_params,
+        dest: None,
+        script_parent: Some(ScriptParentCtx {
+            job_id: job_id.clone(),
+            project_id: project_id.clone(),
+            location: "US".to_owned(),
+        }),
+    };
+    let (qr, mutated) = match execute_query_parallel(&state, req).await {
         Ok(pair) => pair,
         Err(err) => {
             state.finish_job(&job_id, None, Some((*err).clone()), 0);
@@ -111,6 +118,16 @@ pub(super) async fn sync_query(
             .unwrap_or(false),
     };
     build_sync_query_response(&state, &project_id, &job_id, qr, max_results, fmt_opts)
+}
+
+fn make_script_meta(sql: &str) -> JobScriptMeta {
+    let (is_script, stmt_type) = classify_sql(sql);
+    JobScriptMeta {
+        parent_job_id: None,
+        statement_type: stmt_type.map(str::to_owned),
+        num_child_jobs: is_script.then_some(0),
+        stack_frames: Vec::new(),
+    }
 }
 
 fn register_running_query_job(
@@ -136,6 +153,7 @@ fn register_running_query_job(
         query: Some(sql.to_owned()),
         configuration,
         load_output_rows: None,
+        script_meta: make_script_meta(sql),
     });
     job_id
 }
@@ -187,6 +205,7 @@ pub(super) async fn list_jobs(
         let map = state.jobs.read();
         map.values()
             .filter(|j| j.project_id == project_id)
+            .filter(|j| j.script_meta.parent_job_id.as_deref() == q.parent_job_id.as_deref())
             .filter(|j| {
                 q.state_filter
                     .as_deref()
@@ -286,6 +305,7 @@ pub(super) async fn insert_job(
             query: None,
             configuration: body.get("configuration").cloned(),
             load_output_rows: None,
+            script_meta: JobScriptMeta::default(),
         };
         let resp = job_json(&rec);
         state.record_job(rec);
@@ -349,18 +369,23 @@ async fn run_insert_query_job(
     let initial_rec = make_running_job_record(
         job_id.clone(),
         project_id.clone(),
-        location,
+        location.clone(),
         sql.clone(),
         stored_cfg,
     );
     let _ = state.start_running_job(initial_rec.clone());
 
+    let script_parent = ScriptParentCtx {
+        job_id: job_id.clone(),
+        project_id: project_id.clone(),
+        location,
+    };
     let dest = query_cfg
         .get("destinationTable")
         .map(|_| (project_id, query_cfg.clone()));
     spawn_query_job_worker(
         state.clone(),
-        job_id.clone(),
+        script_parent,
         sql,
         default_ds,
         named_params,
@@ -386,6 +411,7 @@ fn make_running_job_record(
     configuration: Option<JsonValue>,
 ) -> JobRecord {
     let now = Utc::now();
+    let script_meta = make_script_meta(&sql);
     JobRecord {
         job_id,
         project_id,
@@ -400,16 +426,17 @@ fn make_running_job_record(
         query: Some(sql),
         configuration,
         load_output_rows: None,
+        script_meta,
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Background job worker needs owned server state, job id, SQL, dataset, params, and destination"
+    reason = "Background job worker needs owned server state, parent context, SQL, dataset, params, and destination"
 )]
 fn spawn_query_job_worker(
     bg_state: ServerState,
-    bg_job_id: String,
+    parent_ctx: ScriptParentCtx,
     sql: String,
     default_ds: Option<String>,
     named_params: std::collections::BTreeMap<String, bq_lite_core::BqValue>,
@@ -417,17 +444,17 @@ fn spawn_query_job_worker(
     dest: Option<(String, JsonValue)>,
 ) {
     let start_epoch = bg_state.reset_epoch();
+    let bg_job_id = parent_ctx.job_id.clone();
     tokio::spawn(async move {
-        let (result, error, mutated) = match execute_query_parallel(
-            &bg_state,
+        let req = ParallelQueryReq {
             sql,
             default_ds,
-            named_params,
-            pos_params,
+            named: named_params,
+            pos: pos_params,
             dest,
-        )
-        .await
-        {
+            script_parent: Some(parent_ctx),
+        };
+        let (result, error, mutated) = match execute_query_parallel(&bg_state, req).await {
             Ok((qr, did_mutate)) => (Some(std::sync::Arc::new(qr)), None, did_mutate),
             Err(err) => (None, Some(*err), false),
         };
@@ -455,6 +482,7 @@ async fn run_dry_run_query_job(
             Ok(qr) => (Some(std::sync::Arc::new(qr)), None),
             Err(err) => (None, Some(*err)),
         };
+    let script_meta = make_script_meta(&sql);
     let rec = JobRecord {
         job_id,
         project_id,
@@ -469,6 +497,7 @@ async fn run_dry_run_query_job(
         query: Some(sql),
         configuration: stored_cfg,
         load_output_rows: None,
+        script_meta,
     };
     let resp = job_json(&rec);
     state.record_job(rec);
@@ -594,99 +623,4 @@ pub(super) async fn get_query_results(
         }
     }
     Json(resp).into_response()
-}
-
-pub(super) fn job_json(rec: &JobRecord) -> JsonValue {
-    let mut status = json!({ "state": rec.state.as_str() });
-    if let Some(ref err) = rec.error {
-        if let Some(obj) = status.as_object_mut() {
-            obj.insert(
-                "errorResult".to_owned(),
-                json!({ "reason": err.api_reason(), "message": err.message }),
-            );
-        }
-    }
-    let mut query_stats = json!({
-        "totalBytesProcessed": rec.total_bytes_processed.to_string(),
-    });
-    if let Some(ref qr) = rec.result {
-        if !qr.columns.is_empty() {
-            if let Some(obj) = query_stats.as_object_mut() {
-                obj.insert("schema".to_owned(), encode_schema(&qr.columns));
-            }
-        }
-    }
-    let mut job_stats = json!({
-        "creationTime": rec.created_at.timestamp_millis().to_string(),
-        "totalBytesProcessed": rec.total_bytes_processed.to_string(),
-        "query": query_stats,
-    });
-    if let Some(obj) = job_stats.as_object_mut() {
-        if let Some(start) = rec.started_at {
-            obj.insert(
-                "startTime".to_owned(),
-                json!(start.timestamp_millis().to_string()),
-            );
-        }
-        if let Some(end) = rec.ended_at {
-            obj.insert(
-                "endTime".to_owned(),
-                json!(end.timestamp_millis().to_string()),
-            );
-        }
-    }
-    if let Some(out_rows) = rec.load_output_rows {
-        if let Some(obj) = job_stats.as_object_mut() {
-            obj.insert(
-                "load".to_owned(),
-                json!({ "outputRows": out_rows.to_string() }),
-            );
-        }
-    }
-    let config = build_job_configuration(rec);
-    json!({
-        "kind": "bigquery#job",
-        "id": format!("{}:{}.{}", rec.project_id, rec.location, rec.job_id),
-        "jobReference": {
-            "projectId": rec.project_id,
-            "jobId": rec.job_id,
-            "location": rec.location,
-        },
-        "status": status,
-        "statistics": job_stats,
-        "configuration": config,
-    })
-}
-
-fn build_job_configuration(rec: &JobRecord) -> JsonValue {
-    if let Some(mut cfg) = rec.configuration.clone() {
-        if let Some(qobj) = cfg.get_mut("query").and_then(JsonValue::as_object_mut) {
-            if !qobj.contains_key("query") {
-                if let Some(ref sql) = rec.query {
-                    qobj.insert("query".to_owned(), json!(sql));
-                }
-            }
-            if !qobj.contains_key("destinationTable") {
-                qobj.insert(
-                    "destinationTable".to_owned(),
-                    json!({
-                        "projectId": rec.project_id,
-                        "datasetId": "_bqlite_jobs",
-                        "tableId": format!("_anon_{}", rec.job_id),
-                    }),
-                );
-            }
-        }
-        return cfg;
-    }
-    json!({
-        "query": {
-            "query": rec.query.as_deref().unwrap_or(""),
-            "destinationTable": {
-                "projectId": rec.project_id,
-                "datasetId": "_bqlite_jobs",
-                "tableId": format!("_anon_{}", rec.job_id),
-            }
-        }
-    })
 }

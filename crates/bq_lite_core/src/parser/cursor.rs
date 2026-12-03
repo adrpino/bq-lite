@@ -38,15 +38,24 @@ impl Parser {
 
     #[must_use]
     pub(super) fn slice_from(&self, start_offset: usize) -> Option<String> {
-        let end = self
-            .pos
-            .checked_sub(1)
-            .and_then(|idx| self.tokens.get(idx))
-            .map_or(self.source.len(), |t| t.span.offset + t.span.length);
+        let end = self.prev_end_offset();
         self.source
             .get(start_offset..end)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub(super) fn prev_end_offset(&self) -> usize {
+        self.pos
+            .checked_sub(1)
+            .and_then(|idx| self.tokens.get(idx))
+            .map_or(self.source.len(), |t| t.span.offset + t.span.length)
+    }
+
+    #[must_use]
+    pub(super) fn source_text(&self) -> &str {
+        &self.source
     }
 
     pub(super) fn with_depth<T>(

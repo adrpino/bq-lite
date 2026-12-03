@@ -39,11 +39,21 @@ pub(super) fn eval_join_with_filter(
             "INNER/LEFT/RIGHT/FULL JOIN must have an ON or USING clause",
         ));
     }
-    if is_unnest_rhs && !matches!(join.kind, JoinKind::Right | JoinKind::Full) {
-        let rows = eval_correlated_unnest_join(left_rows, join, ctx)?;
-        let r_schema = infer_table_factor_schema(&join.relation, Some(left_schema), ctx)?;
-        let schema = merged_join_schema(left_schema, &r_schema, &join.constraint);
-        return Ok((rows, schema, false));
+    if let TableFactor::Unnest { expr, .. } = &join.relation {
+        if !matches!(join.kind, JoinKind::Right | JoinKind::Full) {
+            let needs_correlated = (matches!(join.constraint, JoinConstraint::None)
+                && join.kind != JoinKind::Cross)
+                || !super::unnest_independence::unnest_is_independent_of_left(
+                    expr,
+                    &left_schema.schema,
+                );
+            if needs_correlated {
+                let rows = eval_correlated_unnest_join(left_rows, join, ctx)?;
+                let r_schema = infer_table_factor_schema(&join.relation, Some(left_schema), ctx)?;
+                let schema = merged_join_schema(left_schema, &r_schema, &join.constraint);
+                return Ok((rows, schema, false));
+            }
+        }
     }
     if join.kind == JoinKind::Cross
         && left_rows

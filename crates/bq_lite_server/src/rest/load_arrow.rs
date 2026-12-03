@@ -16,8 +16,8 @@ use serde_json::Value as JsonValue;
 use crate::state::{JobRecord, JobStatus, ServerState};
 use crate::wire_json::{bq_error_response, decode_schema_fields};
 
+use super::job_json::job_json;
 use super::jobs_copy::write_rows_with_dispositions;
-use super::jobs_queries::job_json;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct UploadQuery {
@@ -309,6 +309,7 @@ fn execute_load_job(
         query: None,
         configuration: meta_json.get("configuration").cloned(),
         load_output_rows: Some(loaded_count),
+        script_meta: crate::state::JobScriptMeta::default(),
     })
 }
 
