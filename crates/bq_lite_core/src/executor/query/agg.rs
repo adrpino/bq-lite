@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{Expr, Ident, OrderByExpr, Select, SelectItem};
+use crate::ast::{Expr, FunctionCall, Ident, OrderByExpr, Select, SelectItem};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowBinding};
 use crate::executor::evaluator::{eval_expr, infer_expr_col_name, values_distinct_eq};
@@ -37,6 +37,7 @@ pub(super) struct GroupedBucket<'a> {
     pub rolled_up_keys: Vec<Expr>,
     pub direct_select_keys: Vec<Expr>,
     pub rows: BucketRows<'a>,
+    pub precomputed: Vec<(&'a FunctionCall, BqValue)>,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ pub(super) struct GroupedKeys<'a> {
     pub rolled_up: &'a [Expr],
     pub direct_select: &'a [Expr],
     pub select_aliases: Option<&'a BTreeMap<String, Expr>>,
+    pub precomputed: &'a [(&'a FunctionCall, BqValue)],
 }
 
 impl GroupedBucket<'_> {
@@ -54,10 +56,14 @@ impl GroupedBucket<'_> {
             rolled_up: &self.rolled_up_keys,
             direct_select: &self.direct_select_keys,
             select_aliases: None,
+            precomputed: &self.precomputed,
         }
     }
 }
 
+use super::agg_batch::{
+    eval_batch_aggs, plan_batch_aggs, validate_having_alias_rules, BatchAggPlan,
+};
 use super::agg_builtins::is_aggregate_name;
 use super::agg_eval::eval_grouped_expr;
 use super::agg_grouping::{attach_grouped_order_by, expand_group_by, expr_eq_gb};
@@ -198,7 +204,7 @@ fn execute_grouped_select_inner(
     ctx: &ExecContext<'_>,
 ) -> BqResult<GroupedSelectOut> {
     let alias_map = build_select_alias_map(select);
-    let buckets = execute_grouped_buckets_inner(select, rows, schema_row, is_pipe, ctx)?;
+    let buckets = execute_grouped_buckets_inner(select, order_by, rows, schema_row, is_pipe, ctx)?;
     let mut projected = Vec::with_capacity(buckets.len());
     for b in &buckets {
         projected.push(project_grouped_row(
@@ -223,16 +229,17 @@ fn execute_grouped_select_inner(
 }
 
 pub(super) fn execute_grouped_buckets<'a>(
-    select: &Select,
+    select: &'a Select,
     rows: &'a [EvalRow],
     schema_row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<GroupedBucket<'a>>> {
-    execute_grouped_buckets_inner(select, rows, schema_row, false, ctx)
+    execute_grouped_buckets_inner(select, &[], rows, schema_row, false, ctx)
 }
 
 fn execute_grouped_buckets_inner<'a>(
-    select: &Select,
+    select: &'a Select,
+    order_by: &'a [OrderByExpr],
     rows: &'a [EvalRow],
     schema_row: &EvalRow,
     is_pipe: bool,
@@ -251,6 +258,11 @@ fn execute_grouped_buckets_inner<'a>(
         validate_having_alias_rules(having, &alias_map, &ambiguous_select, false)?;
     }
     let effective_schema = rows.first().unwrap_or(schema_row);
+    let batch_plan = if is_pipe {
+        BatchAggPlan::empty()
+    } else {
+        plan_batch_aggs(select, order_by, effective_schema, ctx)?
+    };
     let (grouping_sets, direct_select_keys) = match &select.group_by {
         Some(gb) => expand_group_by(
             gb,
@@ -284,37 +296,69 @@ fn execute_grouped_buckets_inner<'a>(
         } else {
             buckets
         };
+        let bctx = BucketBuildCtx {
+            select,
+            key_exprs: &key_exprs,
+            rolled_up: &rolled_up,
+            direct_select_keys: &direct_select_keys,
+            alias_map: &alias_map,
+            batch_plan: &batch_plan,
+            exec: ctx,
+        };
         for (key_vals, bucket) in buckets {
-            let mut active_pairs: Vec<(Expr, BqValue)> =
-                key_exprs.iter().cloned().zip(key_vals).collect();
-            append_alias_keys(&alias_map, &mut active_pairs);
-            let mut rolled_full = rolled_up.clone();
-            for (alias, target) in &alias_map {
-                if rolled_up.iter().any(|r| expr_eq_gb(r, target)) {
-                    rolled_full.push(Expr::Ident(Ident::unquoted(alias.clone())));
-                }
+            if let Some(gb) = build_grouped_bucket(key_vals, bucket, &bctx)? {
+                out.push(gb);
             }
-            if let Some(ref having) = select.having {
-                let keys = GroupedKeys {
-                    active: &active_pairs,
-                    rolled_up: &rolled_full,
-                    direct_select: &direct_select_keys,
-                    select_aliases: Some(&alias_map),
-                };
-                let hval = eval_grouped_expr(having, bucket.as_slice(), &keys, ctx)?;
-                if !super::exec_util::expect_bool_predicate(&hval, "HAVING")? {
-                    continue;
-                }
-            }
-            out.push(GroupedBucket {
-                active_keys: active_pairs,
-                rolled_up_keys: rolled_full,
-                direct_select_keys: direct_select_keys.clone(),
-                rows: bucket,
-            });
         }
     }
     Ok(out)
+}
+
+struct BucketBuildCtx<'ast, 'tmp, 'ctx> {
+    select: &'ast Select,
+    key_exprs: &'tmp [Expr],
+    rolled_up: &'tmp [Expr],
+    direct_select_keys: &'tmp [Expr],
+    alias_map: &'tmp BTreeMap<String, Expr>,
+    batch_plan: &'tmp BatchAggPlan<'ast>,
+    exec: &'tmp ExecContext<'ctx>,
+}
+
+fn build_grouped_bucket<'ast>(
+    key_vals: Vec<BqValue>,
+    bucket: BucketRows<'ast>,
+    bctx: &BucketBuildCtx<'ast, '_, '_>,
+) -> BqResult<Option<GroupedBucket<'ast>>> {
+    let mut active_pairs: Vec<(Expr, BqValue)> =
+        bctx.key_exprs.iter().cloned().zip(key_vals).collect();
+    append_alias_keys(bctx.alias_map, &mut active_pairs);
+    let mut rolled_full = bctx.rolled_up.to_vec();
+    for (alias, target) in bctx.alias_map {
+        if bctx.rolled_up.iter().any(|r| expr_eq_gb(r, target)) {
+            rolled_full.push(Expr::Ident(Ident::unquoted(alias.clone())));
+        }
+    }
+    let precomputed = eval_batch_aggs(bctx.batch_plan, bucket.as_slice(), bctx.exec)?;
+    if let Some(ref having) = bctx.select.having {
+        let keys = GroupedKeys {
+            active: &active_pairs,
+            rolled_up: &rolled_full,
+            direct_select: bctx.direct_select_keys,
+            select_aliases: Some(bctx.alias_map),
+            precomputed: &precomputed,
+        };
+        let hval = eval_grouped_expr(having, bucket.as_slice(), &keys, bctx.exec)?;
+        if !super::exec_util::expect_bool_predicate(&hval, "HAVING")? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(GroupedBucket {
+        active_keys: active_pairs,
+        rolled_up_keys: rolled_full,
+        direct_select_keys: bctx.direct_select_keys.to_vec(),
+        rows: bucket,
+        precomputed,
+    }))
 }
 
 pub(super) fn build_select_alias_map(select: &Select) -> BTreeMap<String, Expr> {
@@ -347,80 +391,6 @@ fn build_select_alias_maps(select: &Select) -> (BTreeMap<String, Expr>, BTreeSet
         }
     }
     (map, ambiguous)
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Leaf expressions cannot reference ambiguous aliases or nested aggregate aliases"
-)]
-fn validate_having_alias_rules(
-    expr: &Expr,
-    alias_map: &BTreeMap<String, Expr>,
-    ambiguous: &BTreeSet<String>,
-    inside_agg: bool,
-) -> BqResult<()> {
-    match expr {
-        Expr::Ident(id) => {
-            let lower = id.value.to_ascii_lowercase();
-            if ambiguous.contains(&lower) {
-                return Err(BqError::query(format!(
-                    "Column name {} is ambiguous",
-                    id.value
-                )));
-            }
-            if inside_agg && alias_map.get(&lower).is_some_and(expr_has_aggregate) {
-                return Err(BqError::query(
-                    "Aggregations of aggregations are not allowed",
-                ));
-            }
-            Ok(())
-        }
-        Expr::Function(call) => {
-            let name = call.name.normalized_parts().join(".");
-            let is_agg = call.over.is_none() && is_aggregate_name(&name);
-            for arg in &call.args {
-                validate_having_alias_rules(&arg.expr, alias_map, ambiguous, inside_agg || is_agg)?;
-            }
-            Ok(())
-        }
-        Expr::Binary { left, right, .. } => {
-            validate_having_alias_rules(left, alias_map, ambiguous, inside_agg)?;
-            validate_having_alias_rules(right, alias_map, ambiguous, inside_agg)
-        }
-        Expr::Unary { expr: e, .. }
-        | Expr::Grouped(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::Is { expr: e, .. }
-        | Expr::FieldAccess { expr: e, .. }
-        | Expr::Extract { expr: e, .. } => {
-            validate_having_alias_rules(e, alias_map, ambiguous, inside_agg)
-        }
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            validate_having_alias_rules(e, alias_map, ambiguous, inside_agg)?;
-            validate_having_alias_rules(low, alias_map, ambiguous, inside_agg)?;
-            validate_having_alias_rules(high, alias_map, ambiguous, inside_agg)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                validate_having_alias_rules(op, alias_map, ambiguous, inside_agg)?;
-            }
-            for w in whens {
-                validate_having_alias_rules(&w.condition, alias_map, ambiguous, inside_agg)?;
-                validate_having_alias_rules(&w.result, alias_map, ambiguous, inside_agg)?;
-            }
-            if let Some(el) = else_result {
-                validate_having_alias_rules(el, alias_map, ambiguous, inside_agg)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
 }
 
 fn is_ungroupable_value(val: &BqValue) -> bool {

@@ -71,6 +71,39 @@ pub(super) fn sort_with_order_keys<T>(
     sort_err.map_or(Ok(()), Err)
 }
 
+pub(super) fn compare_single_order_key(
+    va: &BqValue,
+    vb: &BqValue,
+    ob: &OrderByExpr,
+) -> BqResult<Ordering> {
+    let asc = ob.asc.unwrap_or(true);
+    let nulls_first = ob.nulls_first.unwrap_or(asc);
+    match (va.is_null(), vb.is_null()) {
+        (true, true) => Ok(Ordering::Equal),
+        (true, false) => Ok(if nulls_first {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }),
+        (false, true) => Ok(if nulls_first {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }),
+        (false, false) => {
+            let a_nan = matches!(va, BqValue::Float64(f) if f.is_nan());
+            let b_nan = matches!(vb, BqValue::Float64(f) if f.is_nan());
+            let raw = match (a_nan, b_nan) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => compare_values(va, vb)?.unwrap_or(Ordering::Equal),
+            };
+            Ok(if asc { raw } else { raw.reverse() })
+        }
+    }
+}
+
 pub(super) fn compare_key_slices(
     ka: &[BqValue],
     kb: &[BqValue],
@@ -79,40 +112,7 @@ pub(super) fn compare_key_slices(
     for (idx, ob) in order_by.iter().enumerate() {
         let va = ka.get(idx).unwrap_or(&BqValue::Null);
         let vb = kb.get(idx).unwrap_or(&BqValue::Null);
-        let asc = ob.asc.unwrap_or(true);
-        let nulls_first = ob.nulls_first.unwrap_or(asc);
-        let ord = match (va.is_null(), vb.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (false, true) => {
-                if nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (false, false) => {
-                let a_nan = matches!(va, BqValue::Float64(f) if f.is_nan());
-                let b_nan = matches!(vb, BqValue::Float64(f) if f.is_nan());
-                let raw = match (a_nan, b_nan) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => Ordering::Less,
-                    (false, true) => Ordering::Greater,
-                    (false, false) => compare_values(va, vb)?.unwrap_or(Ordering::Equal),
-                };
-                if asc {
-                    raw
-                } else {
-                    raw.reverse()
-                }
-            }
-        };
+        let ord = compare_single_order_key(va, vb, ob)?;
         if ord != Ordering::Equal {
             return Ok(ord);
         }

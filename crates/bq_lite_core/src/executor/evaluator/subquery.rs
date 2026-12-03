@@ -181,11 +181,11 @@ pub(super) fn eval_subscript(
     expr: &Expr,
     kind: ArrayAccessKind,
     index: &Expr,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let base = eval_expr(expr, row, ctx)?;
-    let idx_val = eval_expr(index, row, ctx)?;
+    let base = eval_expr_ref(expr, row, ctx)?;
+    let idx_val = eval_expr_ref(index, row, ctx)?;
     eval_subscript_values(base, kind, idx_val)
 }
 
@@ -277,12 +277,12 @@ pub(super) fn eval_extract(
     part: &str,
     expr: &Expr,
     time_zone: Option<&Expr>,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let val = eval_expr(expr, row, ctx)?;
+    let val = eval_expr_ref(expr, row, ctx)?;
     let tz_val = time_zone
-        .map(|tz_e| eval_expr(tz_e, row, ctx))
+        .map(|tz_e| eval_expr_ref(tz_e, row, ctx))
         .transpose()?;
     eval_extract_value(part, val, tz_val.as_ref())
 }
@@ -422,25 +422,25 @@ pub(super) fn eval_case_expr(
     operand: Option<&Expr>,
     whens: &[crate::ast::WhenBranch],
     else_result: Option<&Expr>,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let op_val = operand.map(|e| eval_expr(e, row, ctx)).transpose()?;
+    let op_val = operand.map(|e| eval_expr_ref(e, row, ctx)).transpose()?;
     let mut chosen: Option<BqValue> = None;
     for branch in whens {
-        let cond = eval_expr(&branch.condition, row, ctx)?;
+        let cond = eval_expr_ref(&branch.condition, row, ctx)?;
         let matched = match &op_val {
             Some(ov) => !ov.is_null() && !cond.is_null() && super::values_equal(ov, &cond)?,
             None => matches!(cond, BqValue::Bool(true)),
         };
         if matched {
-            chosen = Some(eval_expr(&branch.result, row, ctx)?);
+            chosen = Some(eval_expr_ref(&branch.result, row, ctx)?);
             break;
         }
     }
     let val = match chosen {
         Some(v) => v,
-        None => else_result.map_or(Ok(BqValue::Null), |e| eval_expr(e, row, ctx))?,
+        None => else_result.map_or(Ok(BqValue::Null), |e| eval_expr_ref(e, row, ctx))?,
     };
     if val.is_null() || all_case_branches_match_literal(&val, whens, else_result) {
         return Ok(val);
@@ -453,7 +453,7 @@ pub(super) fn eval_case_expr(
     if let Some(e) = else_result {
         result_exprs.push(e);
     }
-    coerce_to_expr_supertype(val, &result_exprs, row, ctx)
+    coerce_to_expr_supertype_ref(val, &result_exprs, row, ctx)
 }
 
 const fn expr_literal_matches_value(val: &BqValue, expr: &Expr) -> bool {
@@ -482,12 +482,39 @@ fn all_case_branches_match_literal(
         && else_result.is_none_or(|e| expr_literal_matches_value(val, e))
 }
 
+pub(in crate::executor) fn coerce_to_expr_supertype_ref(
+    val: BqValue,
+    exprs: &[&Expr],
+    row: RowRef<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<BqValue> {
+    let non_null_count = exprs
+        .iter()
+        .filter(|e| !matches!(e, Expr::Literal(crate::ast::Literal::Null)))
+        .count();
+    if non_null_count <= 1 {
+        return Ok(val);
+    }
+    if !val.is_null() && exprs.iter().all(|e| expr_literal_matches_value(&val, e)) {
+        return Ok(val);
+    }
+    let owned = row.as_eval_row();
+    coerce_to_expr_supertype(val, exprs, owned.as_ref(), ctx)
+}
+
 pub(in crate::executor) fn coerce_to_expr_supertype(
     val: BqValue,
     exprs: &[&Expr],
     row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
+    let non_null_count = exprs
+        .iter()
+        .filter(|e| !matches!(e, Expr::Literal(crate::ast::Literal::Null)))
+        .count();
+    if non_null_count <= 1 {
+        return Ok(val);
+    }
     if !val.is_null() && exprs.iter().all(|e| expr_literal_matches_value(&val, e)) {
         return Ok(val);
     }

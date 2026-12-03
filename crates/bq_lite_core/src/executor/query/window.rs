@@ -226,6 +226,7 @@ fn filter_grouped_qualify(
             rolled_up: &bucket.rolled_up_keys,
             direct_select: &bucket.direct_select_keys,
             select_aliases: Some(alias_map),
+            precomputed: &bucket.precomputed,
         };
         let qval = eval_grouped_expr(qualify, bucket.rows.as_slice(), &keys, ctx)?;
         if super::exec_util::expect_bool_predicate(&qval, "QUALIFY")? {
