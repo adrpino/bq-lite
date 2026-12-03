@@ -1,5 +1,7 @@
 mod calls;
 mod cast_fmt;
+mod exists_decorr;
+mod exists_scope;
 mod lambda;
 mod literals;
 mod ops;
@@ -163,7 +165,7 @@ pub(super) fn eval_expr_ref(
             row.as_eval_row().as_ref(),
             ctx,
         ),
-        Expr::Exists(q) => eval_exists_subquery(q, row.as_eval_row().as_ref(), ctx),
+        Expr::Exists(q) => eval_exists_subquery(q, row, ctx),
         Expr::Subquery(q) => eval_scalar_subquery_cached(q, row.as_eval_row().as_ref(), ctx),
         Expr::ArraySubquery(q) => eval_array_subquery_cached(q, row.as_eval_row().as_ref(), ctx),
         Expr::Interval {
