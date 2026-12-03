@@ -18,7 +18,7 @@ use super::{execute_query, execute_set_expr};
 
 const MAX_CTE_RECURSION: usize = 100;
 
-pub(super) fn eval_with_clause(
+pub(in crate::executor) fn eval_with_clause(
     with: &WithClause,
     enclosing_query: Option<&Query>,
     ctx: &mut ExecContext<'_>,

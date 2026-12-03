@@ -45,8 +45,10 @@ pub(in crate::executor) use self::schema::{
 };
 pub(in crate::executor) use self::stream_sink::try_stream_query_rows;
 pub(in crate::executor) use self::type_infer::infer_expr_type as infer_expr_type_public;
+pub(in crate::executor) use cte::eval_with_clause as eval_with_clause_public;
 pub(in crate::executor) use from::{
     eval_from_clause as eval_from_clause_public,
+    eval_from_clause_with_schema as eval_from_clause_with_schema_public,
     eval_table_factor_standalone as eval_table_factor_public,
 };
 

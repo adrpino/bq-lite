@@ -31,7 +31,7 @@ pub(in crate::executor) fn eval_from_clause(
     Ok(eval_from_clause_with_schema(from, ctx)?.0)
 }
 
-pub(super) fn eval_from_clause_with_schema(
+pub(in crate::executor) fn eval_from_clause_with_schema(
     from: &[TableWithJoins],
     ctx: &ExecContext<'_>,
 ) -> BqResult<(Vec<EvalRow>, EvalRow)> {

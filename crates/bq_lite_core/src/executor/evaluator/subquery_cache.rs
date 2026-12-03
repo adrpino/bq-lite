@@ -12,6 +12,7 @@ use crate::executor::query::execute_query;
 use crate::executor::result::QueryResult;
 use crate::types::{BqStructFieldValue, BqValue};
 
+use super::exists_decorr::{try_build_correlated_exists, CorrelatedExistsPlan};
 use super::ops;
 use super::subquery::eval_in_values;
 
@@ -32,6 +33,10 @@ enum CachedSubquery {
         outer_schema: Arc<RowSchema>,
         value: bool,
     },
+    ExistsCorrelated {
+        outer_schema: Arc<RowSchema>,
+        plan: CorrelatedExistsPlan,
+    },
     Scalar {
         outer_schema: Arc<RowSchema>,
         value: BqValue,
@@ -43,7 +48,7 @@ enum CachedSubquery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum InHashKey {
+pub(super) enum InHashKey {
     Bool(bool),
     Num(u64),
     String(String),
@@ -162,7 +167,7 @@ pub(super) fn eval_in_subquery(
 
 pub(super) fn eval_exists_subquery(
     q: &Query,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let key = query_key(q);
@@ -172,25 +177,50 @@ pub(super) fn eval_exists_subquery(
             Some(CachedSubquery::Exists {
                 outer_schema,
                 value,
-            }) if Arc::ptr_eq(outer_schema, &row.schema) => {
+            }) if row
+                .schema_arc()
+                .is_some_and(|s| Arc::ptr_eq(outer_schema, s)) =>
+            {
                 return Ok(BqValue::Bool(*value));
+            }
+            Some(CachedSubquery::ExistsCorrelated { outer_schema, plan })
+                if row
+                    .schema_arc()
+                    .is_some_and(|s| Arc::ptr_eq(outer_schema, s)) =>
+            {
+                return Ok(BqValue::Bool(plan.probe(row, ctx)?));
             }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
         }
     }
+    let owned_row = row.as_eval_row();
+    let row_ref = owned_row.as_ref();
     if is_uncacheable {
-        let res = execute_query(q, &ctx.with_outer(row))?;
+        let res = execute_query(q, &ctx.with_outer(row_ref))?;
         return Ok(BqValue::Bool(!res.rows.is_empty()));
     }
-    let (res, cacheable) = execute_tracked(q, row, ctx)?;
+    if let Some(plan) = try_build_correlated_exists(q, &row_ref.schema, ctx) {
+        let matched = plan.probe(row, ctx)?;
+        if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
+            cache.entries.insert(
+                key,
+                CachedSubquery::ExistsCorrelated {
+                    outer_schema: Arc::clone(&row_ref.schema),
+                    plan,
+                },
+            );
+        }
+        return Ok(BqValue::Bool(matched));
+    }
+    let (res, cacheable) = execute_tracked(q, row_ref, ctx)?;
     let exists = !res.rows.is_empty();
     if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
         cache.entries.insert(
             key,
             if cacheable {
                 CachedSubquery::Exists {
-                    outer_schema: Arc::clone(&row.schema),
+                    outer_schema: Arc::clone(&row_ref.schema),
                     value: exists,
                 }
             } else {
@@ -580,7 +610,7 @@ fn probe_hashed_index(
     clippy::wildcard_enum_match_arm,
     reason = "Numeric hash buckets normalize to canonical IEEE-754 bits and verify exact equality on probe"
 )]
-fn value_to_in_key(val: &BqValue) -> Option<InHashKey> {
+pub(super) fn value_to_in_key(val: &BqValue) -> Option<InHashKey> {
     match val {
         BqValue::Bool(b) => Some(InHashKey::Bool(*b)),
         BqValue::Int64(n) => Some(InHashKey::Num(canonical_f64_bits(*n as f64))),
