@@ -37,6 +37,7 @@ mod unnest_independence;
 mod unnest_stream;
 mod window;
 mod window_dedup;
+mod window_dedup_match;
 mod window_fns;
 mod window_frames;
 
@@ -283,8 +284,7 @@ fn execute_select_full(
     )? {
         return Ok(res);
     }
-    let (mut rows, schema_row, remaining_where) =
-        eval_from_clause_with_filter(&select.from, select.where_clause.as_ref(), scan_limit, ctx)?;
+    let (mut rows, schema_row, remaining_where) = eval_select_from(select, scan_limit, ctx)?;
     if !remaining_where.is_empty() {
         let mut filtered = Vec::new();
         for row in rows {
@@ -347,6 +347,17 @@ fn execute_select_full(
     }
 
     build_select_result(select, projected, &schema_row, ctx)
+}
+
+fn eval_select_from<'a>(
+    select: &'a Select,
+    scan_limit: Option<usize>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<window_dedup::DedupFromOut<'a>> {
+    if let Some(deduped) = window_dedup::try_eval_derived_dedup_from(select, ctx)? {
+        return Ok(deduped);
+    }
+    eval_from_clause_with_filter(&select.from, select.where_clause.as_ref(), scan_limit, ctx)
 }
 
 #[expect(

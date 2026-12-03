@@ -259,6 +259,7 @@ impl EvalRow {
                 }
             };
             row.schema = new_schema;
+            row.values.reserve_exact(1);
             row.values.push(val);
         }
         Ok(())
