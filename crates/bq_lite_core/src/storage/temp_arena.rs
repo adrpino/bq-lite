@@ -16,6 +16,7 @@ use super::RowChunk;
 pub struct TempChunkArena {
     backing: Arc<dyn ChunkStore>,
     owned_ids: Mutex<Vec<ChunkId>>,
+    _gc_token: Option<Arc<()>>,
 }
 
 impl TempChunkArena {
@@ -24,6 +25,16 @@ impl TempChunkArena {
         Arc::new(Self {
             backing,
             owned_ids: Mutex::new(Vec::new()),
+            _gc_token: None,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn with_gc_token(backing: Arc<dyn ChunkStore>, gc_token: Arc<()>) -> Arc<Self> {
+        Arc::new(Self {
+            backing,
+            owned_ids: Mutex::new(Vec::new()),
+            _gc_token: Some(gc_token),
         })
     }
 

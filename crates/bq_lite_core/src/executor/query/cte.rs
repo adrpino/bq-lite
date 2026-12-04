@@ -4,7 +4,6 @@ use crate::ast::{Cte, Expr, Query, SetExpr, SetOpKind, SetQuantifier, WithClause
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{CteData, EvalRow, ExecContext};
 use crate::executor::result::QueryResult;
-use crate::storage::TempChunkArena;
 use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::BqValue;
 
@@ -94,7 +93,7 @@ fn apply_cte_col_aliases(
 }
 
 fn eval_non_recursive_cte(cte: &Cte, ctx: &ExecContext<'_>) -> BqResult<CteData> {
-    let arena = TempChunkArena::new(ctx.storage.chunk_store());
+    let arena = ctx.storage.begin_temp_arena();
     let mut writer = arena.begin_writer(ctx.now);
     if let Some(mut cols) = try_stream_query_rows(&cte.query, ctx, |row| writer.push_row(row))? {
         apply_cte_col_aliases(cte, &mut cols)?;

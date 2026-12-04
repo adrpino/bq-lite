@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::Utc;
 
@@ -61,6 +62,7 @@ pub struct PreparedCtas {
     pub(crate) snapshot: TableSnapshot,
     pub(crate) or_replace: bool,
     pub(crate) if_not_exists: bool,
+    pub(crate) gc_token: Arc<()>,
 }
 
 /// Executes the `AS SELECT ...` query and options of a non-temp standard CTAS statement against a
@@ -100,6 +102,7 @@ pub(in crate::executor) fn prepare_ctas_table(
         snapshot,
         or_replace: stmt.or_replace,
         if_not_exists: stmt.if_not_exists,
+        gc_token: storage.clone_gc_token(),
     })
 }
 
@@ -109,21 +112,31 @@ pub(in crate::executor) fn commit_prepared_ctas(
     catalog: &mut crate::catalog::Catalog,
     storage: &mut StorageEngine,
 ) -> BqResult<QueryResult> {
-    let created = catalog.put_table(
-        &prepared.tref,
-        prepared.meta,
-        prepared.or_replace,
-        prepared.if_not_exists,
-    )?;
-    if created {
-        if prepared.or_replace {
-            storage.reset_table_snapshot(&prepared.tref, prepared.snapshot);
-        } else {
-            storage.replace_table_snapshot(&prepared.tref, prepared.snapshot);
+    let PreparedCtas {
+        tref,
+        meta,
+        snapshot,
+        or_replace,
+        if_not_exists,
+        gc_token,
+    } = prepared;
+    let created = match catalog.put_table(&tref, meta, or_replace, if_not_exists) {
+        Ok(created) => created,
+        Err(err) => {
+            drop(gc_token);
+            storage.gc_orphaned_chunks();
+            return Err(err);
         }
-    } else {
-        storage.gc_orphaned_chunks();
+    };
+    if created {
+        if or_replace {
+            storage.reset_table_snapshot(&tref, snapshot);
+        } else {
+            storage.replace_table_snapshot(&tref, snapshot);
+        }
     }
+    drop(gc_token);
+    storage.gc_orphaned_chunks();
     Ok(QueryResult::empty())
 }
 
