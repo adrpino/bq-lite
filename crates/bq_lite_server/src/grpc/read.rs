@@ -11,7 +11,7 @@ use tonic::codegen::{http, BoxFuture, Service};
 use tonic::server::{Grpc, NamedService, ServerStreamingService, UnaryService};
 use tonic::{Request, Response, Status};
 
-use crate::state::{ReadSessionRecord, ServerState};
+use crate::state::{JobStatus, ReadSessionRecord, ServerState};
 
 use super::avro::{query_result_to_avro_rows, query_result_to_avro_schema_json};
 use super::proto::{
@@ -288,17 +288,24 @@ fn resolve_read_query_result(
     selected_fields: &[String],
     row_restriction: &str,
 ) -> Result<QueryResult, Box<BqError>> {
-    if tref.dataset == "_bqlite_jobs" || tref.table.starts_with("_anon_") {
+    if tref.dataset.eq_ignore_ascii_case("_bqlite_jobs") || tref.table.starts_with("_anon_") {
         let jid = tref.table.strip_prefix("_anon_").unwrap_or(&tref.table);
         let base = {
             let jobs = state.jobs.read();
             let rec = jobs.get(jid).ok_or_else(|| {
                 BqError::not_found(format!("Anonymous result table '{jid}' not found"))
             })?;
-            let qr = rec
-                .result
-                .clone()
-                .unwrap_or_else(|| std::sync::Arc::new(QueryResult::empty()));
+            if (!tref.project.is_empty() && !rec.project_id.eq_ignore_ascii_case(&tref.project))
+                || rec.state != JobStatus::Done
+                || rec.error.is_some()
+            {
+                return Err(BqError::not_found(format!(
+                    "Anonymous result table '{jid}' not found"
+                )));
+            }
+            let qr = rec.result.clone().ok_or_else(|| {
+                BqError::not_found(format!("Anonymous result table '{jid}' not found"))
+            })?;
             drop(jobs);
             qr
         };

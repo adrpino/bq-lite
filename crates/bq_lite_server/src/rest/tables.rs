@@ -4,12 +4,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use bq_lite_core::catalog::{TableKind, TableMeta, TableRef};
-use bq_lite_core::{BqError, BqResult};
-use chrono::Utc;
+use bq_lite_core::catalog::{ColumnSchema, TableKind, TableMeta, TableRef};
+use bq_lite_core::{BqError, BqResult, QueryResult};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value as JsonValue};
 
-use crate::state::ServerState;
+use crate::state::{JobStatus, ServerState};
 use crate::wire_json::{bq_error_response, decode_schema_fields, encode_table_schema};
 
 use super::datasets::{
@@ -51,10 +51,99 @@ pub(super) async fn list_tables(
     }
 }
 
+pub(super) const ANON_JOBS_DATASET: &str = "_bqlite_jobs";
+pub(super) const ANON_TABLE_PREFIX: &str = "_anon_";
+
+pub(super) type AnonJobResult = (std::sync::Arc<QueryResult>, DateTime<Utc>);
+
+/// Resolves a virtual anonymous query result table (`_bqlite_jobs._anon_<jobId>`) from retained
+/// job state. Returns `None` when `dataset_id` is not `_bqlite_jobs`.
+pub(super) fn resolve_anon_job_result(
+    state: &ServerState,
+    project_id: &str,
+    dataset_id: &str,
+    table_id: &str,
+) -> Option<BqResult<AnonJobResult>> {
+    if !dataset_id.eq_ignore_ascii_case(ANON_JOBS_DATASET) {
+        return None;
+    }
+    let not_found = || {
+        BqError::not_found(format!(
+            "Not found: Table {project_id}:{dataset_id}.{table_id}"
+        ))
+    };
+    let Some(jid) = table_id.strip_prefix(ANON_TABLE_PREFIX) else {
+        return Some(Err(not_found()));
+    };
+    let extracted = {
+        let jobs = state.jobs.read();
+        jobs.get(jid).and_then(|rec| {
+            if !rec.project_id.eq_ignore_ascii_case(project_id)
+                || rec.state != JobStatus::Done
+                || rec.error.is_some()
+            {
+                return None;
+            }
+            rec.result.as_ref().map(|qr| {
+                let ts = rec.ended_at.unwrap_or(rec.created_at);
+                (std::sync::Arc::clone(qr), ts)
+            })
+        })
+    };
+    Some(extracted.ok_or_else(not_found))
+}
+
+fn anon_table_json(
+    project_id: &str,
+    dataset_id: &str,
+    table_id: &str,
+    qr: &QueryResult,
+    ts: DateTime<Utc>,
+) -> JsonValue {
+    let columns = qr
+        .columns
+        .iter()
+        .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
+        .collect();
+    let meta = TableMeta {
+        name: table_id.to_owned(),
+        kind: TableKind::Table,
+        columns,
+        partition_by: None,
+        cluster_by: Vec::new(),
+        view_query: None,
+        created_at: ts,
+        updated_at: ts,
+        options: BTreeMap::new(),
+        description: None,
+        friendly_name: None,
+        labels: BTreeMap::new(),
+        view_sql: None,
+        expiration_ms: Some(ts.timestamp_millis() + 86_400_000),
+        external_uris: Vec::new(),
+        external_format: None,
+        primary_key: Vec::new(),
+    };
+    table_json(project_id, dataset_id, &meta, qr.rows.len())
+}
+
 pub(super) async fn get_table(
     State(state): State<ServerState>,
     Path((project_id, dataset_id, table_id)): Path<(String, String, String)>,
 ) -> Response {
+    if let Some(anon_res) = resolve_anon_job_result(&state, &project_id, &dataset_id, &table_id) {
+        return match anon_res {
+            Ok((qr, ts)) => Json(anon_table_json(
+                &project_id,
+                &dataset_id,
+                &table_id,
+                &qr,
+                ts,
+            ))
+            .into_response(),
+            Err(err) => bq_error_response(&err),
+        };
+    }
     let tref = TableRef::new(&project_id, &dataset_id, &table_id);
     let res = {
         let eng = state.engine.read();

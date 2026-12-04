@@ -33,6 +33,14 @@ pub(super) async fn list_tabledata(
     Query(pag): Query<PaginationParams>,
 ) -> Response {
     let (base_table, part_ts) = split_partition_decorator(&table_id);
+    if let Some(anon_res) =
+        super::tables::resolve_anon_job_result(&state, &project_id, &dataset_id, base_table)
+    {
+        return match anon_res {
+            Ok((qr, _)) => paginate_tabledata(&qr.columns, &qr.rows, &pag),
+            Err(err) => bq_error_response(&err),
+        };
+    }
     let tref = TableRef::new(&project_id, &dataset_id, base_table);
     let (cols, all_rows) = {
         let eng = state.engine.read();
@@ -60,6 +68,14 @@ pub(super) async fn list_tabledata(
         drop(eng);
         (cols, rows)
     };
+    paginate_tabledata(&cols, &all_rows, &pag)
+}
+
+fn paginate_tabledata(
+    cols: &[QueryColumn],
+    all_rows: &[Vec<BqValue>],
+    pag: &PaginationParams,
+) -> Response {
     let total = all_rows.len();
     let start = pag
         .page_token
@@ -74,7 +90,7 @@ pub(super) async fn list_tabledata(
         use_int64_timestamp: pag.use_int64_timestamp.unwrap_or(false),
     };
     let page_rows =
-        encode_rows_with_options(&cols, all_rows.get(start..end).unwrap_or(&[]), fmt_opts);
+        encode_rows_with_options(cols, all_rows.get(start..end).unwrap_or(&[]), fmt_opts);
     let mut out = json!({
         "kind": "bigquery#tableDataList",
         "totalRows": total.to_string(),
