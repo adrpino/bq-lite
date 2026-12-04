@@ -104,6 +104,16 @@ pub(super) async fn execute_query_parallel(
                 )
                 .await;
             }
+            Some(Statement::ExportData(ed)) => {
+                return super::gcs::execute_export_data_async(
+                    state,
+                    (**ed).clone(),
+                    req.default_ds,
+                    req.named,
+                    req.pos,
+                )
+                .await;
+            }
             _ => {}
         }
     }
@@ -390,6 +400,7 @@ pub(super) fn execute_copy_job(
         load_output_rows: None,
         script_meta: JobScriptMeta::default(),
         query_progress: None,
+        extract_stats: None,
     })
 }
 

@@ -60,6 +60,20 @@ pub(super) fn job_json(rec: &JobRecord) -> JsonValue {
                 json!({ "outputRows": out_rows.to_string() }),
             );
         }
+        if let Some(ref ex) = rec.extract_stats {
+            let counts: Vec<String> = ex
+                .destination_uri_file_counts
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            obj.insert(
+                "extract".to_owned(),
+                json!({
+                    "destinationUriFileCounts": counts,
+                    "inputBytes": ex.input_bytes.to_string(),
+                }),
+            );
+        }
     }
 
     let config = build_job_configuration(rec);
@@ -89,6 +103,15 @@ fn build_query_stats(rec: &JobRecord, slot_ms: i64) -> JsonValue {
         if let Some(ref qr) = rec.result {
             if !qr.columns.is_empty() {
                 obj.insert("schema".to_owned(), encode_schema(&qr.columns));
+            }
+            if let Some(ref eds) = qr.export_data_stats {
+                obj.insert(
+                    "exportDataStatistics".to_owned(),
+                    json!({
+                        "fileCount": eds.file_count.to_string(),
+                        "rowCount": eds.row_count.to_string(),
+                    }),
+                );
             }
         }
         if let Some(ref progress) = rec.query_progress {
