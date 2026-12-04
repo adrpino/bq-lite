@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, NaiveTime, Utc};
 
-use crate::ast::{BinaryOp, Expr, Join, JoinConstraint, JoinKind};
+use crate::ast::{Expr, Join, JoinConstraint, JoinKind};
 use crate::error::BqResult;
 use crate::executor::context::{ColSlot, EvalRow, ExecContext, RowRef, RowSchema};
 use crate::executor::evaluator::{eval_expr, eval_expr_ref, values_equal};
 use crate::types::BqValue;
 
+pub(in crate::executor) use super::joins_equi::extract_equi_pairs;
+pub(super) use super::joins_equi::on_has_equi_join;
 use super::joins_using::JoinOutputPlan;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -21,25 +23,6 @@ pub(in crate::executor) enum JoinKey {
     Datetime(NaiveDateTime),
     Time(NaiveTime),
     Timestamp(DateTime<Utc>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExprSide {
-    Neither,
-    Left,
-    Right,
-    Mixed,
-}
-
-impl ExprSide {
-    const fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Neither, x) | (x, Self::Neither) => x,
-            (Self::Left, Self::Left) => Self::Left,
-            (Self::Right, Self::Right) => Self::Right,
-            _ => Self::Mixed,
-        }
-    }
 }
 
 enum KeyAccessor<'a> {
@@ -445,146 +428,5 @@ fn canonical_f64_bits(f: f64) -> u64 {
         0.0_f64.to_bits()
     } else {
         bits
-    }
-}
-
-pub(super) fn on_has_equi_join(expr: &Expr, left_schema: &EvalRow, right_schema: &EvalRow) -> bool {
-    let mut out = Vec::new();
-    let _ = collect_conjunct_pairs(expr, left_schema, right_schema, &mut out);
-    !out.is_empty()
-}
-
-pub(in crate::executor) fn extract_equi_pairs(
-    constraint: &JoinConstraint,
-    left_schema: &EvalRow,
-    right_schema: &EvalRow,
-) -> (Vec<(Expr, Expr)>, bool) {
-    match constraint {
-        JoinConstraint::None => (Vec::new(), false),
-        JoinConstraint::Using(cols) => (
-            cols.iter()
-                .map(|c| (Expr::Ident(c.clone()), Expr::Ident(c.clone())))
-                .collect(),
-            true,
-        ),
-        JoinConstraint::On(expr) => {
-            let mut out = Vec::new();
-            let pure = collect_conjunct_pairs(expr, left_schema, right_schema, &mut out);
-            (out, pure)
-        }
-    }
-}
-
-fn collect_conjunct_pairs(
-    expr: &Expr,
-    left_schema: &EvalRow,
-    right_schema: &EvalRow,
-    out: &mut Vec<(Expr, Expr)>,
-) -> bool {
-    if let Expr::Grouped(inner) = expr {
-        return collect_conjunct_pairs(inner, left_schema, right_schema, out);
-    }
-    if let Expr::Binary {
-        left,
-        op: BinaryOp::And,
-        right,
-    } = expr
-    {
-        let lp = collect_conjunct_pairs(left, left_schema, right_schema, out);
-        let rp = collect_conjunct_pairs(right, left_schema, right_schema, out);
-        return lp && rp;
-    }
-    if let Expr::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    } = expr
-    {
-        let ls = classify_expr_side(left, left_schema, right_schema);
-        let rs = classify_expr_side(right, left_schema, right_schema);
-        if ls == ExprSide::Left && rs == ExprSide::Right {
-            out.push((left.as_ref().clone(), right.as_ref().clone()));
-            return true;
-        }
-        if ls == ExprSide::Right && rs == ExprSide::Left {
-            out.push((right.as_ref().clone(), left.as_ref().clone()));
-            return true;
-        }
-    }
-    false
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Complex/subquery expressions default safely to Mixed so hash join falls back"
-)]
-fn classify_expr_side(expr: &Expr, left_schema: &EvalRow, right_schema: &EvalRow) -> ExprSide {
-    match expr {
-        Expr::Literal(_) => ExprSide::Neither,
-        Expr::Ident(id) => {
-            let l_slot = left_schema
-                .schema
-                .lookup_ident_slot(&id.value)
-                .ok()
-                .flatten();
-            let r_slot = right_schema
-                .schema
-                .lookup_ident_slot(&id.value)
-                .ok()
-                .flatten();
-            let l_rv = l_slot.is_some_and(|s| left_schema.schema.is_range_var_slot(s));
-            let r_rv = r_slot.is_some_and(|s| right_schema.schema.is_range_var_slot(s));
-            match (l_slot.is_some(), r_slot.is_some(), l_rv, r_rv) {
-                (true, false, _, _) | (true, true, true, false) => ExprSide::Left,
-                (false, true, _, _) | (true, true, false, true) => ExprSide::Right,
-                _ => ExprSide::Mixed,
-            }
-        }
-        Expr::CompoundIdent(parts) => classify_compound_side(parts, left_schema, right_schema),
-        Expr::Grouped(inner) | Expr::Unary { expr: inner, .. } => {
-            classify_expr_side(inner, left_schema, right_schema)
-        }
-        Expr::Cast { expr: inner, .. }
-        | Expr::FieldAccess { expr: inner, .. }
-        | Expr::Extract { expr: inner, .. } => classify_expr_side(inner, left_schema, right_schema),
-        Expr::Binary { left, right, .. } => classify_expr_side(left, left_schema, right_schema)
-            .merge(classify_expr_side(right, left_schema, right_schema)),
-        Expr::Function(call) => call.args.iter().fold(ExprSide::Neither, |acc, a| {
-            acc.merge(classify_expr_side(&a.expr, left_schema, right_schema))
-        }),
-        _ => ExprSide::Mixed,
-    }
-}
-
-fn classify_compound_side(
-    parts: &[crate::ast::Ident],
-    left_schema: &EvalRow,
-    right_schema: &EvalRow,
-) -> ExprSide {
-    let Some(first) = parts.first() else {
-        return ExprSide::Mixed;
-    };
-    let in_l = parts.get(1).is_some_and(|p1| {
-        left_schema
-            .resolve_qualified(&first.value, &p1.value)
-            .is_some()
-    }) || left_schema
-        .resolve_ident(&first.value)
-        .ok()
-        .flatten()
-        .is_some();
-    let in_r = parts.get(1).is_some_and(|p1| {
-        right_schema
-            .resolve_qualified(&first.value, &p1.value)
-            .is_some()
-    }) || right_schema
-        .resolve_ident(&first.value)
-        .ok()
-        .flatten()
-        .is_some();
-    match (in_l, in_r) {
-        (true, false) => ExprSide::Left,
-        (false, true) => ExprSide::Right,
-        _ => ExprSide::Mixed,
     }
 }

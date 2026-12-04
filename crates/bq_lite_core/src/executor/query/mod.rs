@@ -21,6 +21,7 @@ mod governance;
 mod join_stream;
 mod join_stream_exec;
 mod joins;
+mod joins_equi;
 mod joins_hash;
 mod joins_using;
 mod pipe;
