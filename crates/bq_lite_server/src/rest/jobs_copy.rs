@@ -140,7 +140,7 @@ fn execute_mutating_optimistic(
         Err(err) => {
             drop(fork);
             drop(base);
-            state.engine.read().storage().gc_orphaned_chunks();
+            state.engine.write().storage_mut().gc_orphaned_chunks();
             return Err(err);
         }
     };
@@ -149,7 +149,7 @@ fn execute_mutating_optimistic(
     if state.reset_epoch() != start_epoch {
         drop(fork);
         drop(base);
-        state.engine.read().storage().gc_orphaned_chunks();
+        state.engine.write().storage_mut().gc_orphaned_chunks();
         return Err(BqError::internal("Server was reset during job execution"));
     }
     let merge_status = {
@@ -161,7 +161,7 @@ fn execute_mutating_optimistic(
     match merge_status {
         ForkMergeStatus::Unchanged => Ok((qr, false)),
         ForkMergeStatus::Merged => {
-            state.engine.read().storage().gc_orphaned_chunks();
+            state.engine.write().storage_mut().gc_orphaned_chunks();
             Ok((qr, true))
         }
         ForkMergeStatus::Conflict => {
@@ -174,8 +174,8 @@ fn execute_mutating_optimistic(
             let retry_qr = run_sql_and_dest(state, &mut retry_fork, req)?;
             let mut eng = state.engine.write();
             *eng = retry_fork;
+            eng.storage_mut().gc_orphaned_chunks();
             drop(eng);
-            state.engine.read().storage().gc_orphaned_chunks();
             Ok((retry_qr, true))
         }
     }
@@ -260,14 +260,23 @@ async fn execute_ctas_lock_free(
             Ok(p) => p,
             Err(err) => {
                 drop(snapshot);
-                state_clone.engine.read().storage().gc_orphaned_chunks();
+                state_clone
+                    .engine
+                    .write()
+                    .storage_mut()
+                    .gc_orphaned_chunks();
                 return Err(err);
             }
         };
         drop(snapshot);
         let _w = state_clone.write_lock.lock();
         if state_clone.reset_epoch() != start_epoch {
-            state_clone.engine.read().storage().gc_orphaned_chunks();
+            drop(prepared);
+            state_clone
+                .engine
+                .write()
+                .storage_mut()
+                .gc_orphaned_chunks();
             return Err(BqError::internal("Server was reset during job execution"));
         }
         let mut eng = state_clone.engine.write();

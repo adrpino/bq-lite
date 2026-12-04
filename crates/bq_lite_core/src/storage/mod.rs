@@ -90,6 +90,18 @@ impl StorageEngine {
         TableChunkWriter::new(Arc::clone(&self.store), ingested_at)
     }
 
+    /// Creates a query-scoped [`TempChunkArena`] pinned to this engine's GC token so concurrent
+    /// garbage collection cannot evict temporary spill chunks while the arena is alive.
+    #[must_use]
+    pub fn begin_temp_arena(&self) -> Arc<TempChunkArena> {
+        TempChunkArena::with_gc_token(Arc::clone(&self.store), Arc::clone(&self.gc_token))
+    }
+
+    #[must_use]
+    pub(crate) fn clone_gc_token(&self) -> Arc<()> {
+        Arc::clone(&self.gc_token)
+    }
+
     pub fn create_table(&mut self, tref: &TableRef) {
         self.tables
             .insert(tref.storage_key(), Arc::new(TableStorage::new()));
@@ -169,9 +181,13 @@ impl StorageEngine {
             .map_or(0, |s| s.current.len())
     }
 
-    /// Garbage-collects unreferenced chunks from the [`ChunkStore`] when no forks or
-    /// transaction snapshots share this engine.
-    pub fn gc_orphaned_chunks(&self) {
+    /// Garbage-collects unreferenced chunks from the [`ChunkStore`] when no forks,
+    /// prepared CTAS snapshots, or transaction snapshots share this engine.
+    ///
+    /// Takes `&mut self` so callers must hold exclusive access to the root engine (preventing a
+    /// concurrent `fork_isolated()` from writing chunks between the `strong_count` check and
+    /// `retain_chunks`).
+    pub fn gc_orphaned_chunks(&mut self) {
         if Arc::strong_count(&self.gc_token) != 1 {
             return;
         }
