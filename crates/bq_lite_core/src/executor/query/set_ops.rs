@@ -278,15 +278,36 @@ fn eval_union(
 
 fn eval_intersect(
     left: Vec<Vec<BqValue>>,
-    mut right: Vec<Vec<BqValue>>,
+    right: Vec<Vec<BqValue>>,
     quantifier: SetQuantifier,
 ) -> BqResult<Vec<Vec<BqValue>>> {
+    let mut right_set = RowMultiset::from_rows(right)?;
     let mut out = Vec::new();
     for lrow in left {
-        if let Some(pos) = find_row(&right, &lrow)? {
-            if quantifier == SetQuantifier::All {
-                right.remove(pos);
-            }
+        let matched = match quantifier {
+            SetQuantifier::Distinct => right_set.take_all(&lrow)?,
+            SetQuantifier::All => right_set.take_one(&lrow)?,
+        };
+        if matched {
+            out.push(lrow);
+        }
+    }
+    Ok(out)
+}
+
+fn eval_except(
+    left: Vec<Vec<BqValue>>,
+    right: Vec<Vec<BqValue>>,
+    quantifier: SetQuantifier,
+) -> BqResult<Vec<Vec<BqValue>>> {
+    let mut right_set = RowMultiset::from_rows(right)?;
+    let mut out = Vec::new();
+    for lrow in left {
+        let matched = match quantifier {
+            SetQuantifier::Distinct => right_set.contains(&lrow)?,
+            SetQuantifier::All => right_set.take_one(&lrow)?,
+        };
+        if !matched {
             out.push(lrow);
         }
     }
@@ -297,25 +318,90 @@ fn eval_intersect(
     }
 }
 
-fn eval_except(
-    left: Vec<Vec<BqValue>>,
-    mut right: Vec<Vec<BqValue>>,
-    quantifier: SetQuantifier,
-) -> BqResult<Vec<Vec<BqValue>>> {
-    let mut out = Vec::new();
-    for lrow in left {
-        if let Some(pos) = find_row(&right, &lrow)? {
-            if quantifier == SetQuantifier::All {
-                right.remove(pos);
+struct RowMultiset {
+    rows: Vec<Vec<BqValue>>,
+    counts: Vec<usize>,
+    buckets: std::collections::HashMap<u64, Vec<usize>>,
+}
+
+impl RowMultiset {
+    fn from_rows(input: Vec<Vec<BqValue>>) -> BqResult<Self> {
+        let cap = input.len();
+        let mut rows: Vec<Vec<BqValue>> = Vec::with_capacity(cap);
+        let mut counts: Vec<usize> = Vec::with_capacity(cap);
+        let mut buckets: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::with_capacity(cap);
+        for row in input {
+            let h = super::exec_util::hash_value_slice(&row);
+            let cands = buckets.entry(h).or_default();
+            let mut found = None;
+            for &idx in cands.iter() {
+                if let Some(ex) = rows.get(idx) {
+                    if rows_equal(ex, &row)? {
+                        found = Some(idx);
+                        break;
+                    }
+                }
             }
-        } else {
-            out.push(lrow);
+            if let Some(idx) = found {
+                if let Some(cnt) = counts.get_mut(idx) {
+                    *cnt = cnt.saturating_add(1);
+                }
+            } else {
+                let new_idx = rows.len();
+                rows.push(row);
+                counts.push(1);
+                cands.push(new_idx);
+            }
         }
+        Ok(Self {
+            rows,
+            counts,
+            buckets,
+        })
     }
-    if quantifier == SetQuantifier::Distinct {
-        dedup_rows(out)
-    } else {
-        Ok(out)
+
+    fn find_idx(&self, needle: &[BqValue]) -> BqResult<Option<usize>> {
+        let h = super::exec_util::hash_value_slice(needle);
+        let Some(cands) = self.buckets.get(&h) else {
+            return Ok(None);
+        };
+        for &idx in cands {
+            if let Some(ex) = self.rows.get(idx) {
+                if rows_equal(ex, needle)? {
+                    return Ok(Some(idx));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn contains(&self, needle: &[BqValue]) -> BqResult<bool> {
+        Ok(self.find_idx(needle)?.is_some())
+    }
+
+    fn take_one(&mut self, needle: &[BqValue]) -> BqResult<bool> {
+        if let Some(idx) = self.find_idx(needle)? {
+            if let Some(cnt) = self.counts.get_mut(idx) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn take_all(&mut self, needle: &[BqValue]) -> BqResult<bool> {
+        if let Some(idx) = self.find_idx(needle)? {
+            if let Some(cnt) = self.counts.get_mut(idx) {
+                if *cnt > 0 {
+                    *cnt = 0;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -342,15 +428,6 @@ pub(super) fn dedup_rows(rows: Vec<Vec<BqValue>>) -> BqResult<Vec<Vec<BqValue>>>
         }
     }
     Ok(out)
-}
-
-fn find_row(haystack: &[Vec<BqValue>], needle: &[BqValue]) -> BqResult<Option<usize>> {
-    for (idx, row) in haystack.iter().enumerate() {
-        if rows_equal(row, needle)? {
-            return Ok(Some(idx));
-        }
-    }
-    Ok(None)
 }
 
 pub(super) fn rows_equal(a: &[BqValue], b: &[BqValue]) -> BqResult<bool> {
