@@ -12,6 +12,7 @@ mod agg_stream_plan;
 mod chunk_source;
 mod cross_stream;
 mod cte;
+mod cte_inline;
 mod cte_refs;
 mod exec_util;
 mod from;
@@ -38,6 +39,7 @@ mod unnest_stream;
 mod window;
 mod window_dedup;
 mod window_dedup_match;
+mod window_dedup_prune;
 mod window_fns;
 mod window_frames;
 
@@ -76,6 +78,8 @@ use sort::{
 use window::{apply_windows, execute_grouped_with_windows, select_has_windows};
 
 pub(super) fn execute_query(query: &Query, ctx: &ExecContext<'_>) -> BqResult<QueryResult> {
+    let rewritten = cte_inline::inline_single_use_dedup_ctes(query);
+    let query = rewritten.as_ref().unwrap_or(query);
     let mut local_ctx = ExecContext {
         catalog: ctx.catalog,
         storage: ctx.storage,
