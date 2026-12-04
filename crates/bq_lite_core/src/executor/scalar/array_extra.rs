@@ -368,10 +368,24 @@ fn eval_generate_timestamp_array(args: Vec<BqValue>) -> BqResult<BqValue> {
         ));
     }
     let forward = step_us > 0;
+    if (forward && start > end) || (!forward && start < end) {
+        return Ok(BqValue::Array(Vec::new()));
+    }
+    let span = i128::from(end.timestamp_micros()) - i128::from(start.timestamp_micros());
+    let count = (span / i128::from(step_us)) + 1;
+    let max_len = super::array_util::MAX_GENERATED_ARRAY_LEN;
+    let len = usize::try_from(count)
+        .ok()
+        .filter(|&n| n <= max_len)
+        .ok_or_else(|| {
+            BqError::semantic(format!(
+                "GENERATE_TIMESTAMP_ARRAY result exceeds maximum length of {max_len} elements"
+            ))
+        })?;
     let delta = Duration::microseconds(step_us);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(len);
     let mut cur = start;
-    while (if forward { cur <= end } else { cur >= end }) && out.len() < 100_000 {
+    while if forward { cur <= end } else { cur >= end } {
         out.push(BqValue::Timestamp(cur));
         cur += delta;
     }

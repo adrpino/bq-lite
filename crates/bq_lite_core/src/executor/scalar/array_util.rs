@@ -245,6 +245,8 @@ fn eval_array_slice(args: Vec<BqValue>) -> BqResult<BqValue> {
     Ok(BqValue::Array(sliced))
 }
 
+pub(super) const MAX_GENERATED_ARRAY_LEN: usize = 10_000_000;
+
 fn eval_generate_array(args: Vec<BqValue>) -> BqResult<BqValue> {
     if args.len() < 2 || args.len() > 3 {
         return Err(BqError::query("GENERATE_ARRAY expects 2 or 3 arguments"));
@@ -267,9 +269,22 @@ fn eval_generate_array(args: Vec<BqValue>) -> BqResult<BqValue> {
     if step == 0 {
         return Err(BqError::semantic("GENERATE_ARRAY step cannot be 0"));
     }
-    let mut out = Vec::new();
+    if (step > 0 && start > end) || (step < 0 && start < end) {
+        return Ok(BqValue::Array(Vec::new()));
+    }
+    let span = i128::from(end) - i128::from(start);
+    let count = (span / i128::from(step)) + 1;
+    let len = usize::try_from(count)
+        .ok()
+        .filter(|&n| n <= MAX_GENERATED_ARRAY_LEN)
+        .ok_or_else(|| {
+            BqError::semantic(format!(
+                "GENERATE_ARRAY result exceeds maximum length of {MAX_GENERATED_ARRAY_LEN} elements"
+            ))
+        })?;
+    let mut out = Vec::with_capacity(len);
     let mut cur = start;
-    while ((step > 0 && cur <= end) || (step < 0 && cur >= end)) && out.len() < 100_000 {
+    while (step > 0 && cur <= end) || (step < 0 && cur >= end) {
         out.push(BqValue::Int64(cur));
         match cur.checked_add(step) {
             Some(next) => cur = next,
