@@ -289,6 +289,7 @@ fn execute_select_full(
         return Ok(res);
     }
     let (mut rows, schema_row, remaining_where) = eval_select_from(select, scan_limit, ctx)?;
+    ctx.record_rows_scanned(u64::try_from(rows.len()).unwrap_or(u64::MAX));
     if !remaining_where.is_empty() {
         let mut filtered = Vec::new();
         for row in rows {
@@ -307,6 +308,7 @@ fn execute_select_full(
     }
 
     let (mut projected, mut qualify_src, effective_order) = if has_grouping {
+        ctx.enter_stage_kind(crate::executor::query_plan::StageKind::Aggregate);
         if has_windows {
             execute_grouped_with_windows(select, order_by, &rows, &schema_row, ctx)?
         } else {

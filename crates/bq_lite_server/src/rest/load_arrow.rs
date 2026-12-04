@@ -310,6 +310,7 @@ fn execute_load_job(
         configuration: meta_json.get("configuration").cloned(),
         load_output_rows: Some(loaded_count),
         script_meta: crate::state::JobScriptMeta::default(),
+        query_progress: None,
     })
 }
 

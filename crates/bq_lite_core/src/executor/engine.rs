@@ -85,6 +85,10 @@ impl Engine {
         self.governance.enforce_column_masking = enforce;
     }
 
+    pub fn set_query_progress(&mut self, progress: Option<Arc<super::query_plan::QueryProgress>>) {
+        self.governance.progress = progress;
+    }
+
     pub fn set_masking_policy(
         &mut self,
         policy_tag: impl Into<String>,
