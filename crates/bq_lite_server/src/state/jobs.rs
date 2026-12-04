@@ -95,6 +95,12 @@ impl ServerState {
                 num_child_jobs: None,
                 stack_frames: event.stack_frames.iter().map(JobStackFrame::from).collect(),
             },
+            query_progress: if event.sql.is_empty() {
+                None
+            } else {
+                bq_lite_core::executor::QueryProgress::from_sql(&event.sql, now.timestamp_millis())
+                    .map(std::sync::Arc::new)
+            },
         };
         let _ = self.start_running_job(rec);
         child_id
@@ -196,6 +202,7 @@ impl PersistedJobRecord {
                 num_child_jobs: self.num_child_jobs,
                 stack_frames: self.script_stack_frames,
             },
+            query_progress: None,
         }
     }
 }

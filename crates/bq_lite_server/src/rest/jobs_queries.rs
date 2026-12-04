@@ -87,7 +87,7 @@ pub(super) async fn sync_query(
         };
     }
 
-    let job_id = register_running_query_job(&state, &project_id, "US", sql, None);
+    let (job_id, progress) = register_running_query_job(&state, &project_id, "US", sql, None);
     let req = ParallelQueryReq {
         sql: sql.to_owned(),
         default_ds,
@@ -99,6 +99,7 @@ pub(super) async fn sync_query(
             project_id: project_id.clone(),
             location: "US".to_owned(),
         }),
+        progress,
     };
     let (qr, mutated) = match execute_query_parallel(&state, req).await {
         Ok(pair) => pair,
@@ -136,9 +137,14 @@ fn register_running_query_job(
     location: &str,
     sql: &str,
     configuration: Option<JsonValue>,
-) -> String {
+) -> (
+    String,
+    Option<std::sync::Arc<bq_lite_core::executor::QueryProgress>>,
+) {
     let job_id = format!("job_{}", uuid::Uuid::new_v4());
     let now = Utc::now();
+    let progress = bq_lite_core::executor::QueryProgress::from_sql(sql, now.timestamp_millis())
+        .map(std::sync::Arc::new);
     let _ = state.start_running_job(JobRecord {
         job_id: job_id.clone(),
         project_id: project_id.to_owned(),
@@ -154,8 +160,9 @@ fn register_running_query_job(
         configuration,
         load_output_rows: None,
         script_meta: make_script_meta(sql),
+        query_progress: progress.clone(),
     });
-    job_id
+    (job_id, progress)
 }
 
 fn build_sync_query_response(
@@ -306,6 +313,7 @@ pub(super) async fn insert_job(
             configuration: body.get("configuration").cloned(),
             load_output_rows: None,
             script_meta: JobScriptMeta::default(),
+            query_progress: None,
         };
         let resp = job_json(&rec);
         state.record_job(rec);
@@ -373,6 +381,7 @@ async fn run_insert_query_job(
         sql.clone(),
         stored_cfg,
     );
+    let progress = initial_rec.query_progress.clone();
     let _ = state.start_running_job(initial_rec.clone());
 
     let script_parent = ScriptParentCtx {
@@ -391,6 +400,7 @@ async fn run_insert_query_job(
         named_params,
         pos_params,
         dest,
+        progress,
     );
 
     let _ = state.wait_for_job(&job_id, INSERT_JOB_GRACE_WAIT).await;
@@ -412,6 +422,9 @@ fn make_running_job_record(
 ) -> JobRecord {
     let now = Utc::now();
     let script_meta = make_script_meta(&sql);
+    let query_progress =
+        bq_lite_core::executor::QueryProgress::from_sql(&sql, now.timestamp_millis())
+            .map(std::sync::Arc::new);
     JobRecord {
         job_id,
         project_id,
@@ -427,12 +440,13 @@ fn make_running_job_record(
         configuration,
         load_output_rows: None,
         script_meta,
+        query_progress,
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Background job worker needs owned server state, parent context, SQL, dataset, params, and destination"
+    reason = "Background job worker needs owned server state, parent context, SQL, dataset, params, destination, and progress tracker"
 )]
 fn spawn_query_job_worker(
     bg_state: ServerState,
@@ -442,6 +456,7 @@ fn spawn_query_job_worker(
     named_params: std::collections::BTreeMap<String, bq_lite_core::BqValue>,
     pos_params: Vec<bq_lite_core::BqValue>,
     dest: Option<(String, JsonValue)>,
+    progress: Option<std::sync::Arc<bq_lite_core::executor::QueryProgress>>,
 ) {
     let start_epoch = bg_state.reset_epoch();
     let bg_job_id = parent_ctx.job_id.clone();
@@ -453,6 +468,7 @@ fn spawn_query_job_worker(
             pos: pos_params,
             dest,
             script_parent: Some(parent_ctx),
+            progress,
         };
         let (result, error, mutated) = match execute_query_parallel(&bg_state, req).await {
             Ok((qr, did_mutate)) => (Some(std::sync::Arc::new(qr)), None, did_mutate),
@@ -498,6 +514,7 @@ async fn run_dry_run_query_job(
         configuration: stored_cfg,
         load_output_rows: None,
         script_meta,
+        query_progress: None,
     };
     let resp = job_json(&rec);
     state.record_job(rec);

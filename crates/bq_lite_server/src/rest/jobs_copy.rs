@@ -66,6 +66,7 @@ pub(super) struct ParallelQueryReq {
     pub pos: Vec<BqValue>,
     pub dest: Option<(String, JsonValue)>,
     pub script_parent: Option<ScriptParentCtx>,
+    pub progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
 }
 
 pub(super) async fn execute_query_parallel(
@@ -83,6 +84,7 @@ pub(super) async fn execute_query_parallel(
                     req.named,
                     req.pos,
                     req.dest,
+                    req.progress,
                 )
                 .await;
             }
@@ -98,6 +100,7 @@ pub(super) async fn execute_query_parallel(
                     req.default_ds,
                     req.named,
                     req.pos,
+                    req.progress,
                 )
                 .await;
             }
@@ -173,6 +176,7 @@ fn run_sql_and_dest(
     fork: &mut Engine,
     req: &ParallelQueryReq,
 ) -> BqResult<QueryResult> {
+    fork.set_query_progress(req.progress.clone());
     let qr = run_sql_on_fork(
         fork,
         &req.sql,
@@ -187,6 +191,10 @@ fn run_sql_and_dest(
     Ok(qr)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Lock-free query execution carries state, SQL, dataset, params, destination, and progress tracker"
+)]
 async fn execute_single_query_lock_free(
     state: &ServerState,
     sql: String,
@@ -194,12 +202,14 @@ async fn execute_single_query_lock_free(
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
     dest: Option<(String, JsonValue)>,
+    progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
 ) -> BqResult<(QueryResult, bool)> {
     let start_epoch = state.reset_epoch();
     let mut snapshot = state.engine.read().fork_isolated();
     let state_clone = state.clone();
     let has_dest = dest.is_some();
     let qr = tokio::task::spawn_blocking(move || {
+        snapshot.set_query_progress(progress);
         if default_ds.is_some() {
             snapshot.catalog_mut().set_default_dataset(default_ds);
         }
@@ -226,11 +236,13 @@ async fn execute_ctas_lock_free(
     default_ds: Option<String>,
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
+    progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
 ) -> BqResult<(QueryResult, bool)> {
     let start_epoch = state.reset_epoch();
     let mut snapshot = state.engine.read().fork_isolated();
     let state_clone = state.clone();
     let qr = tokio::task::spawn_blocking(move || {
+        snapshot.set_query_progress(progress);
         if default_ds.is_some() {
             snapshot.catalog_mut().set_default_dataset(default_ds);
         }
@@ -377,6 +389,7 @@ pub(super) fn execute_copy_job(
         configuration: Some(serde_json::json!({ "copy": copy_cfg })),
         load_output_rows: None,
         script_meta: JobScriptMeta::default(),
+        query_progress: None,
     })
 }
 

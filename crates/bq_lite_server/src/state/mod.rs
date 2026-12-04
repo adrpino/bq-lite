@@ -41,6 +41,7 @@ pub struct JobRecord {
     pub configuration: Option<serde_json::Value>,
     pub load_output_rows: Option<usize>,
     pub script_meta: JobScriptMeta,
+    pub query_progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +297,12 @@ impl ServerState {
     ) {
         let ended_at = Utc::now();
         let bytes = result.as_ref().map_or(0, |r| r.estimated_bytes());
+        let rows_written = result.as_ref().map_or(0, |r| {
+            u64::try_from(r.rows.len())
+                .unwrap_or(u64::MAX)
+                .max(r.rows_affected)
+        });
+        let failed = error.is_some();
         {
             let mut jobs = self.jobs.write();
             if let Some(rec) = jobs.get_mut(job_id) {
@@ -304,6 +311,9 @@ impl ServerState {
                 rec.result = result;
                 rec.error = error;
                 rec.total_bytes_processed = total_bytes_processed;
+                if let Some(ref p) = rec.query_progress {
+                    p.finish(ended_at.timestamp_millis(), rows_written, failed);
+                }
             }
             if bytes > 0 {
                 let mut byte_map = self.job_result_bytes.lock();
@@ -612,6 +622,7 @@ mod tests {
             configuration: None,
             load_output_rows: None,
             script_meta: JobScriptMeta::default(),
+            query_progress: None,
         }
     }
 

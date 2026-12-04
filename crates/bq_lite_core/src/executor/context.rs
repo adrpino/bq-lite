@@ -60,6 +60,7 @@ pub(in crate::executor) struct GovernanceConfig {
     pub default_time_zone: String,
     pub default_tz: crate::types::BqTimezone,
     pub allow_local_file_uris: bool,
+    pub progress: Option<Arc<super::query_plan::QueryProgress>>,
 }
 
 impl Default for GovernanceConfig {
@@ -73,6 +74,7 @@ impl Default for GovernanceConfig {
             default_time_zone: "UTC".to_owned(),
             default_tz: crate::types::BqTimezone::Utc,
             allow_local_file_uris: true,
+            progress: None,
         }
     }
 }
@@ -290,6 +292,20 @@ impl<'a> ExecContext<'a> {
     pub(super) fn mark_impure(&self) {
         if let Some(flag) = self.impure {
             flag.set(true);
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_rows_scanned(&self, n: u64) {
+        if let Some(ref p) = self.governance.progress {
+            p.record_rows_scanned(n);
+        }
+    }
+
+    #[inline]
+    pub(super) fn enter_stage_kind(&self, kind: super::query_plan::StageKind) {
+        if let Some(ref p) = self.governance.progress {
+            p.enter_stage_kind(kind, Utc::now().timestamp_millis());
         }
     }
 

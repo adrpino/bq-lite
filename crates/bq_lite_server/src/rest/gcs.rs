@@ -269,6 +269,7 @@ pub(super) async fn execute_uri_load_job(
         configuration: Some(json!({ "load": load_cfg })),
         load_output_rows: Some(loaded_count),
         script_meta: crate::state::JobScriptMeta::default(),
+        query_progress: None,
     })
 }
 
@@ -342,5 +343,6 @@ pub(super) async fn execute_extract_job(
         configuration: Some(json!({ "extract": extract_cfg })),
         load_output_rows: None,
         script_meta: crate::state::JobScriptMeta::default(),
+        query_progress: None,
     })
 }

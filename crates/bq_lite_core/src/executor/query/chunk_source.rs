@@ -420,6 +420,27 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
         ctx: &ExecContext<'_>,
         mut f: impl FnMut(RowRef<'_>) -> BqResult<bool>,
     ) -> BqResult<()> {
+        let mut batch: u64 = 0;
+        let mut wrapped = |row: RowRef<'_>| {
+            batch += 1;
+            if batch == 4_096 {
+                ctx.record_rows_scanned(4_096);
+                batch = 0;
+            }
+            f(row)
+        };
+        let res = self.for_each_row_ref_inner(ctx, &mut wrapped);
+        if batch > 0 {
+            ctx.record_rows_scanned(batch);
+        }
+        res
+    }
+
+    fn for_each_row_ref_inner(
+        self,
+        ctx: &ExecContext<'_>,
+        mut f: impl FnMut(RowRef<'_>) -> BqResult<bool>,
+    ) -> BqResult<()> {
         match self {
             Self::Chunk { source, schema } => source.for_each_row(ctx.storage, |raw_row| {
                 f(RowRef::Borrowed {

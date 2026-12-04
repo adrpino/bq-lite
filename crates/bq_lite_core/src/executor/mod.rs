@@ -7,6 +7,8 @@ mod evaluator;
 mod js_udf;
 mod metadata;
 mod query;
+mod query_plan;
+mod query_plan_builder;
 mod result;
 mod row;
 mod row_schema;
@@ -15,6 +17,9 @@ mod script;
 
 pub use ddl::PreparedCtas;
 pub use engine::Engine;
+pub use query_plan::{
+    PlanStage, PlanStageStatus, PlanStep, QueryProgress, StageKind, TimelineSample,
+};
 pub use result::{QueryColumn, QueryResult};
 pub use scalar::{is_scalar_registered, registered_scalar_functions};
 pub use script::{

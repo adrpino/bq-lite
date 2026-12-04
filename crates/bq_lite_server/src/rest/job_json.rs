@@ -1,3 +1,4 @@
+use bq_lite_core::executor::{PlanStage, TimelineSample};
 use chrono::Utc;
 use serde_json::{json, Value as JsonValue};
 
@@ -20,20 +21,7 @@ pub(super) fn job_json(rec: &JobRecord) -> JsonValue {
         end.signed_duration_since(start).num_milliseconds().max(0)
     });
 
-    let mut query_stats = json!({
-        "totalBytesProcessed": rec.total_bytes_processed.to_string(),
-        "totalSlotMs": slot_ms.to_string(),
-    });
-    if let Some(obj) = query_stats.as_object_mut() {
-        if let Some(ref st) = rec.script_meta.statement_type {
-            obj.insert("statementType".to_owned(), json!(st));
-        }
-        if let Some(ref qr) = rec.result {
-            if !qr.columns.is_empty() {
-                obj.insert("schema".to_owned(), encode_schema(&qr.columns));
-            }
-        }
-    }
+    let query_stats = build_query_stats(rec, slot_ms);
 
     let mut job_stats = json!({
         "creationTime": rec.created_at.timestamp_millis().to_string(),
@@ -87,6 +75,113 @@ pub(super) fn job_json(rec: &JobRecord) -> JsonValue {
         "statistics": job_stats,
         "configuration": config,
     })
+}
+
+fn build_query_stats(rec: &JobRecord, slot_ms: i64) -> JsonValue {
+    let mut query_stats = json!({
+        "totalBytesProcessed": rec.total_bytes_processed.to_string(),
+        "totalSlotMs": slot_ms.to_string(),
+    });
+    if let Some(obj) = query_stats.as_object_mut() {
+        if let Some(ref st) = rec.script_meta.statement_type {
+            obj.insert("statementType".to_owned(), json!(st));
+        }
+        if let Some(ref qr) = rec.result {
+            if !qr.columns.is_empty() {
+                obj.insert("schema".to_owned(), encode_schema(&qr.columns));
+            }
+        }
+        if let Some(ref progress) = rec.query_progress {
+            let now_ms = rec.ended_at.unwrap_or_else(Utc::now).timestamp_millis();
+            let (stages, timeline) = progress.snapshot(now_ms);
+            if !stages.is_empty() {
+                obj.insert("queryPlan".to_owned(), encode_query_plan(&stages));
+            }
+            if !timeline.is_empty() {
+                obj.insert("timeline".to_owned(), encode_timeline(&timeline));
+            }
+        }
+    }
+    query_stats
+}
+
+fn encode_query_plan(stages: &[PlanStage]) -> JsonValue {
+    let encoded: Vec<JsonValue> = stages
+        .iter()
+        .map(|s| {
+            let steps: Vec<JsonValue> = s
+                .steps
+                .iter()
+                .map(|st| {
+                    json!({
+                        "kind": st.kind,
+                        "substeps": st.substeps,
+                    })
+                })
+                .collect();
+            let input_stages: Vec<String> = s.input_stages.iter().map(u64::to_string).collect();
+            let compute_ms = s.slot_ms;
+            let mut stage = json!({
+                "id": s.id.to_string(),
+                "name": s.name,
+                "status": s.status.as_str(),
+                "parallelInputs": s.parallel_inputs.to_string(),
+                "completedParallelInputs": s.completed_parallel_inputs.to_string(),
+                "recordsRead": s.records_read.to_string(),
+                "recordsWritten": s.records_written.to_string(),
+                "slotMs": s.slot_ms.to_string(),
+                "shuffleOutputBytes": s.shuffle_output_bytes.to_string(),
+                "shuffleOutputBytesSpilled": "0",
+                "waitMsAvg": "0",
+                "waitMsMax": "0",
+                "waitRatioAvg": 0.0,
+                "waitRatioMax": 0.0,
+                "readMsAvg": "0",
+                "readMsMax": "0",
+                "readRatioAvg": 0.0,
+                "readRatioMax": 0.0,
+                "computeMsAvg": compute_ms.to_string(),
+                "computeMsMax": compute_ms.to_string(),
+                "computeRatioAvg": 1.0,
+                "computeRatioMax": 1.0,
+                "writeMsAvg": "0",
+                "writeMsMax": "0",
+                "writeRatioAvg": 0.0,
+                "writeRatioMax": 0.0,
+                "steps": steps,
+            });
+            if let Some(obj) = stage.as_object_mut() {
+                if !input_stages.is_empty() {
+                    obj.insert("inputStages".to_owned(), json!(input_stages));
+                }
+                if let Some(start) = s.start_ms {
+                    obj.insert("startMs".to_owned(), json!(start.to_string()));
+                }
+                if let Some(end) = s.end_ms {
+                    obj.insert("endMs".to_owned(), json!(end.to_string()));
+                }
+            }
+            stage
+        })
+        .collect();
+    JsonValue::Array(encoded)
+}
+
+fn encode_timeline(samples: &[TimelineSample]) -> JsonValue {
+    let encoded: Vec<JsonValue> = samples
+        .iter()
+        .map(|s| {
+            json!({
+                "elapsedMs": s.elapsed_ms.to_string(),
+                "totalSlotMs": s.total_slot_ms.to_string(),
+                "pendingUnits": s.pending_units.to_string(),
+                "completedUnits": s.completed_units.to_string(),
+                "activeUnits": s.active_units.to_string(),
+                "estimatedRunnableUnits": s.estimated_runnable_units.to_string(),
+            })
+        })
+        .collect();
+    JsonValue::Array(encoded)
 }
 
 fn encode_script_statistics(frames: &[crate::state::JobStackFrame]) -> JsonValue {
