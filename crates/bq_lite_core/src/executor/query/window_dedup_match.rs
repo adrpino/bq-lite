@@ -126,7 +126,9 @@ pub(super) fn match_derived_rn_eq_one<'a>(
 
 /// Returns `(proj_idx, window_spec, alias)` if `select.projection` contains exactly one
 /// `ROW_NUMBER() OVER (...) AS <alias>` item, no other window functions, and no `ExprStar`.
-fn find_single_projected_row_number(select: &Select) -> Option<(usize, &WindowSpec, &str)> {
+pub(super) fn find_single_projected_row_number(
+    select: &Select,
+) -> Option<(usize, &WindowSpec, &str)> {
     let mut found: Option<(usize, &WindowSpec, &str)> = None;
     for (idx, item) in select.projection.iter().enumerate() {
         match item {
@@ -196,7 +198,7 @@ fn extract_row_number_spec(expr: &Expr) -> Option<&WindowSpec> {
     clippy::wildcard_enum_match_arm,
     reason = "Only top-level AND and Eq expressions match an rn = 1 conjunct"
 )]
-fn extract_rn_eq_one_conjunct(
+pub(super) fn extract_rn_eq_one_conjunct(
     expr: &Expr,
     sub_alias: Option<&str>,
     rn_alias: &str,

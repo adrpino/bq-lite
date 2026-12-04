@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::ast::{Expr, Literal, Select, SelectItem, WindowSpec};
@@ -21,6 +21,7 @@ use super::window_dedup_match::inner_proj_is_infallible;
 pub(super) use super::window_dedup_match::{
     expr_idents_in_schema, match_derived_rn_eq_one, match_qualify_row_number_eq_one, DedupSpec,
 };
+use super::window_dedup_prune::{compute_column_pruning, ColumnPruning, PrunedOutSlot};
 
 struct WinnerSlot {
     pkeys: Vec<BqValue>,
@@ -37,6 +38,7 @@ pub(super) struct WindowDedupPlan<'a, 'ctx> {
     schema: Arc<RowSchema>,
     columns: Vec<QueryColumn>,
     count_only: bool,
+    pruning: Option<ColumnPruning>,
 }
 
 impl WindowDedupPlan<'_, '_> {
@@ -49,8 +51,18 @@ impl WindowDedupPlan<'_, '_> {
         ctx: &ExecContext<'_>,
         mut emit: impl FnMut(Vec<BqValue>) -> BqResult<()>,
     ) -> BqResult<()> {
-        let winners =
-            collect_partition_winners(self.select, self.spec, self.source, self.count_only, ctx)?;
+        let needed_src = self
+            .pruning
+            .as_ref()
+            .map(|p| p.needed_src_indices.as_slice());
+        let winners = collect_partition_winners(
+            self.select,
+            self.spec,
+            self.source,
+            self.count_only,
+            needed_src,
+            ctx,
+        )?;
         if self.count_only {
             let mut template = vec![BqValue::Null; self.columns.len()];
             if let Some(rn_idx) = self.rn_col_idx {
@@ -60,6 +72,22 @@ impl WindowDedupPlan<'_, '_> {
             }
             for _ in 0..winners.len() {
                 emit(template.clone())?;
+            }
+            return Ok(());
+        }
+        if let Some(ref pruning) = self.pruning {
+            for slot in winners {
+                let mut vals = Vec::with_capacity(pruning.out_slots.len());
+                for out_slot in &pruning.out_slots {
+                    match out_slot {
+                        Some(PrunedOutSlot::Compact(ci)) => {
+                            vals.push(slot.row.get(*ci).cloned().unwrap_or(BqValue::Null));
+                        }
+                        Some(PrunedOutSlot::ConstOne) => vals.push(BqValue::Int64(1)),
+                        None => vals.push(BqValue::Null),
+                    }
+                }
+                emit(vals)?;
             }
             return Ok(());
         }
@@ -79,6 +107,7 @@ pub(super) fn plan_window_dedup<'a, 'ctx>(
     dedup: DedupSpec<'a>,
     rn_alias: Option<&str>,
     count_only: bool,
+    outer_needed_cols: Option<&BTreeSet<String>>,
     ctx: &ExecContext<'ctx>,
 ) -> BqResult<Option<WindowDedupPlan<'a, 'ctx>>> {
     validate_unique_from_aliases(&select.from)?;
@@ -136,6 +165,12 @@ pub(super) fn plan_window_dedup<'a, 'ctx>(
         None
     };
     let effective_count_only = count_only && inner_proj_is_infallible(select, dedup.rn_proj_idx);
+    let pruning = if effective_count_only {
+        None
+    } else {
+        outer_needed_cols
+            .and_then(|needed| compute_column_pruning(&projected_select, &schema, &columns, needed))
+    };
     Ok(Some(WindowDedupPlan {
         select,
         projected_select,
@@ -145,6 +180,7 @@ pub(super) fn plan_window_dedup<'a, 'ctx>(
         schema,
         columns,
         count_only: effective_count_only,
+        pruning,
     }))
 }
 
@@ -176,7 +212,7 @@ pub(super) fn try_stream_qualify_dedup(
             SelectItem::Wildcard { .. } => None,
         })
     });
-    let Some(plan) = plan_window_dedup(select, dedup, rn_alias, false, ctx)? else {
+    let Some(plan) = plan_window_dedup(select, dedup, rn_alias, false, None, ctx)? else {
         return Ok(None);
     };
     let columns = plan.columns.clone();
@@ -196,7 +232,8 @@ pub(super) fn try_eval_derived_dedup_from<'a>(
     let Some(m) = match_derived_rn_eq_one(&select.from, select.where_clause.as_ref()) else {
         return Ok(None);
     };
-    let Some(plan) = plan_window_dedup(m.inner_select, m.dedup, Some(m.rn_alias), false, ctx)?
+    let Some(plan) =
+        plan_window_dedup(m.inner_select, m.dedup, Some(m.rn_alias), false, None, ctx)?
     else {
         return Ok(None);
     };
@@ -237,8 +274,35 @@ pub(super) fn try_eval_derived_dedup_from<'a>(
     Ok(Some((rows, schema_row, Vec::new())))
 }
 
-fn copy_row_ref_into(row_ref: RowRef<'_>, dst: &mut Row) {
+fn copy_row_ref_into(row_ref: RowRef<'_>, needed_src: Option<&[usize]>, dst: &mut Row) {
     dst.clear();
+    if let Some(indices) = needed_src {
+        dst.reserve(indices.len());
+        match row_ref {
+            RowRef::Single(er) => {
+                for &idx in indices {
+                    dst.push(er.values.get(idx).cloned().unwrap_or(BqValue::Null));
+                }
+            }
+            RowRef::Borrowed { values, .. } => {
+                for &idx in indices {
+                    dst.push(values.get(idx).cloned().unwrap_or(BqValue::Null));
+                }
+            }
+            RowRef::Joined { left, right } => {
+                let l_len = left.values.len();
+                for &idx in indices {
+                    let v = if idx < l_len {
+                        left.values.get(idx)
+                    } else {
+                        right.values.get(idx - l_len)
+                    };
+                    dst.push(v.cloned().unwrap_or(BqValue::Null));
+                }
+            }
+        }
+        return;
+    }
     match row_ref {
         RowRef::Single(er) => dst.extend_from_slice(&er.values),
         RowRef::Borrowed { values, .. } => dst.extend_from_slice(values),
@@ -255,6 +319,7 @@ fn collect_partition_winners(
     spec: &WindowSpec,
     source: StreamedFrom<'_, '_>,
     count_only: bool,
+    needed_src: Option<&[usize]>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<WinnerSlot>> {
     let mut winners: Vec<WinnerSlot> = Vec::new();
@@ -292,7 +357,7 @@ fn collect_partition_winners(
                         == Ordering::Less
                     {
                         existing.okeys = okeys;
-                        copy_row_ref_into(borrowed, &mut existing.row);
+                        copy_row_ref_into(borrowed, needed_src, &mut existing.row);
                     }
                 }
             }
@@ -300,9 +365,14 @@ fn collect_partition_winners(
             let new_idx = winners.len();
             let mut row = Vec::new();
             if !count_only {
-                copy_row_ref_into(borrowed, &mut row);
+                copy_row_ref_into(borrowed, needed_src, &mut row);
             }
-            winners.push(WinnerSlot { pkeys, okeys, row });
+            let stored_okeys = if count_only { Vec::new() } else { okeys };
+            winners.push(WinnerSlot {
+                pkeys,
+                okeys: stored_okeys,
+                row,
+            });
             cands.push(new_idx);
         }
         Ok(true)

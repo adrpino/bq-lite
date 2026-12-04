@@ -19,6 +19,7 @@ use super::window_dedup::{plan_window_dedup, WindowDedupPlan};
 use super::window_dedup_match::{
     match_derived_rn_eq_one, match_qualify_row_number_eq_one, outer_is_pure_count_star,
 };
+use super::window_dedup_prune::collect_select_needed_cols;
 
 pub(super) struct StreamBounds {
     skip: usize,
@@ -218,9 +219,19 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
     ) -> BqResult<Option<(Self, Arc<RowSchema>)>> {
         if let Some(m) = match_derived_rn_eq_one(&select.from, select.where_clause.as_ref()) {
             let count_only = m.only_rn_pred && outer_is_pure_count_star(select);
-            if let Some(plan) =
-                plan_window_dedup(m.inner_select, m.dedup, Some(m.rn_alias), count_only, ctx)?
-            {
+            let needed = if count_only {
+                None
+            } else {
+                collect_select_needed_cols(select)
+            };
+            if let Some(plan) = plan_window_dedup(
+                m.inner_select,
+                m.dedup,
+                Some(m.rn_alias),
+                count_only,
+                needed.as_ref(),
+                ctx,
+            )? {
                 let schema = derived_schema(plan.columns(), m.alias);
                 return Ok(Some((
                     Self::WindowDedup {
@@ -244,9 +255,19 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                             if let Some(dedup) = match_qualify_row_number_eq_one(inner_sel) {
                                 let count_only = select.where_clause.is_none()
                                     && outer_is_pure_count_star(select);
-                                if let Some(plan) =
-                                    plan_window_dedup(inner_sel, dedup, None, count_only, ctx)?
-                                {
+                                let needed = if count_only {
+                                    None
+                                } else {
+                                    collect_select_needed_cols(select)
+                                };
+                                if let Some(plan) = plan_window_dedup(
+                                    inner_sel,
+                                    dedup,
+                                    None,
+                                    count_only,
+                                    needed.as_ref(),
+                                    ctx,
+                                )? {
                                     let schema = derived_schema(plan.columns(), alias.as_ref());
                                     return Ok(Some((
                                         Self::WindowDedup {
