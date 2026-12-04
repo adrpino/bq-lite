@@ -63,6 +63,9 @@ pub(in crate::executor) use from::{
     eval_from_clause_with_schema as eval_from_clause_with_schema_public,
     eval_table_factor_standalone as eval_table_factor_public,
 };
+pub(in crate::executor) use joins_hash::{
+    extract_equi_pairs, fast_values_equal, value_to_join_key, JoinKey,
+};
 
 use agg::{execute_grouped_select_with_order, select_uses_grouping};
 use cte::eval_with_clause;

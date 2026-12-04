@@ -13,7 +13,7 @@ use crate::types::BqValue;
 use super::joins_using::JoinOutputPlan;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum JoinKey {
+pub(in crate::executor) enum JoinKey {
     Bool(bool),
     Num(u64),
     String(String),
@@ -361,7 +361,7 @@ pub(super) fn verify_on_predicate(
 }
 
 #[inline]
-pub(super) fn fast_values_equal(a: &BqValue, b: &BqValue) -> BqResult<bool> {
+pub(in crate::executor) fn fast_values_equal(a: &BqValue, b: &BqValue) -> BqResult<bool> {
     match (a, b) {
         (BqValue::Int64(x), BqValue::Int64(y)) => Ok(x == y),
         (BqValue::String(x), BqValue::String(y)) => Ok(x == y),
@@ -422,7 +422,7 @@ fn eval_multi_key<'r>(
     clippy::wildcard_enum_match_arm,
     reason = "Int64/Numeric hash buckets normalize to canonical IEEE-754 bits and verify exact equality on probe"
 )]
-pub(super) fn value_to_join_key(val: &BqValue) -> Option<JoinKey> {
+pub(in crate::executor) fn value_to_join_key(val: &BqValue) -> Option<JoinKey> {
     match val {
         BqValue::Bool(b) => Some(JoinKey::Bool(*b)),
         BqValue::Int64(n) => Some(JoinKey::Num(canonical_f64_bits(*n as f64))),
@@ -454,7 +454,7 @@ pub(super) fn on_has_equi_join(expr: &Expr, left_schema: &EvalRow, right_schema:
     !out.is_empty()
 }
 
-pub(super) fn extract_equi_pairs(
+pub(in crate::executor) fn extract_equi_pairs(
     constraint: &JoinConstraint,
     left_schema: &EvalRow,
     right_schema: &EvalRow,
