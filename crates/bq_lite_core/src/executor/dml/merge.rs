@@ -1,15 +1,18 @@
+use std::sync::Arc;
+
 use crate::ast::{MergeAction, MergeConditionKind, MergeStmt, UpdateAssignment};
 use crate::catalog::TableMeta;
 use crate::error::{BqError, BqResult};
-use crate::executor::context::{EvalRow, ExecContext, RowBinding, ScriptBindings};
+use crate::executor::context::{EvalRow, ExecContext, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
 use crate::executor::query::eval_table_factor_public;
 use crate::executor::result::QueryResult;
 use crate::storage::StorageEngine;
 use crate::types::BqValue;
 
-use super::assign::{apply_assignment, AssignCtx};
+use super::assign::{apply_assignment, schema_eval_row, AssignCtx};
 use super::finalize_new_row;
+use super::hash_match::{DmlJoinMatcher, MultiMatchKind};
 
 pub(super) fn exec_merge(
     stmt: &MergeStmt,
@@ -27,38 +30,27 @@ pub(super) fn exec_merge(
     let mut out_rows: Vec<Vec<BqValue>> = Vec::with_capacity(storage.row_count(&tref));
     let affected = {
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
+        let target_schema_row = schema_eval_row(&meta, &target_qual);
         let target_rows = storage.read_rows(&tref);
         let source_rows = eval_table_factor_public(&stmt.source, &ctx)?;
+        let matcher =
+            DmlJoinMatcher::build(&target_schema_row, &source_rows, Some(&stmt.on), &ctx)?;
 
-        let mut target_matched = vec![false; target_rows.len()];
         let mut source_matched = vec![false; source_rows.len()];
         let mut affected = 0_u64;
 
-        for (t_idx, trow) in target_rows.iter().enumerate() {
-            let t_eval = make_target_eval_row(&meta, trow, &target_qual);
-            let mut matches = Vec::new();
-            for (s_idx, srow) in source_rows.iter().enumerate() {
-                let combined = combine_eval(&t_eval, srow);
-                if matches!(eval_expr(&stmt.on, &combined, &ctx)?, BqValue::Bool(true)) {
-                    matches.push((s_idx, combined));
-                }
-            }
-            if matches.len() > 1 {
-                return Err(BqError::invalid_argument(
-                    "UPDATE/MERGE must match at most one source row for each target row",
-                ));
-            }
-            if let Some((s_idx, combined)) = matches.into_iter().next() {
-                if let Some(slot) = target_matched.get_mut(t_idx) {
-                    *slot = true;
-                }
+        for trow in target_rows {
+            let t_eval = EvalRow::from_schema(Arc::clone(&target_schema_row.schema), trow);
+            if let Some((s_idx, combined)) =
+                matcher.find_single_match(&t_eval, &ctx, MultiMatchKind::Merge)?
+            {
                 if let Some(slot) = source_matched.get_mut(s_idx) {
                     *slot = true;
                 }
                 apply_matched_clauses(
                     stmt,
                     &meta,
-                    trow,
+                    &t_eval.values,
                     &combined,
                     &ctx,
                     (&mut out_rows, &mut affected),
@@ -67,7 +59,7 @@ pub(super) fn exec_merge(
                 apply_not_matched_by_source(
                     stmt,
                     &meta,
-                    trow,
+                    &t_eval.values,
                     &t_eval,
                     &ctx,
                     (&mut out_rows, &mut affected),
@@ -218,25 +210,4 @@ fn update_row_with_assignments(
         apply_assignment(meta, &mut updated, &assign.path, val, &mut actx)?;
     }
     Ok(updated)
-}
-
-fn make_target_eval_row(meta: &TableMeta, row: &[BqValue], qual: &str) -> EvalRow {
-    let qual_arc: Option<std::sync::Arc<str>> = Some(std::sync::Arc::from(qual));
-    EvalRow::new(
-        meta.columns
-            .iter()
-            .zip(row)
-            .map(|(col, val)| RowBinding {
-                qualifier: qual_arc.clone(),
-                name: std::sync::Arc::from(col.name.as_str()),
-                ty: col.ty.clone(),
-                value: val.clone(),
-            })
-            .collect(),
-    )
-}
-
-fn combine_eval(a: &EvalRow, b: &EvalRow) -> EvalRow {
-    let schema = crate::executor::context::RowSchema::concat(&a.schema, &b.schema);
-    EvalRow::combine_with_schema(a, b, schema)
 }

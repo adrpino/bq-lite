@@ -1,6 +1,9 @@
 mod assign;
+mod hash_match;
 mod merge;
 mod pk;
+
+use std::sync::Arc;
 
 use crate::ast::{
     DeleteStmt, Ident, InsertMode, InsertSource, InsertStmt, Statement, TruncateStmt, UpdateStmt,
@@ -19,6 +22,7 @@ use assign::{
     apply_assignment, build_returning_result, build_returning_result_with_actions,
     check_assert_rows_modified, eval_update_val, is_default_sentinel, schema_eval_row, AssignCtx,
 };
+use hash_match::{DmlJoinMatcher, MultiMatchKind};
 use merge::exec_merge;
 use pk::{apply_pk_insert, verify_pk_uniqueness};
 
@@ -286,10 +290,21 @@ fn exec_update(
 
     let (out_rows, returned_evals, affected) = {
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
+        let target_schema_row = schema_eval_row(&meta, &qual);
         let from_rows = if has_from {
             eval_from_clause_public(&stmt.from, &ctx)?
         } else {
             Vec::new()
+        };
+        let matcher = if has_from {
+            Some(DmlJoinMatcher::build(
+                &target_schema_row,
+                &from_rows,
+                stmt.where_clause.as_ref(),
+                &ctx,
+            )?)
+        } else {
+            None
         };
         let rows = storage.read_rows(&tref);
         let mut out_rows = Vec::with_capacity(rows.len());
@@ -297,32 +312,39 @@ fn exec_update(
         let mut affected = 0_u64;
 
         for row in rows {
-            let base_eval = row_to_eval(&meta, &row, &qual);
-            let matched = find_update_match(
-                &base_eval,
-                has_from,
-                &from_rows,
-                stmt.where_clause.as_ref(),
-                &ctx,
-            )?;
-            if let Some((eval_row, matched_from)) = matched {
-                let mut updated = row;
+            let base_eval = EvalRow::from_schema(Arc::clone(&target_schema_row.schema), row);
+            let hit = if let Some(m) = &matcher {
+                m.find_single_match(&base_eval, &ctx, MultiMatchKind::Update)?
+            } else {
+                let is_match = match stmt.where_clause.as_ref() {
+                    Some(pred) => {
+                        matches!(eval_expr(pred, &base_eval, &ctx)?, BqValue::Bool(true))
+                    }
+                    None => true,
+                };
+                is_match.then(|| (0, base_eval.clone()))
+            };
+            if let Some((s_idx, eval_row)) = hit {
+                let mut updated = base_eval.values;
                 let mut actx = AssignCtx::new(&eval_row, &ctx);
                 for assign in &stmt.assignments {
                     let val = eval_update_val(&meta, &assign.path, &assign.value, &eval_row, &ctx)?;
                     apply_assignment(&meta, &mut updated, &assign.path, val, &mut actx)?;
                 }
-                let mut ret_row = row_to_eval(&meta, &updated, &qual);
-                if let Some(frow) = matched_from {
-                    let schema =
-                        crate::executor::context::RowSchema::concat(&ret_row.schema, &frow.schema);
-                    ret_row = EvalRow::combine_with_schema(&ret_row, &frow, schema);
+                if stmt.returning.is_some() {
+                    let mut ret_row = EvalRow::from_schema(
+                        Arc::clone(&target_schema_row.schema),
+                        updated.clone(),
+                    );
+                    if let (Some(m), Some(frow)) = (&matcher, from_rows.get(s_idx)) {
+                        ret_row = m.combine(&ret_row, frow);
+                    }
+                    returned_evals.push(ret_row);
                 }
-                returned_evals.push(ret_row);
                 out_rows.push(updated);
                 affected += 1;
             } else {
-                out_rows.push(row);
+                out_rows.push(base_eval.values);
             }
         }
         verify_pk_uniqueness(&meta, &out_rows)?;
@@ -341,44 +363,6 @@ fn exec_update(
     )
 }
 
-fn find_update_match(
-    base: &EvalRow,
-    has_from: bool,
-    from_rows: &[EvalRow],
-    where_clause: Option<&crate::ast::Expr>,
-    ctx: &ExecContext<'_>,
-) -> BqResult<Option<(EvalRow, Option<EvalRow>)>> {
-    if !has_from {
-        let matched = match where_clause {
-            Some(pred) => matches!(eval_expr(pred, base, ctx)?, BqValue::Bool(true)),
-            None => true,
-        };
-        return Ok(if matched {
-            Some((base.clone(), None))
-        } else {
-            None
-        });
-    }
-    let mut found: Option<(EvalRow, Option<EvalRow>)> = None;
-    for frow in from_rows {
-        let schema = crate::executor::context::RowSchema::concat(&base.schema, &frow.schema);
-        let combined = EvalRow::combine_with_schema(base, frow, schema);
-        let matched = match where_clause {
-            Some(pred) => matches!(eval_expr(pred, &combined, ctx)?, BqValue::Bool(true)),
-            None => true,
-        };
-        if matched {
-            if found.is_some() {
-                return Err(BqError::semantic(
-                    "UPDATE with join requires that each row of the table being updated correspond with at most one joined row that matches the WHERE clause",
-                ));
-            }
-            found = Some((combined, Some(frow.clone())));
-        }
-    }
-    Ok(found)
-}
-
 fn exec_delete(
     stmt: &DeleteStmt,
     catalog: &Catalog,
@@ -395,10 +379,21 @@ fn exec_delete(
 
     let (kept, deleted_evals, affected) = {
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
+        let target_schema_row = schema_eval_row(&meta, &qual);
         let using_rows = if has_using {
             eval_from_clause_public(&stmt.using, &ctx)?
         } else {
             Vec::new()
+        };
+        let matcher = if has_using {
+            Some(DmlJoinMatcher::build(
+                &target_schema_row,
+                &using_rows,
+                stmt.where_clause.as_ref(),
+                &ctx,
+            )?)
+        } else {
+            None
         };
         let rows = storage.read_rows(&tref);
         let mut kept = Vec::with_capacity(rows.len());
@@ -406,19 +401,21 @@ fn exec_delete(
         let mut affected = 0_u64;
 
         for row in rows {
-            let eval_row = row_to_eval(&meta, &row, &qual);
-            let match_del = matches_delete_row(
-                &eval_row,
-                has_using,
-                &using_rows,
-                stmt.where_clause.as_ref(),
-                &ctx,
-            )?;
+            let eval_row = EvalRow::from_schema(Arc::clone(&target_schema_row.schema), row);
+            let match_del = match &matcher {
+                Some(m) => m.has_any_match(&eval_row, &ctx)?,
+                None => match stmt.where_clause.as_ref() {
+                    Some(pred) => matches!(eval_expr(pred, &eval_row, &ctx)?, BqValue::Bool(true)),
+                    None => true,
+                },
+            };
             if match_del {
-                deleted_evals.push(eval_row);
+                if stmt.returning.is_some() {
+                    deleted_evals.push(eval_row);
+                }
                 affected += 1;
             } else {
-                kept.push(row);
+                kept.push(eval_row.values);
             }
         }
         check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), affected, &ctx)?;
@@ -436,33 +433,6 @@ fn exec_delete(
     )
 }
 
-fn matches_delete_row(
-    base: &EvalRow,
-    has_using: bool,
-    using_rows: &[EvalRow],
-    where_clause: Option<&crate::ast::Expr>,
-    ctx: &ExecContext<'_>,
-) -> BqResult<bool> {
-    if !has_using {
-        return Ok(match where_clause {
-            Some(pred) => matches!(eval_expr(pred, base, ctx)?, BqValue::Bool(true)),
-            None => true,
-        });
-    }
-    for urow in using_rows {
-        let schema = crate::executor::context::RowSchema::concat(&base.schema, &urow.schema);
-        let combined = EvalRow::combine_with_schema(base, urow, schema);
-        let matched = match where_clause {
-            Some(pred) => matches!(eval_expr(pred, &combined, ctx)?, BqValue::Bool(true)),
-            None => true,
-        };
-        if matched {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn exec_truncate(
     stmt: &TruncateStmt,
     catalog: &Catalog,
@@ -476,14 +446,14 @@ fn exec_truncate(
 }
 
 fn row_to_eval(meta: &TableMeta, row: &[BqValue], qual: &str) -> EvalRow {
-    let qual_arc: Option<std::sync::Arc<str>> = Some(std::sync::Arc::from(qual));
+    let qual_arc: Option<Arc<str>> = Some(Arc::from(qual));
     EvalRow::new(
         meta.columns
             .iter()
             .zip(row)
             .map(|(col, val)| RowBinding {
                 qualifier: qual_arc.clone(),
-                name: std::sync::Arc::from(col.name.as_str()),
+                name: Arc::from(col.name.as_str()),
                 ty: col.ty.clone(),
                 value: val.clone(),
             })
