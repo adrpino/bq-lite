@@ -231,7 +231,7 @@ pub(super) fn eval_generate_date_array(args: Vec<BqValue>) -> BqResult<BqValue> 
     let start_v = it.next().unwrap_or(BqValue::Null);
     let end_v = it.next().unwrap_or(BqValue::Null);
     let step_v = it.next();
-    if start_v.is_null() || end_v.is_null() {
+    if start_v.is_null() || end_v.is_null() || step_v.as_ref().is_some_and(BqValue::is_null) {
         return Ok(BqValue::Null);
     }
     let (start_v, end_v) = (coerce_date_arg(start_v)?, coerce_date_arg(end_v)?);
@@ -249,7 +249,13 @@ pub(super) fn eval_generate_date_array(args: Vec<BqValue>) -> BqResult<BqValue> 
     let forward = step.months > 0 || (step.months == 0 && step.days > 0);
     let mut out = Vec::new();
     let mut cur = start;
-    while (if forward { cur <= end } else { cur >= end }) && out.len() < 100_000 {
+    while if forward { cur <= end } else { cur >= end } {
+        if out.len() >= super::array_util::MAX_GENERATED_ARRAY_LEN {
+            return Err(BqError::semantic(format!(
+                "GENERATE_DATE_ARRAY result exceeds maximum length of {} elements",
+                super::array_util::MAX_GENERATED_ARRAY_LEN
+            )));
+        }
         out.push(BqValue::Date(cur));
         cur = add_interval_to_date(cur, step, true)?;
     }
