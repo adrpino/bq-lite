@@ -24,6 +24,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 csv = "1"
 digest = "0.11"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 md-5 = "0.11"
 num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = "0.1"

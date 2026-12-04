@@ -16,11 +16,19 @@ impl QueryColumn {
     }
 }
 
+/// Statistics recorded for a completed `EXPORT DATA` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportDataStats {
+    pub file_count: u64,
+    pub row_count: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryResult {
     pub columns: Vec<QueryColumn>,
     pub rows: Vec<Vec<BqValue>>,
     pub rows_affected: u64,
+    pub export_data_stats: Option<ExportDataStats>,
 }
 
 impl QueryResult {
@@ -30,6 +38,7 @@ impl QueryResult {
             columns,
             rows,
             rows_affected: 0,
+            export_data_stats: None,
         }
     }
 
@@ -39,6 +48,7 @@ impl QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
             rows_affected: 0,
+            export_data_stats: None,
         }
     }
 
@@ -48,6 +58,20 @@ impl QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
             rows_affected,
+            export_data_stats: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn exported(file_count: u64, row_count: u64) -> Self {
+        Self {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            rows_affected: 0,
+            export_data_stats: Some(ExportDataStats {
+                file_count,
+                row_count,
+            }),
         }
     }
 

@@ -36,6 +36,13 @@ impl From<&ScriptStackFrame> for JobStackFrame {
     }
 }
 
+/// Statistics for a completed `BigQuery` extract job (`statistics.extract`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractJobStats {
+    pub destination_uri_file_counts: Vec<u64>,
+    pub input_bytes: u64,
+}
+
 /// `BigQuery` script/statement metadata attached to a [`JobRecord`].
 #[derive(Debug, Clone, Default)]
 pub struct JobScriptMeta {
@@ -101,6 +108,7 @@ impl ServerState {
                 bq_lite_core::executor::QueryProgress::from_sql(&event.sql, now.timestamp_millis())
                     .map(std::sync::Arc::new)
             },
+            extract_stats: None,
         };
         let _ = self.start_running_job(rec);
         child_id
@@ -203,6 +211,7 @@ impl PersistedJobRecord {
                 stack_frames: self.script_stack_frames,
             },
             query_progress: None,
+            extract_stats: None,
         }
     }
 }

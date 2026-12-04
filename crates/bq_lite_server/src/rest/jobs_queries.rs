@@ -161,6 +161,7 @@ fn register_running_query_job(
         load_output_rows: None,
         script_meta: make_script_meta(sql),
         query_progress: progress.clone(),
+        extract_stats: None,
     });
     (job_id, progress)
 }
@@ -314,6 +315,7 @@ pub(super) async fn insert_job(
             load_output_rows: None,
             script_meta: JobScriptMeta::default(),
             query_progress: None,
+            extract_stats: None,
         };
         let resp = job_json(&rec);
         state.record_job(rec);
@@ -441,6 +443,7 @@ fn make_running_job_record(
         load_output_rows: None,
         script_meta,
         query_progress,
+        extract_stats: None,
     }
 }
 
@@ -515,6 +518,7 @@ async fn run_dry_run_query_job(
         load_output_rows: None,
         script_meta,
         query_progress: None,
+        extract_stats: None,
     };
     let resp = job_json(&rec);
     state.record_job(rec);

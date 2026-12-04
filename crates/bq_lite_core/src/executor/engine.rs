@@ -349,6 +349,24 @@ impl Engine {
         super::ddl::prepare_ctas_table(stmt, &self.catalog, &self.storage, bindings)
     }
 
+    /// Prepares an `EXPORT DATA` statement lock-free on a read snapshot so the server layer can
+    /// asynchronously upload the serialized payload through the GCS bridge.
+    pub fn prepare_export_data_with_params(
+        &self,
+        stmt: &crate::ast::ExportDataStmt,
+        named_params: &BTreeMap<String, BqValue>,
+        positional_params: &[BqValue],
+    ) -> BqResult<super::ddl::PreparedExportData> {
+        let _tz_guard = crate::types::DefaultTzGuard::enter(self.governance.default_tz);
+        let bindings = ScriptBindings {
+            vars: None,
+            params: Some(named_params),
+            positional: positional_params,
+            allow_local_file_uris: self.governance.allow_local_file_uris,
+        };
+        super::ddl::prepare_export_data(stmt, &self.catalog, &self.storage, bindings)
+    }
+
     /// Atomically commits a [`super::ddl::PreparedCtas`] into this engine.
     pub fn commit_prepared_ctas(
         &mut self,

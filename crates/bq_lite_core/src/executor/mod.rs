@@ -15,12 +15,12 @@ mod row_schema;
 mod scalar;
 mod script;
 
-pub use ddl::PreparedCtas;
+pub use ddl::{PreparedCtas, PreparedExportData};
 pub use engine::Engine;
 pub use query_plan::{
     PlanStage, PlanStageStatus, PlanStep, QueryProgress, StageKind, TimelineSample,
 };
-pub use result::{QueryColumn, QueryResult};
+pub use result::{ExportDataStats, QueryColumn, QueryResult};
 pub use scalar::{is_scalar_registered, registered_scalar_functions};
 pub use script::{
     classify_sql, is_child_job_statement, is_script_statement, is_script_stmts,

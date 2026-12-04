@@ -1,3 +1,4 @@
+mod export;
 mod external_load;
 mod table;
 
@@ -5,8 +6,7 @@ use chrono::Utc;
 
 use crate::ast::{
     CreateFunctionStmt, CreateProcedureStmt, CreateRowAccessPolicyStmt, CreateSchemaStmt,
-    CreateViewStmt, DataTypeAst, DropObjectKind, DropStmt, ExportDataStmt, FunctionKind,
-    RoutineParam, Statement,
+    CreateViewStmt, DataTypeAst, DropObjectKind, DropStmt, FunctionKind, RoutineParam, Statement,
 };
 use crate::catalog::{
     Catalog, ColumnSchema, DatasetMeta, RoutineMeta, RowAccessPolicyMeta, TableKind, TableMeta,
@@ -19,6 +19,9 @@ use crate::executor::result::QueryResult;
 use crate::storage::StorageEngine;
 use crate::types::{BqType, BqValue};
 
+use export::exec_export_data;
+pub(in crate::executor) use export::prepare_export_data;
+pub use export::PreparedExportData;
 pub(in crate::executor) use external_load::load_external_rows;
 use external_load::{exec_alter_schema, exec_alter_view, exec_load_data};
 pub use table::PreparedCtas;
@@ -219,59 +222,6 @@ fn exec_create_policy(
         filter_expr: stmt.filter_expr.clone(),
     };
     catalog.put_policy(&tref, policy, stmt.or_replace, stmt.if_not_exists)?;
-    Ok(QueryResult::empty())
-}
-
-fn exec_export_data(
-    stmt: &ExportDataStmt,
-    catalog: &Catalog,
-    storage: &StorageEngine,
-    bindings: ScriptBindings<'_>,
-) -> BqResult<QueryResult> {
-    let options = eval_options(&stmt.options, catalog, storage, bindings)?;
-    let uri = match options.get("uri") {
-        Some(BqValue::String(s)) => s.clone(),
-        _ => return Err(BqError::invalid_argument("EXPORT DATA requires uri option")),
-    };
-    let format = match options.get("format") {
-        Some(BqValue::String(s)) => s.to_ascii_uppercase(),
-        _ => {
-            return Err(BqError::invalid_argument(
-                "EXPORT DATA requires format option",
-            ))
-        }
-    };
-    let ctx = ExecContext::with_bindings(catalog, storage, bindings);
-    let qr = execute_query(&stmt.query, &ctx)?;
-    let cols: Vec<ColumnSchema> = qr
-        .columns
-        .iter()
-        .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
-        .collect();
-    let payload = match format.as_str() {
-        "JSON" | "NEWLINE_DELIMITED_JSON" => crate::io::csv_json::export_ndjson(&cols, &qr.rows)?,
-        "CSV" => crate::io::csv_json::export_csv(&cols, &qr.rows)?,
-        "PARQUET" => crate::io::parquet_codec::export_parquet(&qr)?,
-        other => {
-            return Err(BqError::unimplemented(format!(
-                "EXPORT DATA format '{other}' is not implemented"
-            )))
-        }
-    };
-    let dest = crate::io::uri::resolve_safe_uri_path(
-        &uri,
-        &crate::io::uri::default_gcs_base_dir(),
-        bindings.allow_local_file_uris,
-    )?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                BqError::internal(format!("Failed to create export directory: {e}"))
-            })?;
-        }
-    }
-    std::fs::write(&dest, payload)
-        .map_err(|e| BqError::internal(format!("Failed to write EXPORT DATA file: {e}")))?;
     Ok(QueryResult::empty())
 }
 

@@ -311,6 +311,7 @@ fn execute_load_job(
         load_output_rows: Some(loaded_count),
         script_meta: crate::state::JobScriptMeta::default(),
         query_progress: None,
+        extract_stats: None,
     })
 }
 

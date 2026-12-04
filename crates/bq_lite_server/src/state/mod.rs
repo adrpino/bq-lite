@@ -18,7 +18,7 @@ use jobs::{
     encode_single_job, evict_job_results_over_budget, load_persisted_jobs,
     strip_duplicate_config_query,
 };
-pub use jobs::{JobScriptMeta, JobStackFrame};
+pub use jobs::{ExtractJobStats, JobScriptMeta, JobStackFrame};
 
 pub const MAX_RETAINED_JOBS: usize = 500;
 pub const DEFAULT_MAX_RETAINED_RESULT_BYTES: usize = 32 * 1024 * 1024;
@@ -42,6 +42,7 @@ pub struct JobRecord {
     pub load_output_rows: Option<usize>,
     pub script_meta: JobScriptMeta,
     pub query_progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
+    pub extract_stats: Option<ExtractJobStats>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,6 +624,7 @@ mod tests {
             load_output_rows: None,
             script_meta: JobScriptMeta::default(),
             query_progress: None,
+            extract_stats: None,
         }
     }
 
