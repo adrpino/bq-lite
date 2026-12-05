@@ -2,6 +2,7 @@ mod calls;
 mod cast_fmt;
 mod exists_decorr;
 mod exists_scope;
+mod in_list_cache;
 mod lambda;
 mod literals;
 mod ops;

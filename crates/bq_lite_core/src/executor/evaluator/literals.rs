@@ -164,6 +164,38 @@ pub(super) fn eval_like(text: &str, pattern: &str) -> bool {
     clippy::wildcard_enum_match_arm,
     reason = "Only direct Ident and 2-part CompoundIdent column refs can be borrowed zero-copy"
 )]
+pub(super) fn try_borrow_column<'r>(
+    expr: &crate::ast::Expr,
+    row: crate::executor::context::RowRef<'r>,
+) -> Option<BqResult<&'r BqValue>> {
+    match expr {
+        crate::ast::Expr::Ident(id) => match row.resolve_ident(&id.value) {
+            Ok(Some(b)) => {
+                let owns_col = b.is_range_var
+                    || b.qualifier
+                        .is_some_and(|q| q.eq_ignore_ascii_case(&id.value));
+                if !owns_col && row.resolve_range_var_struct(&id.value).is_some() {
+                    return None;
+                }
+                Some(Ok(b.value))
+            }
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        },
+        crate::ast::Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            let (Some(q), Some(c)) = (parts.first(), parts.get(1)) else {
+                return None;
+            };
+            Some(Ok(row.resolve_qualified(&q.value, &c.value)?.value))
+        }
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "LIKE requires Null or String operands; all other types are rejected"
+)]
 pub(super) fn try_eval_like_borrowed(
     expr: &crate::ast::Expr,
     negated: bool,
@@ -173,27 +205,9 @@ pub(super) fn try_eval_like_borrowed(
     let crate::ast::Expr::Literal(Literal::String(pat)) = pattern else {
         return None;
     };
-    let val = match expr {
-        crate::ast::Expr::Ident(id) => match row.resolve_ident(&id.value) {
-            Ok(Some(b)) => {
-                let owns_col = b.is_range_var
-                    || b.qualifier
-                        .is_some_and(|q| q.eq_ignore_ascii_case(&id.value));
-                if !owns_col && row.resolve_range_var_struct(&id.value).is_some() {
-                    return None;
-                }
-                b.value
-            }
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        },
-        crate::ast::Expr::CompoundIdent(parts) if parts.len() == 2 => {
-            let (Some(q), Some(c)) = (parts.first(), parts.get(1)) else {
-                return None;
-            };
-            row.resolve_qualified(&q.value, &c.value)?.value
-        }
-        _ => return None,
+    let val = match try_borrow_column(expr, row)? {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
     };
     match val {
         BqValue::Null => Some(Ok(BqValue::Null)),

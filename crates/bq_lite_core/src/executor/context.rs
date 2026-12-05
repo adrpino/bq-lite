@@ -380,6 +380,25 @@ impl<'a> ExecContext<'a> {
     }
 
     #[must_use]
+    pub(super) fn with_impure_tracker<'b>(&'b self, impure: &'b Cell<bool>) -> ExecContext<'b> {
+        ExecContext {
+            catalog: self.catalog,
+            storage: self.storage,
+            ctes: self.ctes.clone(),
+            params: self.params.clone(),
+            positional_params: self.positional_params.clone(),
+            vars: self.vars.clone(),
+            sys_vars: self.sys_vars.clone(),
+            outer_rows: self.outer_rows.clone(),
+            now: self.now,
+            governance: self.governance.clone(),
+            impure: Some(impure),
+            subquery_cache: RefCell::new(SubqueryCache::default()),
+            active_frames: RefCell::new(self.active_frames.borrow().clone()),
+        }
+    }
+
+    #[must_use]
     pub(super) fn with_outer_tracked<'b>(
         &'b self,
         outer: &'b EvalRow,

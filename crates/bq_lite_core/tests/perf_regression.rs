@@ -222,3 +222,67 @@ fn non_quadratic_like_matcher_guard() {
         t1.elapsed()
     );
 }
+
+#[test]
+fn non_quadratic_in_list_and_unnest_guard() {
+    let mut eng = Engine::new();
+    let _ = eng
+        .catalog_mut()
+        .create_dataset("local", DatasetMeta::new("perf", "US"), true);
+    eng.exec("CREATE TABLE perf.t_in (id INT64, s STRING)")
+        .unwrap();
+
+    let tref = TableRef::new("local", "perf", "t_in");
+    let rows: Vec<Vec<BqValue>> = (0..5_000_i64)
+        .map(|i| {
+            vec![
+                BqValue::Int64(i),
+                BqValue::String(format!("user-key-{i:06}")),
+            ]
+        })
+        .collect();
+    eng.insert_rows(&tref, rows).unwrap();
+
+    let k = 2_000_i64;
+    let int_list: String = (0..k)
+        .map(|i| (100_000 + i).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let str_list: String = (0..k)
+        .map(|i| format!("'user-key-{:06}'", 100_000 + i))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // INT64 IN (2000 literals) over 5,000 rows
+    let int_sql = format!("SELECT COUNT(*) FROM perf.t_in WHERE id IN ({int_list})");
+    let t0 = Instant::now();
+    let qr0 = eng.query(&int_sql).unwrap();
+    assert_eq!(qr0.rows[0][0], BqValue::Int64(0));
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "INT64 IN list regression: took {:?}",
+        t0.elapsed()
+    );
+
+    // STRING IN (2000 literals) over 5,000 rows
+    let str_sql = format!("SELECT COUNT(*) FROM perf.t_in WHERE s IN ({str_list})");
+    let t1 = Instant::now();
+    let qr1 = eng.query(&str_sql).unwrap();
+    assert_eq!(qr1.rows[0][0], BqValue::Int64(0));
+    assert!(
+        t1.elapsed().as_secs() < 5,
+        "STRING IN list regression: took {:?}",
+        t1.elapsed()
+    );
+
+    // STRING IN UNNEST([2000 literals]) over 5,000 rows
+    let unnest_sql = format!("SELECT COUNT(*) FROM perf.t_in WHERE s IN UNNEST([{str_list}])");
+    let t2 = Instant::now();
+    let qr2 = eng.query(&unnest_sql).unwrap();
+    assert_eq!(qr2.rows[0][0], BqValue::Int64(0));
+    assert!(
+        t2.elapsed().as_secs() < 5,
+        "STRING IN UNNEST regression: took {:?}",
+        t2.elapsed()
+    );
+}

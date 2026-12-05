@@ -18,15 +18,19 @@ use super::subquery::eval_in_values;
 
 #[derive(Debug, Default)]
 pub(in crate::executor) struct SubqueryCache {
-    entries: HashMap<usize, CachedSubquery>,
+    pub(super) entries: HashMap<usize, CachedSubquery>,
 }
 
 #[derive(Debug)]
-enum CachedSubquery {
+pub(super) enum CachedSubquery {
     Uncacheable,
     In {
         outer_schema: Arc<RowSchema>,
         col_count: usize,
+        index: InLookupIndex,
+    },
+    InList {
+        lhs_temporal: Option<crate::types::BqType>,
         index: InLookupIndex,
     },
     Exists {
@@ -59,7 +63,7 @@ pub(super) enum InHashKey {
 }
 
 #[derive(Debug)]
-enum InLookupIndex {
+pub(super) enum InLookupIndex {
     Empty,
     Int64 {
         set: HashSet<i64>,
@@ -392,7 +396,10 @@ fn build_in_index(res: QueryResult) -> InLookupIndex {
     if res.rows.is_empty() {
         return InLookupIndex::Empty;
     }
-    let candidates = extract_in_candidates(res);
+    build_in_index_from_values(extract_in_candidates(res))
+}
+
+pub(super) fn build_in_index_from_values(candidates: Vec<BqValue>) -> InLookupIndex {
     if candidates.is_empty() {
         return InLookupIndex::Empty;
     }
@@ -463,7 +470,11 @@ fn build_in_index(res: QueryResult) -> InLookupIndex {
     InLookupIndex::Linear(candidates)
 }
 
-fn probe_in_index(lhs: &BqValue, negated: bool, index: &InLookupIndex) -> BqResult<BqValue> {
+pub(super) fn probe_in_index(
+    lhs: &BqValue,
+    negated: bool,
+    index: &InLookupIndex,
+) -> BqResult<BqValue> {
     match index {
         InLookupIndex::Empty => Ok(BqValue::Bool(negated)),
         InLookupIndex::Int64 { set, has_null } => probe_int64_index(lhs, negated, set, *has_null),

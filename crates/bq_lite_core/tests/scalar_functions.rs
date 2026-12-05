@@ -291,3 +291,66 @@ fn like_zero_alloc_column_and_edge_cases() {
         .unwrap_err();
     assert_eq!(err.kind, BqErrorKind::Query);
 }
+
+#[test]
+fn in_list_and_unnest_hash_cache_edge_cases() {
+    let mut engine = Engine::new();
+    engine
+        .exec_script(
+            "CREATE SCHEMA s;
+             CREATE TABLE s.t (id INT64, label STRING, d DATE, a INT64, b INT64);
+             INSERT INTO s.t VALUES
+               (1, 'alpha', NULL, 10, 20),
+               (2, 'beta',  DATE '2026-01-01', 2, 99),
+               (3, 'gamma', DATE '2026-01-02', 99, 3),
+               (NULL, NULL, DATE '2026-01-03', 1, 2);",
+        )
+        .unwrap();
+
+    // Cached INT64/STRING IN + NOT IN with NULLs, UNNEST(array), UNNEST(GENERATE_ARRAY),
+    // temporal coercion after a leading NULL row, and row-dependent IN(a, b).
+    let qr = engine
+        .query(
+            "SELECT
+                id,
+                id IN (1, 3) AS in_int,
+                id NOT IN (1, 3) AS not_in_int,
+                id IN (1, NULL) AS in_int_null,
+                id NOT IN (1, NULL) AS not_in_int_null,
+                label IN ('alpha', 'gamma') AS in_str,
+                label IN UNNEST(['beta', 'gamma']) AS in_unnest,
+                id IN UNNEST(GENERATE_ARRAY(2, 3)) AS in_gen,
+                id IN UNNEST(CAST(NULL AS ARRAY<INT64>)) AS in_empty_unnest,
+                d IN ('2026-01-01', '2026-01-02') AS in_date,
+                id IN (a, b) AS in_row_dep
+             FROM s.t
+             ORDER BY id NULLS LAST",
+        )
+        .unwrap();
+
+    assert_eq!(qr.rows.len(), 4);
+    let expected = [
+        (Some(1), "TFTFTFFFNF"),
+        (Some(2), "FTNNFTTFTT"),
+        (Some(3), "TFNNTTTFTT"),
+        (None, "NNNNNNNFFN"),
+    ];
+    for (row, (id, spec)) in qr.rows.iter().zip(expected) {
+        let mut exp_row = vec![id.map_or(BqValue::Null, BqValue::Int64)];
+        exp_row.extend(
+            spec.chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| match c {
+                    'T' => BqValue::Bool(true),
+                    'F' => BqValue::Bool(false),
+                    _ => BqValue::Null,
+                }),
+        );
+        assert_eq!(row, &exp_row);
+    }
+
+    let err = engine
+        .query("SELECT id FROM s.t WHERE id IN UNNEST(123)")
+        .unwrap_err();
+    assert_eq!(err.kind, BqErrorKind::Query);
+}
