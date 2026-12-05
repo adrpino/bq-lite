@@ -171,3 +171,54 @@ fn uncorrelated_in_subquery_and_using_hash_join_guard() {
         t1.elapsed()
     );
 }
+
+#[test]
+fn non_quadratic_like_matcher_guard() {
+    let mut eng = Engine::new();
+    let _ = eng
+        .catalog_mut()
+        .create_dataset("local", DatasetMeta::new("perf", "US"), true);
+    eng.exec("CREATE TABLE perf.t_like (id INT64, s STRING)")
+        .unwrap();
+
+    let tref = TableRef::new("local", "perf", "t_like");
+    let needle = "z".repeat(512);
+    let prefix = "a".repeat(256);
+    let suffix = "b".repeat(256);
+    let matching_val = format!("{prefix}{needle}{suffix}");
+    let non_matching_val = "a".repeat(1024);
+
+    let rows: Vec<Vec<BqValue>> = (0..2_000_i64)
+        .map(|i| {
+            let s = if i % 20 == 0 {
+                matching_val.clone()
+            } else {
+                non_matching_val.clone()
+            };
+            vec![BqValue::Int64(i), BqValue::String(s)]
+        })
+        .collect();
+    eng.insert_rows(&tref, rows).unwrap();
+
+    // Fast path: %<512-char needle>% over 2,000 x 1,024-char strings (old O(L*P) DP allocated >1 GB and took >15s in debug)
+    let fast_sql = format!("SELECT COUNT(*) FROM perf.t_like WHERE s LIKE '%{needle}%'");
+    let t0 = Instant::now();
+    let fast_qr = eng.query(&fast_sql).unwrap();
+    assert_eq!(fast_qr.rows[0][0], BqValue::Int64(100));
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "LIKE fast-path regression: took {:?}",
+        t0.elapsed()
+    );
+
+    // General path: %_<512-char needle>% forces wildcard+single-char engine
+    let gen_sql = format!("SELECT COUNT(*) FROM perf.t_like WHERE s LIKE '%_{needle}%'");
+    let t1 = Instant::now();
+    let gen_qr = eng.query(&gen_sql).unwrap();
+    assert_eq!(gen_qr.rows[0][0], BqValue::Int64(100));
+    assert!(
+        t1.elapsed().as_secs() < 5,
+        "LIKE general-path regression: took {:?}",
+        t1.elapsed()
+    );
+}

@@ -51,54 +51,158 @@ fn parse_timestamp_lit(s: &str) -> BqResult<DateTime<Utc>> {
         .map_err(|_| BqError::query(format!("Invalid TIMESTAMP literal: '{s}'")))
 }
 
-/// Evaluates `LIKE` with `%`, `_`, and `\` backslash escape support.
-pub(super) fn eval_like(text: &str, pattern: &str) -> bool {
-    #[derive(Clone, Copy)]
-    enum Pat {
-        Any,
-        One,
-        Lit(char),
-    }
-    let mut p = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => p.push(Pat::Lit(chars.next().unwrap_or('\\'))),
-            '%' => p.push(Pat::Any),
-            '_' => p.push(Pat::One),
-            other => p.push(Pat::Lit(other)),
+#[derive(Clone, Copy)]
+enum PatTok {
+    Any,
+    One,
+    Lit(char),
+}
+
+fn next_pat(p: &str) -> Option<(PatTok, &str)> {
+    let mut chars = p.chars();
+    let ch = chars.next()?;
+    match ch {
+        '%' => Some((PatTok::Any, chars.as_str())),
+        '_' => Some((PatTok::One, chars.as_str())),
+        '\\' => {
+            let lit = chars.next().unwrap_or('\\');
+            Some((PatTok::Lit(lit), chars.as_str()))
         }
+        other => Some((PatTok::Lit(other), chars.as_str())),
     }
-    let mut dp = vec![false; p.len() + 1];
-    if let Some(first) = dp.first_mut() {
-        *first = true;
+}
+
+fn try_fast_like(text: &str, pattern: &str) -> Option<bool> {
+    if pattern.contains(['_', '\\']) {
+        return None;
     }
-    for j in 1..=p.len() {
-        if matches!(p.get(j - 1), Some(Pat::Any)) {
-            let prev = dp.get(j - 1).copied().unwrap_or(false);
-            if let Some(slot) = dp.get_mut(j) {
-                *slot = prev;
-            }
-        }
+    if !pattern.contains('%') {
+        return Some(text == pattern);
     }
-    for tc in text.chars() {
-        let mut next = vec![false; p.len() + 1];
-        for j in 1..=p.len() {
-            let matched = match p.get(j - 1) {
-                Some(Pat::Any) => {
-                    next.get(j - 1).copied().unwrap_or(false) || dp.get(j).copied().unwrap_or(false)
+    let trimmed = pattern.trim_matches('%');
+    if trimmed.is_empty() {
+        return Some(true);
+    }
+    if trimmed.contains('%') {
+        return None;
+    }
+    match (pattern.starts_with('%'), pattern.ends_with('%')) {
+        (true, true) => Some(text.contains(trimmed)),
+        (true, false) => Some(text.ends_with(trimmed)),
+        (false, true) => Some(text.starts_with(trimmed)),
+        (false, false) => None,
+    }
+}
+
+fn backtrack_star<'p, 't>(star: &mut Option<(&'p str, &'t str)>) -> Option<(&'p str, &'t str)> {
+    let (sp, st) = (*star)?;
+    let mut stc = st.chars();
+    stc.next()?;
+    let next_st = stc.as_str();
+    *star = Some((sp, next_st));
+    Some((sp, next_st))
+}
+
+fn eval_like_general(mut t: &str, mut p: &str) -> bool {
+    let mut star: Option<(&str, &str)> = None;
+    loop {
+        match next_pat(p) {
+            Some((PatTok::Any, mut p_rest)) => {
+                while let Some((PatTok::Any, next_p)) = next_pat(p_rest) {
+                    p_rest = next_p;
                 }
-                Some(Pat::One) => dp.get(j - 1).copied().unwrap_or(false),
-                Some(Pat::Lit(pc)) => dp.get(j - 1).copied().unwrap_or(false) && tc == *pc,
-                None => false,
-            };
-            if let Some(slot) = next.get_mut(j) {
-                *slot = matched;
+                if p_rest.is_empty() {
+                    return true;
+                }
+                p = p_rest;
+                star = Some((p, t));
+            }
+            Some((PatTok::One, p_rest)) => {
+                let mut tc = t.chars();
+                if tc.next().is_none() {
+                    return false;
+                }
+                t = tc.as_str();
+                p = p_rest;
+            }
+            Some((PatTok::Lit(pc), p_rest)) => {
+                let mut tc = t.chars();
+                if tc.next() == Some(pc) {
+                    t = tc.as_str();
+                    p = p_rest;
+                } else if let Some((sp, next_st)) = backtrack_star(&mut star) {
+                    p = sp;
+                    t = next_st;
+                } else {
+                    return false;
+                }
+            }
+            None => {
+                if t.is_empty() {
+                    return true;
+                }
+                if let Some((sp, next_st)) = backtrack_star(&mut star) {
+                    p = sp;
+                    t = next_st;
+                } else {
+                    return false;
+                }
             }
         }
-        dp = next;
     }
-    dp.get(p.len()).copied().unwrap_or(false)
+}
+
+/// Evaluates `LIKE` with `%`, `_`, and `\` backslash escape support in O(1) memory.
+pub(super) fn eval_like(text: &str, pattern: &str) -> bool {
+    if let Some(res) = try_fast_like(text, pattern) {
+        return res;
+    }
+    eval_like_general(text, pattern)
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only direct Ident and 2-part CompoundIdent column refs can be borrowed zero-copy"
+)]
+pub(super) fn try_eval_like_borrowed(
+    expr: &crate::ast::Expr,
+    negated: bool,
+    pattern: &crate::ast::Expr,
+    row: crate::executor::context::RowRef<'_>,
+) -> Option<BqResult<BqValue>> {
+    let crate::ast::Expr::Literal(Literal::String(pat)) = pattern else {
+        return None;
+    };
+    let val = match expr {
+        crate::ast::Expr::Ident(id) => match row.resolve_ident(&id.value) {
+            Ok(Some(b)) => {
+                let owns_col = b.is_range_var
+                    || b.qualifier
+                        .is_some_and(|q| q.eq_ignore_ascii_case(&id.value));
+                if !owns_col && row.resolve_range_var_struct(&id.value).is_some() {
+                    return None;
+                }
+                b.value
+            }
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        },
+        crate::ast::Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            let (Some(q), Some(c)) = (parts.first(), parts.get(1)) else {
+                return None;
+            };
+            row.resolve_qualified(&q.value, &c.value)?.value
+        }
+        _ => return None,
+    };
+    match val {
+        BqValue::Null => Some(Ok(BqValue::Null)),
+        BqValue::String(s) => {
+            let matched = eval_like(s, pat);
+            Some(Ok(BqValue::Bool(if negated { !matched } else { matched })))
+        }
+        _ => Some(Err(BqError::query("LIKE requires STRING operands"))),
+    }
 }
 
 pub(super) const fn interval_sort_key(iv: crate::types::BqInterval) -> i128 {
@@ -366,4 +470,90 @@ pub(super) fn try_fast_compare(a: &BqValue, b: &BqValue) -> BqResult<FastCompare
         _ => return Ok(FastCompare::Fallback),
     };
     Ok(FastCompare::Handled(ord))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eval_like;
+
+    fn reference_dp_like(text: &str, pattern: &str) -> bool {
+        let mut toks = Vec::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => toks.push((2_u8, chars.next().unwrap_or('\\'))),
+                '%' => toks.push((0, '%')),
+                '_' => toks.push((1, '_')),
+                other => toks.push((2, other)),
+            }
+        }
+        let mut dp = vec![false; toks.len() + 1];
+        dp[0] = true;
+        for j in 1..=toks.len() {
+            if toks[j - 1].0 == 0 {
+                dp[j] = dp[j - 1];
+            }
+        }
+        for tc in text.chars() {
+            let mut next = vec![false; toks.len() + 1];
+            for j in 1..=toks.len() {
+                next[j] = match toks[j - 1] {
+                    (0, _) => next[j - 1] || dp[j],
+                    (1, _) => dp[j - 1],
+                    (_, pc) => dp[j - 1] && tc == pc,
+                };
+            }
+            dp = next;
+        }
+        dp[toks.len()]
+    }
+
+    #[test]
+    fn eval_like_matches_reference_dp_across_edge_cases() {
+        let texts = [
+            "",
+            "a",
+            "aa",
+            "ab",
+            "aba",
+            "abc",
+            "a_b%c\\d",
+            "héllo🎉world",
+            "aaaaab",
+        ];
+        let patterns = [
+            "",
+            "%",
+            "%%",
+            "_",
+            "__",
+            "%_",
+            "_%",
+            "a",
+            "a%",
+            "%a",
+            "%a%",
+            "%%a%%",
+            "a%b",
+            "a%b%c",
+            "%_c",
+            "%_b",
+            "a\\_b\\%c\\\\d",
+            "a\\",
+            "h_llo%world",
+            "h_llo🎉%",
+            "%a%a%a%b",
+            "%a%a%a%c",
+            "a%_%b",
+        ];
+        for t in texts {
+            for p in patterns {
+                assert_eq!(
+                    eval_like(t, p),
+                    reference_dp_like(t, p),
+                    "mismatch for text={t:?} pattern={p:?}"
+                );
+            }
+        }
+    }
 }

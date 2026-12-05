@@ -499,6 +499,9 @@ fn eval_like_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
+    if let Some(res) = literals::try_eval_like_borrowed(expr, negated, pattern, row) {
+        return res;
+    }
     let val = eval_expr_ref(expr, row, ctx)?;
     let pat = eval_expr_ref(pattern, row, ctx)?;
     if val.is_null() || pat.is_null() {
