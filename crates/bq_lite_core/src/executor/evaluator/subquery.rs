@@ -100,10 +100,6 @@ pub(in crate::executor) fn eval_like_quantified_values(
     }
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "UNNEST target must be Null or Array"
-)]
 pub(super) fn eval_in_expr(
     expr: &Expr,
     negated: bool,
@@ -111,43 +107,19 @@ pub(super) fn eval_in_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let lhs = eval_expr_ref(expr, row, ctx)?;
+    let owned_lhs: BqValue;
+    let lhs: &BqValue = match literals::try_borrow_column(expr, row) {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => return Err(e),
+        None => {
+            owned_lhs = eval_expr_ref(expr, row, ctx)?;
+            &owned_lhs
+        }
+    };
     if let InTarget::Subquery(q) = target {
-        return eval_in_subquery(&lhs, negated, q, row, ctx);
+        return eval_in_subquery(lhs, negated, q, row, ctx);
     }
-    let lhs_temporal = match &lhs {
-        BqValue::Date(_) => Some(crate::types::BqType::Date),
-        BqValue::Datetime(_) => Some(crate::types::BqType::Datetime),
-        BqValue::Time(_) => Some(crate::types::BqType::Time),
-        BqValue::Timestamp(_) => Some(crate::types::BqType::Timestamp),
-        _ => None,
-    };
-    let candidates = match target {
-        InTarget::List(exprs) => exprs
-            .iter()
-            .map(|e| {
-                let v = eval_expr_ref(e, row, ctx)?;
-                if let Some(ref tty) = lhs_temporal {
-                    if matches!(e, Expr::Literal(crate::ast::Literal::String(_))) && !v.is_null() {
-                        return crate::types::coercion::cast_value(v, tty);
-                    }
-                }
-                Ok(v)
-            })
-            .collect::<BqResult<Vec<_>>>()?,
-        InTarget::Unnest(arr_expr) => match eval_expr_ref(arr_expr, row, ctx)? {
-            BqValue::Null => Vec::new(),
-            BqValue::Array(items) => items,
-            other => {
-                return Err(BqError::query(format!(
-                    "UNNEST expects ARRAY, got {}",
-                    other.infer_type()?
-                )))
-            }
-        },
-        InTarget::Subquery(_) => Vec::new(),
-    };
-    eval_in_values(&lhs, negated, &candidates)
+    super::in_list_cache::eval_in_list_or_unnest_cached(lhs, negated, target, row, ctx)
 }
 
 pub(super) fn eval_in_values(
