@@ -211,3 +211,83 @@ fn instr_like_escape_and_format_specifiers() {
         BqValue::Null
     );
 }
+
+#[test]
+fn like_zero_alloc_column_and_edge_cases() {
+    let mut engine = Engine::new();
+    engine
+        .exec_script(
+            "CREATE SCHEMA ds;
+             CREATE TABLE ds.items (id INT64, s STRING);
+             INSERT INTO ds.items VALUES
+               (1, 'hello_world'),
+               (2, 'héllo🎉world'),
+               (3, '100% legit'),
+               (4, ''),
+               (5, NULL);",
+        )
+        .unwrap();
+
+    let res = engine
+        .query(
+            "SELECT id,
+                    s LIKE '%world' AS suffix,
+                    t.s NOT LIKE 'hello%' AS not_prefix,
+                    s LIKE 'h_llo%world' AS unicode_wild,
+                    s LIKE r'100\\% %' AS escaped_pct,
+                    s LIKE ANY ('%🎉%', '%legit') AS like_any
+             FROM ds.items AS t
+             ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                BqValue::Int64(1),
+                BqValue::Bool(true),
+                BqValue::Bool(false),
+                BqValue::Bool(true),
+                BqValue::Bool(false),
+                BqValue::Bool(false),
+            ],
+            vec![
+                BqValue::Int64(2),
+                BqValue::Bool(true),
+                BqValue::Bool(true),
+                BqValue::Bool(true),
+                BqValue::Bool(false),
+                BqValue::Bool(true),
+            ],
+            vec![
+                BqValue::Int64(3),
+                BqValue::Bool(false),
+                BqValue::Bool(true),
+                BqValue::Bool(false),
+                BqValue::Bool(true),
+                BqValue::Bool(true),
+            ],
+            vec![
+                BqValue::Int64(4),
+                BqValue::Bool(false),
+                BqValue::Bool(true),
+                BqValue::Bool(false),
+                BqValue::Bool(false),
+                BqValue::Bool(false),
+            ],
+            vec![
+                BqValue::Int64(5),
+                BqValue::Null,
+                BqValue::Null,
+                BqValue::Null,
+                BqValue::Null,
+                BqValue::Null,
+            ],
+        ]
+    );
+
+    let err = engine
+        .query("SELECT id FROM ds.items WHERE id LIKE '%1%'")
+        .unwrap_err();
+    assert_eq!(err.kind, BqErrorKind::Query);
+}
