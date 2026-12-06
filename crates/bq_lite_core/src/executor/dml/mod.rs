@@ -94,7 +94,14 @@ fn exec_insert(
         } else {
             storage.read_rows(&tref)
         };
-        let outcome = apply_pk_insert(&meta, stmt.mode, &stmt.columns, existing, out)?;
+        let outcome = apply_pk_insert(
+            &meta,
+            stmt.mode,
+            &stmt.columns,
+            existing,
+            out,
+            stmt.returning.is_some(),
+        )?;
         check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), outcome.affected, &ctx)?;
         outcome
     };

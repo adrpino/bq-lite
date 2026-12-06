@@ -168,12 +168,12 @@ pub(super) fn expr_has_aggregate(expr: &Expr) -> bool {
     }
 }
 
-pub(super) fn eval_aggregate_expr(
+pub(super) fn eval_aggregate_expr_slice(
     expr: &Expr,
-    bucket: &[EvalRow],
+    bucket: RowSlice<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    eval_grouped_expr(expr, RowSlice::Owned(bucket), &GroupedKeys::default(), ctx)
+    eval_grouped_expr(expr, bucket, &GroupedKeys::default(), ctx)
 }
 
 pub(super) fn execute_grouped_select_with_order(

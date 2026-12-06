@@ -414,7 +414,7 @@ pub(super) fn eval_table_factor(
                 .then(|| infer_table_factor_schema(source, corr_row, ctx).ok())
                 .flatten();
             apply_pivot(
-                src,
+                &src,
                 schema.as_ref(),
                 spec,
                 alias.as_ref().map(|a| a.value.as_str()),

@@ -1,7 +1,10 @@
+use std::collections::{HashMap, HashSet};
+
 use crate::ast::{Ident, InsertMode};
 use crate::catalog::TableMeta;
 use crate::error::{BqError, BqResult};
 use crate::executor::evaluator::values_distinct_eq;
+use crate::executor::query::hash_row_cols;
 use crate::types::BqValue;
 
 pub(super) struct PkInsertOutcome {
@@ -29,13 +32,65 @@ fn rows_match_pk(a: &[BqValue], b: &[BqValue], pk_indices: &[usize]) -> bool {
     })
 }
 
+enum PkBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl PkBucket {
+    fn push(&mut self, idx: usize) {
+        match self {
+            Self::One(first) => {
+                let f = *first;
+                *self = Self::Many(vec![f, idx]);
+            }
+            Self::Many(v) => v.push(idx),
+        }
+    }
+
+    fn find_match(
+        &self,
+        rows: &[Vec<BqValue>],
+        candidate: &[BqValue],
+        pk_indices: &[usize],
+    ) -> Option<usize> {
+        match self {
+            Self::One(idx) => rows
+                .get(*idx)
+                .is_some_and(|existing| rows_match_pk(existing, candidate, pk_indices))
+                .then_some(*idx),
+            Self::Many(v) => v.iter().copied().find(|&idx| {
+                rows.get(idx)
+                    .is_some_and(|existing| rows_match_pk(existing, candidate, pk_indices))
+            }),
+        }
+    }
+}
+
+fn insert_pk_bucket(index: &mut HashMap<u64, PkBucket>, hash: u64, idx: usize) {
+    index
+        .entry(hash)
+        .and_modify(|b| b.push(idx))
+        .or_insert(PkBucket::One(idx));
+}
+
+fn build_pk_index(rows: &[Vec<BqValue>], pk_indices: &[usize]) -> HashMap<u64, PkBucket> {
+    let mut index: HashMap<u64, PkBucket> = HashMap::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let h = hash_row_cols(row, pk_indices);
+        insert_pk_bucket(&mut index, h, idx);
+    }
+    index
+}
+
 fn find_pk_match(
+    index: &HashMap<u64, PkBucket>,
     rows: &[Vec<BqValue>],
     candidate: &[BqValue],
     pk_indices: &[usize],
+    hash: u64,
 ) -> Option<usize> {
-    rows.iter()
-        .position(|existing| rows_match_pk(existing, candidate, pk_indices))
+    index.get(&hash)?.find_match(rows, candidate, pk_indices)
 }
 
 fn resolve_target_col_indices(meta: &TableMeta, target_cols: &[Ident]) -> Vec<usize> {
@@ -55,6 +110,7 @@ pub(super) fn apply_pk_insert(
     target_cols: &[Ident],
     existing_rows: Vec<Vec<BqValue>>,
     incoming: Vec<Vec<BqValue>>,
+    need_modified: bool,
 ) -> BqResult<PkInsertOutcome> {
     let pk_indices = resolve_pk_indices(meta);
     if pk_indices.is_empty() {
@@ -64,7 +120,11 @@ pub(super) fn apply_pk_insert(
             ));
         }
         let affected = u64::try_from(incoming.len()).unwrap_or(u64::MAX);
-        let modified = incoming.iter().map(|r| (r.clone(), "INSERT")).collect();
+        let modified = if need_modified {
+            incoming.iter().map(|r| (r.clone(), "INSERT")).collect()
+        } else {
+            Vec::new()
+        };
         return Ok(PkInsertOutcome {
             replaced_table: None,
             append_rows: incoming,
@@ -74,14 +134,20 @@ pub(super) fn apply_pk_insert(
     }
 
     let update_cols = resolve_target_col_indices(meta, target_cols);
+    let existing_len = existing_rows.len();
     let mut table_rows = existing_rows;
-    let mut touched: Vec<(usize, &'static str)> = Vec::new();
+    table_rows.reserve(incoming.len());
+    let mut pk_index = build_pk_index(&table_rows, &pk_indices);
+    let mut touched: Vec<(usize, &'static str)> = Vec::with_capacity(incoming.len());
+    let mut touched_set: HashSet<usize> = HashSet::with_capacity(incoming.len());
     let mut mutated_existing = false;
 
     {
         let mut state = PkRowMut {
             table_rows: &mut table_rows,
+            pk_index: &mut pk_index,
             touched: &mut touched,
+            touched_set: &mut touched_set,
             mutated_existing: &mut mutated_existing,
         };
         for new_row in incoming {
@@ -89,32 +155,54 @@ pub(super) fn apply_pk_insert(
         }
     }
 
+    Ok(finalize_pk_insert(
+        table_rows,
+        existing_len,
+        &touched,
+        mutated_existing,
+        need_modified,
+    ))
+}
+
+fn finalize_pk_insert(
+    mut table_rows: Vec<Vec<BqValue>>,
+    existing_len: usize,
+    touched: &[(usize, &'static str)],
+    mutated_existing: bool,
+    need_modified: bool,
+) -> PkInsertOutcome {
     let affected = u64::try_from(touched.len()).unwrap_or(u64::MAX);
-    let modified: Vec<(Vec<BqValue>, &'static str)> = touched
-        .iter()
-        .filter_map(|&(idx, act)| table_rows.get(idx).map(|r| (r.clone(), act)))
-        .collect();
+    let modified = if need_modified {
+        touched
+            .iter()
+            .filter_map(|&(idx, act)| table_rows.get(idx).map(|r| (r.clone(), act)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if mutated_existing {
-        Ok(PkInsertOutcome {
+        PkInsertOutcome {
             replaced_table: Some(table_rows),
             append_rows: Vec::new(),
             modified,
             affected,
-        })
+        }
     } else {
-        let append_rows: Vec<Vec<BqValue>> = modified.iter().map(|(r, _)| r.clone()).collect();
-        Ok(PkInsertOutcome {
+        let append_rows = table_rows.split_off(existing_len);
+        PkInsertOutcome {
             replaced_table: None,
             append_rows,
             modified,
             affected,
-        })
+        }
     }
 }
 
 struct PkRowMut<'a> {
     table_rows: &'a mut Vec<Vec<BqValue>>,
+    pk_index: &'a mut HashMap<u64, PkBucket>,
     touched: &'a mut Vec<(usize, &'static str)>,
+    touched_set: &'a mut HashSet<usize>,
     mutated_existing: &'a mut bool,
 }
 
@@ -125,7 +213,8 @@ fn apply_single_pk_row(
     new_row: Vec<BqValue>,
     state: &mut PkRowMut<'_>,
 ) -> BqResult<()> {
-    let found = find_pk_match(state.table_rows, &new_row, pk_indices);
+    let hash = hash_row_cols(&new_row, pk_indices);
+    let found = find_pk_match(state.pk_index, state.table_rows, &new_row, pk_indices, hash);
     match (mode, found) {
         (InsertMode::Default, Some(_)) => Err(BqError::semantic(
             "Failed to insert row with duplicate primary key",
@@ -136,7 +225,7 @@ fn apply_single_pk_row(
                 *slot = new_row;
             }
             *state.mutated_existing = true;
-            if !state.touched.iter().any(|(i, _)| *i == idx) {
+            if state.touched_set.insert(idx) {
                 state.touched.push((idx, "REPLACE"));
             }
             Ok(())
@@ -150,7 +239,7 @@ fn apply_single_pk_row(
                 }
             }
             *state.mutated_existing = true;
-            if !state.touched.iter().any(|(i, _)| *i == idx) {
+            if state.touched_set.insert(idx) {
                 state.touched.push((idx, "UPDATE"));
             }
             Ok(())
@@ -158,7 +247,10 @@ fn apply_single_pk_row(
         (_, None) => {
             let idx = state.table_rows.len();
             state.table_rows.push(new_row);
-            state.touched.push((idx, "INSERT"));
+            insert_pk_bucket(state.pk_index, hash, idx);
+            if state.touched_set.insert(idx) {
+                state.touched.push((idx, "INSERT"));
+            }
             Ok(())
         }
     }
@@ -169,14 +261,18 @@ pub(super) fn verify_pk_uniqueness(meta: &TableMeta, rows: &[Vec<BqValue>]) -> B
     if pk_indices.is_empty() {
         return Ok(());
     }
-    for (i, row_a) in rows.iter().enumerate() {
-        for row_b in rows.get(i + 1..).unwrap_or(&[]) {
-            if rows_match_pk(row_a, row_b, &pk_indices) {
-                return Err(BqError::semantic(
-                    "Modification resulted in duplicate primary key",
-                ));
-            }
+    let mut seen: HashMap<u64, PkBucket> = HashMap::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let h = hash_row_cols(row, &pk_indices);
+        if seen
+            .get(&h)
+            .is_some_and(|b| b.find_match(rows, row, &pk_indices).is_some())
+        {
+            return Err(BqError::semantic(
+                "Modification resulted in duplicate primary key",
+            ));
         }
+        insert_pk_bucket(&mut seen, h, idx);
     }
     Ok(())
 }

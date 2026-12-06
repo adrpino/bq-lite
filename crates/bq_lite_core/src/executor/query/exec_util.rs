@@ -74,11 +74,23 @@ impl ExactSizeIterator for RowSliceIter<'_> {}
 /// and `NaN == NaN`) are guaranteed to hash identically; callers verify bucket collisions
 /// with exact `values_distinct_eq`.
 #[must_use]
-pub(super) fn hash_value_slice(vals: &[BqValue]) -> u64 {
+pub(in crate::executor) fn hash_value_slice(vals: &[BqValue]) -> u64 {
     let mut h = DefaultHasher::new();
     vals.len().hash(&mut h);
     for v in vals {
         hash_bq_value(v, &mut h);
+    }
+    h.finish()
+}
+
+/// Computes a canonical hash over selected column indices of `row`, compatible with
+/// `values_distinct_eq` on each column.
+#[must_use]
+pub(in crate::executor) fn hash_row_cols(row: &[BqValue], indices: &[usize]) -> u64 {
+    let mut h = DefaultHasher::new();
+    indices.len().hash(&mut h);
+    for &idx in indices {
+        hash_bq_value(row.get(idx).unwrap_or(&BqValue::Null), &mut h);
     }
     h.finish()
 }

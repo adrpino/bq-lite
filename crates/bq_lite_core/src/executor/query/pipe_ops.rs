@@ -411,13 +411,13 @@ pub(super) fn pipe_set_op(
 }
 
 pub(super) fn pipe_pivot(
-    state: PipeState,
+    state: &PipeState,
     spec: &PivotSpec,
     alias: Option<&Ident>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<PipeState> {
     let rows = apply_pivot(
-        state.rows,
+        &state.rows,
         Some(&state.schema),
         spec,
         alias.map(|a| a.value.as_str()),
