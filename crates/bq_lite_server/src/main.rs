@@ -97,6 +97,12 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
+    /// Print zero-credential environment exports (or dummy ADC JSON) for `bq` CLI, `dbt-bigquery`, and SDKs
+    Env {
+        /// Print a dummy `authorized_user` credentials JSON pointing `token_uri` at this server
+        #[arg(long)]
+        credentials_json: bool,
+    },
 }
 
 struct ResolvedConfig {
@@ -190,6 +196,52 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
     }
 }
 
+fn local_connect_host(host: IpAddr) -> String {
+    match host {
+        IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+        IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_owned(),
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    }
+}
+
+fn write_local_auth_env(
+    cfg: &ResolvedConfig,
+    credentials_json: bool,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let host = local_connect_host(cfg.host);
+    let authority = format!("{host}:{}", cfg.port);
+    if credentials_json {
+        let doc = serde_json::json!({
+            "type": "authorized_user",
+            "client_id": "bq-lite-local-client",
+            "client_secret": "bq-lite-local-secret",
+            "refresh_token": "bq-lite-local-refresh-token",
+            "token_uri": format!("http://{authority}/token"),
+            "quota_project_id": cfg.project,
+        });
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&doc).unwrap_or_default()
+        )
+    } else {
+        writeln!(out, "export GCE_METADATA_HOST=\"{authority}\"")?;
+        writeln!(out, "export BIGQUERY_API_ENDPOINT=\"http://{authority}\"")?;
+        writeln!(
+            out,
+            "export CLOUDSDK_API_ENDPOINT_OVERRIDES_BIGQUERY=\"http://{authority}/\""
+        )?;
+        writeln!(out, "export GOOGLE_CLOUD_PROJECT=\"{}\"", cfg.project)
+    }
+}
+
+fn print_local_auth_env(cfg: &ResolvedConfig, credentials_json: bool) {
+    let mut out = std::io::stdout();
+    let _ = write_local_auth_env(cfg, credentials_json, &mut out);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -208,6 +260,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut out = std::io::stdout();
             return run_exec(&cfg.project, dir_opt, &query, format, &mut out);
+        }
+        Some(Command::Env { credentials_json }) => {
+            print_local_auth_env(&cfg, credentials_json);
+            return Ok(());
         }
         Some(Command::Serve) | None => {}
     }
@@ -266,4 +322,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     tokio::try_join!(http_fut, grpc_fut)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_subcommand_exports_and_normalizes_unspecified_host() {
+        let cli = Cli::try_parse_from([
+            "bq-lite-server",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9123",
+            "--project",
+            "demo-proj",
+            "env",
+        ])
+        .unwrap();
+        let cfg = resolve_config(&cli);
+        let mut buf = Vec::new();
+        write_local_auth_env(&cfg, false, &mut buf).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("export GCE_METADATA_HOST=\"127.0.0.1:9123\""));
+        assert!(out.contains("export BIGQUERY_API_ENDPOINT=\"http://127.0.0.1:9123\""));
+        assert!(out.contains(
+            "export CLOUDSDK_API_ENDPOINT_OVERRIDES_BIGQUERY=\"http://127.0.0.1:9123/\""
+        ));
+        assert!(out.contains("export GOOGLE_CLOUD_PROJECT=\"demo-proj\""));
+    }
+
+    #[test]
+    fn env_subcommand_credentials_json_points_token_uri_to_server() {
+        let cli = Cli::try_parse_from([
+            "bq-lite-server",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "9050",
+            "--project",
+            "local-dev",
+            "env",
+            "--credentials-json",
+        ])
+        .unwrap();
+        let cfg = resolve_config(&cli);
+        let mut buf = Vec::new();
+        write_local_auth_env(&cfg, true, &mut buf).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(doc["type"], "authorized_user");
+        assert_eq!(doc["token_uri"], "http://127.0.0.1:9050/token");
+        assert_eq!(doc["quota_project_id"], "local-dev");
+    }
 }
