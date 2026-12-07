@@ -213,10 +213,17 @@ my_profile:
 
 ### `bq` CLI
 
+The `bq` CLI shipped with the Google Cloud SDK checks for an active gcloud account before it runs, and downloads the API discovery document from the endpoint. Give it a dummy access token and the SDK's bundled discovery file:
+
 ```bash
 eval "$(bq-lite-server env)"
-bq --api http://127.0.0.1:9050 --project_id=local --use_gce_service_account query --use_legacy_sql=false "SELECT 1"
+echo local-token > /tmp/bq-lite-token
+export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=/tmp/bq-lite-token
+BQ_DISCOVERY="$(gcloud info --format='value(installation.sdk_root)')/platform/bq/discovery_next/bigquery.json"
+bq --project_id=local --discovery_file="$BQ_DISCOVERY" query --use_legacy_sql=false "SELECT 1"
 ```
+
+This works with no `gcloud auth login` (tested with BigQuery CLI 2.1.42: `query`, `mk`, `ls`, `head`, `rm`).
 
 > [!TIP]
 > **Verifying the Storage Read API is actually used:** Official BigQuery clients silently fall back to REST paging (`jobs.getQueryResults` / `tabledata.list`) if the gRPC endpoint is unreachable (for example, if Docker only published `-p 9050:9050` without `-p 9060:9060`) or if TLS/auth fails.
