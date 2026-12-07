@@ -120,7 +120,7 @@ fn parse_ident_primary(p: &mut Parser, word: String, span: SourceSpan) -> BqResu
         ) && matches!(p.peek_n(1).kind, TokenKind::LParen);
         if !callable_kw {
             return Err(BqError::syntax(
-                format!("Unexpected keyword '{word}' in expression"),
+                format!("Syntax error: Unexpected keyword {upper}"),
                 span,
             ));
         }
@@ -437,7 +437,7 @@ fn try_parse_struct_expr(p: &mut Parser) -> BqResult<Option<Expr>> {
         p.parse_comma_list(|p| {
             let expr = parse_expr(p)?;
             let name = if p.eat_kw("AS") {
-                Some(p.parse_ident()?)
+                Some(p.parse_unreserved_ident()?)
             } else {
                 None
             };
@@ -516,7 +516,7 @@ fn parse_with_expr(p: &mut Parser) -> BqResult<Expr> {
     let mut bindings = Vec::new();
     loop {
         if matches!(&p.peek_n(1).kind, TokenKind::Ident(w) if w.eq_ignore_ascii_case("AS")) {
-            let name = p.parse_ident()?;
+            let name = p.parse_unreserved_ident()?;
             p.expect_kw("AS")?;
             let val = parse_expr(p)?;
             bindings.push((name, val));

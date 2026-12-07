@@ -233,6 +233,13 @@ impl Parser {
                 self.advance();
                 Ok(Ident::unquoted(val))
             }
+            TokenKind::Ident(ref s) => Err(BqError::syntax(
+                format!(
+                    "Syntax error: Unexpected keyword {}",
+                    s.to_ascii_uppercase()
+                ),
+                tok.span,
+            )),
             TokenKind::QuotedIdent(ref s) => {
                 let val = s.clone();
                 self.advance();
