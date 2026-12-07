@@ -4,6 +4,7 @@ mod job_json;
 mod jobs_copy;
 mod jobs_queries;
 mod load_arrow;
+mod metadata;
 mod params;
 mod routines;
 mod tabledata;
@@ -42,6 +43,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/_bqlite/reset", post(reset_state))
+        .merge(metadata::metadata_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cors_middleware,

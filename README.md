@@ -163,7 +163,39 @@ let client = ClientBuilder::new()
     .await?;
 ```
 
+### Zero-Credential Local Auth (`dbt-bigquery`, `bq` CLI, ADC)
+
+`bq-lite-server` implements a built-in mock GCE Metadata Server (`/computeMetadata/v1/...`) and OAuth2 token endpoint (`/token`, `/oauth2/v4/token`), so Google auth libraries (`google-auth`, `dbt-bigquery`, `bq` CLI, and official SDKs) work completely offline with zero GCP credentials:
+
+```bash
+eval "$(bq-lite-server env)"
+```
+
+Or generate a dummy `authorized_user` credentials file for tools that prefer `GOOGLE_APPLICATION_CREDENTIALS`:
+
+```bash
+bq-lite-server env --credentials-json > /tmp/bq-lite-adc.json
+export GOOGLE_APPLICATION_CREDENTIALS=/tmp/bq-lite-adc.json
+```
+
 ### `dbt-bigquery` (`profiles.yml`)
+
+With `eval "$(bq-lite-server env)"` (recommended — standard `method: oauth`, zero secrets):
+
+```yaml
+my_profile:
+  target: dev
+  outputs:
+    dev:
+      type: bigquery
+      method: oauth
+      project: local
+      dataset: analytics
+      threads: 4
+      api_endpoint: "http://127.0.0.1:9050"
+```
+
+Or without `GCE_METADATA_HOST`, using `oauth-secrets`:
 
 ```yaml
 my_profile:
@@ -182,7 +214,8 @@ my_profile:
 ### `bq` CLI
 
 ```bash
-bq --api http://127.0.0.1:9050 --project_id=local --use_gce_service_account=false query --use_legacy_sql=false "SELECT 1"
+eval "$(bq-lite-server env)"
+bq --api http://127.0.0.1:9050 --project_id=local --use_gce_service_account query --use_legacy_sql=false "SELECT 1"
 ```
 
 > [!TIP]
@@ -292,6 +325,10 @@ bq-lite-server --memory repl
 # 4. One-shot SQL execution (ideal for CI & AI agents; supports table|json|csv)
 bq-lite-server --memory exec "SELECT 1 + 1 AS sum" --format json
 bq-lite-server --data-dir ./bq_state.redb exec --file ./query.sql --format csv
+
+# 5. Print zero-credential shell exports (GCE_METADATA_HOST, endpoints) or dummy ADC JSON
+eval "$(bq-lite-server env)"
+bq-lite-server env --credentials-json > /tmp/bq-lite-adc.json
 ```
 
 ## Workspace Crates
