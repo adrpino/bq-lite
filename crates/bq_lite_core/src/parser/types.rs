@@ -134,7 +134,7 @@ fn parse_struct_field(p: &mut Parser) -> BqResult<StructFieldAst> {
         TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
     );
     if is_named {
-        let name = p.parse_ident()?;
+        let name = p.parse_unreserved_ident()?;
         let ty = parse_data_type(p)?;
         Ok(StructFieldAst {
             name: Some(name),

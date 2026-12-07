@@ -51,9 +51,9 @@ fn parse_with_clause(p: &mut Parser) -> BqResult<WithClause> {
 }
 
 pub(super) fn parse_cte(p: &mut Parser) -> BqResult<Cte> {
-    let name = p.parse_ident()?;
+    let name = p.parse_unreserved_ident()?;
     let columns = if p.eat(&TokenKind::LParen) {
-        let cols = p.parse_comma_list(Parser::parse_ident)?;
+        let cols = p.parse_comma_list(Parser::parse_unreserved_ident)?;
         p.expect(&TokenKind::RParen, "')'")?;
         cols
     } else {
@@ -69,7 +69,7 @@ pub(super) fn parse_cte(p: &mut Parser) -> BqResult<Cte> {
         p.advance();
         p.advance();
         let alias = if p.eat_kw("AS") {
-            Some(p.parse_ident()?)
+            Some(p.parse_unreserved_ident()?)
         } else {
             None
         };
@@ -286,7 +286,7 @@ fn parse_wildcard_modifiers(
         let items = p.parse_comma_list(|p| {
             let expr = parse_expr(p)?;
             p.expect_kw("AS")?;
-            let alias = p.parse_ident()?;
+            let alias = p.parse_unreserved_ident()?;
             Ok(ReplaceItem { expr, alias })
         })?;
         p.expect(&TokenKind::RParen, "')'")?;
@@ -303,7 +303,7 @@ fn parse_wildcard_modifiers(
 
 pub(super) fn parse_optional_alias(p: &mut Parser) -> BqResult<Option<Ident>> {
     if p.eat_kw("AS") {
-        return Ok(Some(p.parse_ident()?));
+        return Ok(Some(p.parse_unreserved_ident()?));
     }
     if matches!(
         p.peek().kind,
@@ -419,7 +419,7 @@ pub(super) fn parse_optional_window_clause(p: &mut Parser) -> BqResult<Vec<Named
         return Ok(Vec::new());
     }
     p.parse_comma_list(|p| {
-        let name = p.parse_ident()?;
+        let name = p.parse_unreserved_ident()?;
         p.expect_kw("AS")?;
         let spec = parse_window_spec(p)?;
         Ok(NamedWindowDef { name, spec })

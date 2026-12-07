@@ -332,7 +332,7 @@ async fn setup_avro_server() -> Result<(String, std::net::SocketAddr), Box<dyn s
     http.post(format!("{base}/bigquery/v2/projects/test-proj/queries"))
         .json(&json!({
             "query": "CREATE TABLE ads.rich AS SELECT
-                        1 AS i, 2.5 AS f, TRUE AS b, 's' AS s, b'ab' AS by,
+                        1 AS i, 2.5 AS f, TRUE AS b, 's' AS s, b'ab' AS `by`,
                         NUMERIC '3.14' AS num, DATE '2026-01-01' AS d,
                         TIMESTAMP '2026-01-01 00:00:00 UTC' AS ts,
                         [1, 2] AS arr, STRUCT(9 AS k) AS st

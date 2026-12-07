@@ -52,13 +52,13 @@ fn issue_15_date_part_in_grouped_aggregate_calls_and_tuple_unnest() {
     let qr = eng
         .query(
             "WITH t AS (
-               SELECT CAST(ts AS TIMESTAMP) AS at, g
+               SELECT CAST(ts AS TIMESTAMP) AS `at`, g
                FROM UNNEST([
                  STRUCT('a' AS g, '2026-01-01 00:00:00' AS ts),
                  STRUCT('a' AS g, '2026-01-01 00:00:30' AS ts)
                ])
              )
-             SELECT g, TIMESTAMP_DIFF(MAX(at), MIN(at), SECOND) AS s
+             SELECT g, TIMESTAMP_DIFF(MAX(`at`), MIN(`at`), SECOND) AS s
              FROM t
              GROUP BY g",
         )

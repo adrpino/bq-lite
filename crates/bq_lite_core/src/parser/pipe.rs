@@ -96,7 +96,7 @@ fn try_parse_pipe_basic(p: &mut Parser) -> BqResult<Option<PipeOp>> {
         return Ok(Some(PipeOp::Rename(items)));
     }
     if p.eat_kw("AS") {
-        return Ok(Some(PipeOp::As(p.parse_ident()?)));
+        return Ok(Some(PipeOp::As(p.parse_unreserved_ident()?)));
     }
     if p.eat_kw("DISTINCT") {
         return Ok(Some(PipeOp::Distinct));

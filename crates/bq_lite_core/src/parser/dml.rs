@@ -299,7 +299,7 @@ fn parse_optional_then_return(p: &mut Parser) -> BqResult<Option<DmlReturning>> 
     let with_action = if p.eat_kw("WITH") {
         p.expect_kw("ACTION")?;
         let alias = if p.eat_kw("AS") {
-            Some(p.parse_ident()?)
+            Some(p.parse_unreserved_ident()?)
         } else {
             None
         };
