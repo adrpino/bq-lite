@@ -40,6 +40,7 @@ mod unnest_independence;
 mod unnest_stream;
 mod unpivot;
 mod window;
+mod window_agg;
 mod window_dedup;
 mod window_dedup_match;
 mod window_dedup_prune;

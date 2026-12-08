@@ -1,11 +1,11 @@
-use crate::ast::{BinaryOp, Expr, FunctionCall, NullHandling, WindowSpec};
+use crate::ast::{FunctionCall, NullHandling, WindowSpec};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext};
-use crate::executor::evaluator::{eval_binary, eval_expr};
+use crate::executor::evaluator::eval_expr;
 use crate::types::BqValue;
 
-use super::agg_builtins::{eval_aggregate_call, is_aggregate_name};
-use super::exec_util::RowSlice;
+use super::agg_builtins::is_aggregate_name;
+use super::window_agg::eval_window_agg;
 use super::window_frames::{eval_offset_int, frame_bounds, keys_equal};
 
 #[derive(Clone, Copy)]
@@ -56,10 +56,7 @@ pub(super) fn eval_window_partition(
         }
         "RANK" | "DENSE_RANK" => eval_rank_family(&upper, part.indices, part.keys, out),
         "NTILE" => eval_ntile(call, part.indices, ctx, out),
-        "PERCENT_RANK" | "CUME_DIST" => {
-            eval_dist_family(&upper, part.indices, part.keys, out);
-            Ok(())
-        }
+        "PERCENT_RANK" | "CUME_DIST" => eval_dist_family(&upper, part.indices, part.keys, out),
         "LAG" | "LEAD" => eval_lag_lead(&upper, call, part.indices, part.rows, ctx, out),
         "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
             eval_value_fn(&upper, call, part, spec, ctx, out)
@@ -101,29 +98,39 @@ fn eval_rank_family(
     clippy::cast_precision_loss,
     reason = "PERCENT_RANK and CUME_DIST return IEEE-754 FLOAT64 in GoogleSQL"
 )]
-fn eval_dist_family(name: &str, part: &[usize], part_keys: &[Vec<BqValue>], out: &mut [BqValue]) {
+fn eval_dist_family(
+    name: &str,
+    part: &[usize],
+    part_keys: &[Vec<BqValue>],
+    out: &mut [BqValue],
+) -> BqResult<()> {
     let total = part.len();
-    for (pos, &row_idx) in part.iter().enumerate() {
-        let cur = part_keys.get(pos).map_or(&[][..], Vec::as_slice);
+    let mut group_start = 0;
+    while group_start < total {
+        let cur = part_keys.get(group_start).map_or(&[][..], Vec::as_slice);
+        let mut group_end = group_start + 1;
+        while group_end < total {
+            let next = part_keys.get(group_end).map_or(&[][..], Vec::as_slice);
+            if !keys_equal(cur, next)? {
+                break;
+            }
+            group_end += 1;
+        }
         let val = if name == "PERCENT_RANK" {
             if total <= 1 {
                 0.0
             } else {
-                let first_peer = part_keys
-                    .iter()
-                    .position(|k| keys_equal(k, cur).unwrap_or(false))
-                    .unwrap_or(pos);
-                (first_peer as f64) / ((total - 1) as f64)
+                (group_start as f64) / ((total - 1) as f64)
             }
         } else {
-            let last_peer = part_keys
-                .iter()
-                .rposition(|k| keys_equal(k, cur).unwrap_or(false))
-                .unwrap_or(pos);
-            ((last_peer + 1) as f64) / (total as f64)
+            (group_end as f64) / (total as f64)
         };
-        set_out(out, row_idx, BqValue::Float64(val));
+        for &row_idx in part.get(group_start..group_end).unwrap_or(&[]) {
+            set_out(out, row_idx, BqValue::Float64(val));
+        }
+        group_start = group_end;
     }
+    Ok(())
 }
 
 fn eval_ntile(
@@ -315,94 +322,7 @@ fn eval_value_fn(
     Ok(())
 }
 
-fn eval_window_agg(
-    upper: &str,
-    call: &FunctionCall,
-    spec: &WindowSpec,
-    part: WindowPart<'_>,
-    ctx: &ExecContext<'_>,
-    out: &mut [BqValue],
-) -> BqResult<()> {
-    let is_count_star = upper == "COUNT"
-        && call.having.is_none()
-        && matches!(call.args.first().map(|a| &a.expr), Some(Expr::Star));
-    if is_count_star {
-        for (pos, &row_idx) in part.indices.iter().enumerate() {
-            let (start, end) = frame_bounds(spec, pos, part.indices.len(), part.keys, ctx)?;
-            let count = if start <= end && end < part.indices.len() {
-                end - start + 1
-            } else {
-                0
-            };
-            set_out(
-                out,
-                row_idx,
-                BqValue::Int64(i64::try_from(count).unwrap_or(i64::MAX)),
-            );
-        }
-        return Ok(());
-    }
-    if upper == "SUM"
-        && !call.distinct
-        && call.having.is_none()
-        && spec.frame.is_none()
-        && !call.safe_prefix
-    {
-        if let Some(arg) = call.args.first() {
-            return eval_cumulative_sum(arg, spec, part, ctx, out);
-        }
-    }
-    for (pos, &row_idx) in part.indices.iter().enumerate() {
-        let (start, end) = frame_bounds(spec, pos, part.indices.len(), part.keys, ctx)?;
-        let indices = part.indices.get(start..=end).unwrap_or(&[]);
-        let val = eval_aggregate_call(
-            call,
-            RowSlice::Indexed {
-                rows: part.rows,
-                indices,
-            },
-            ctx,
-        )?;
-        set_out(out, row_idx, val);
-    }
-    Ok(())
-}
-
-fn eval_cumulative_sum(
-    arg: &crate::ast::FunctionArg,
-    spec: &WindowSpec,
-    part: WindowPart<'_>,
-    ctx: &ExecContext<'_>,
-    out: &mut [BqValue],
-) -> BqResult<()> {
-    let mut vals = Vec::with_capacity(part.indices.len());
-    for &row_idx in part.indices {
-        let row = part
-            .rows
-            .get(row_idx)
-            .ok_or_else(|| BqError::internal("row idx"))?;
-        vals.push(eval_expr(&arg.expr, row, ctx)?);
-    }
-    let mut prefix: Vec<BqValue> = Vec::with_capacity(part.indices.len());
-    let mut acc: Option<BqValue> = None;
-    for v in vals {
-        if !v.is_null() {
-            acc = match acc {
-                None => Some(v),
-                Some(cur) => Some(eval_binary(BinaryOp::Add, cur, v)?),
-            };
-        }
-        prefix.push(acc.clone().unwrap_or(BqValue::Null));
-    }
-    for (pos, &row_idx) in part.indices.iter().enumerate() {
-        let (_, end) = frame_bounds(spec, pos, part.indices.len(), part.keys, ctx)?;
-        let val = prefix.get(end).cloned().unwrap_or(BqValue::Null);
-        set_out(out, row_idx, val);
-    }
-    Ok(())
-}
-
-fn set_out(out: &mut [BqValue], idx: usize, val: BqValue) {
+pub(super) fn set_out(out: &mut [BqValue], idx: usize, val: BqValue) {
     if let Some(slot) = out.get_mut(idx) {
         *slot = val;
     }
