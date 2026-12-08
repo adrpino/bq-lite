@@ -109,8 +109,7 @@ impl BqTimezone {
         }
     }
 
-    #[must_use]
-    pub(crate) fn format_timestamp(self, ts: DateTime<Utc>, fmt: &str) -> String {
+    pub(crate) fn format_timestamp(self, ts: DateTime<Utc>, fmt: &str) -> BqResult<String> {
         use std::fmt::Write as _;
         let mut out = String::new();
         let res = match self {
@@ -118,11 +117,8 @@ impl BqTimezone {
             Self::Iana(tz) => write!(out, "{}", ts.with_timezone(&tz).format(fmt)),
             Self::Fixed(off) => write!(out, "{}", ts.with_timezone(&off).format(fmt)),
         };
-        if res.is_ok() {
-            out
-        } else {
-            String::new()
-        }
+        res.map_err(|_| BqError::semantic(format!("Invalid temporal format string: '{fmt}'")))?;
+        Ok(out)
     }
 
     /// Formats a `TIMESTAMP` using `BigQuery`'s canonical string representation

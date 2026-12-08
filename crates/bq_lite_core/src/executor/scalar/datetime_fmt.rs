@@ -25,15 +25,29 @@ pub(super) fn eval_format_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue
         None => None,
     };
     let formatted = match (name, val) {
-        ("FORMAT_DATE", BqValue::Date(d)) => d.format(&fmt).to_string(),
-        ("FORMAT_DATE" | "FORMAT_DATETIME", BqValue::Datetime(dt)) => dt.format(&fmt).to_string(),
-        ("FORMAT_TIME", BqValue::Time(t)) => t.format(&fmt).to_string(),
+        ("FORMAT_DATE", BqValue::Date(d)) => format_chrono_display(d.format(&fmt), name, &fmt)?,
+        ("FORMAT_DATE" | "FORMAT_DATETIME", BqValue::Datetime(dt)) => {
+            format_chrono_display(dt.format(&fmt), name, &fmt)?
+        }
+        ("FORMAT_TIME", BqValue::Time(t)) => format_chrono_display(t.format(&fmt), name, &fmt)?,
         ("FORMAT_DATETIME" | "FORMAT_TIMESTAMP", BqValue::Timestamp(ts)) => tz
             .unwrap_or_else(current_default_tz)
-            .format_timestamp(ts, &fmt),
+            .format_timestamp(ts, &fmt)?,
         _ => return Err(BqError::query(format!("Invalid argument type for {name}"))),
     };
     Ok(BqValue::String(formatted))
+}
+
+fn format_chrono_display(
+    display: impl std::fmt::Display,
+    name: &str,
+    fmt: &str,
+) -> BqResult<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    write!(out, "{display}")
+        .map_err(|_| BqError::semantic(format!("{name}: invalid format string '{fmt}'")))?;
+    Ok(out)
 }
 
 pub(super) fn eval_parse_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue> {

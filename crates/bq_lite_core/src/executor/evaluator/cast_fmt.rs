@@ -470,7 +470,7 @@ fn format_bq_temporal(
     use std::fmt::Write as _;
     let chrono_fmt = translate_bq_format_to_chrono(fmt, kind)?;
     if let Some((ts, zone)) = ts_tz {
-        return Ok(zone.format_timestamp(ts, &chrono_fmt));
+        return zone.format_timestamp(ts, &chrono_fmt);
     }
     let mut out = String::new();
     write!(out, "{}", local.format(&chrono_fmt))
