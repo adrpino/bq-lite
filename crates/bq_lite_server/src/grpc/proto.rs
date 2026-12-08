@@ -367,6 +367,13 @@ pub struct BatchCommitWriteStreamsRequest {
     pub write_streams: Vec<String>,
 }
 
+pub mod storage_error_code {
+    pub const STREAM_ALREADY_COMMITTED: i32 = 2;
+    pub const STREAM_NOT_FOUND: i32 = 3;
+    pub const INVALID_STREAM_TYPE: i32 = 4;
+    pub const INVALID_STREAM_STATE: i32 = 5;
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct StorageError {
     #[prost(int32, tag = "1")]
