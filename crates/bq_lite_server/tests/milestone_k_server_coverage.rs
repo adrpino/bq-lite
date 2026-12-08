@@ -471,7 +471,10 @@ async fn verify_write_commit(
         .unary(
             Request::new(BatchCommitWriteStreamsRequest {
                 parent: "projects/test-proj/datasets/ads/tables/rich".to_owned(),
-                write_streams: vec![ws.name, "missing_stream".to_owned()],
+                write_streams: vec![
+                    ws.name,
+                    "projects/test-proj/datasets/ads/tables/rich/streams/missing_stream".to_owned(),
+                ],
             }),
             tonic::codegen::http::uri::PathAndQuery::from_static(
                 "/google.cloud.bigquery.storage.v1.BigQueryWrite/BatchCommitWriteStreams",

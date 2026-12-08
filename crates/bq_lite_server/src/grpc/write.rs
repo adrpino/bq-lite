@@ -200,6 +200,7 @@ fn handle_create_write_stream(
             stream_type: stype,
             created_at: now,
             finalized: false,
+            commit_time: None,
             flushed_count: 0,
             staged_rows: Vec::new(),
         },
@@ -253,7 +254,10 @@ fn handle_get_write_stream(
             seconds: rec.created_at.timestamp(),
             nanos: 0,
         }),
-        commit_time: None,
+        commit_time: rec.commit_time.map(|ct| Timestamp {
+            seconds: ct.timestamp(),
+            nanos: 0,
+        }),
         table_schema: Some(columns_to_table_schema(&cols)),
         location: "US".to_owned(),
     }))

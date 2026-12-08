@@ -83,6 +83,7 @@ pub struct WriteStreamRecord {
     pub stream_type: WriteStreamType,
     pub created_at: DateTime<Utc>,
     pub finalized: bool,
+    pub commit_time: Option<DateTime<Utc>>,
     pub flushed_count: usize,
     pub staged_rows: Vec<Vec<BqValue>>,
 }
