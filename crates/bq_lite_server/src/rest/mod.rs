@@ -5,11 +5,12 @@ mod jobs_copy;
 mod jobs_queries;
 mod load_arrow;
 mod params;
+mod resumable;
 mod routines;
 mod tabledata;
 mod tables;
 
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -21,9 +22,7 @@ use crate::state::ServerState;
 
 pub fn build_router(state: ServerState) -> Router {
     let project_routes = build_project_routes();
-    Router::new()
-        .nest("/bigquery/v2", project_routes.clone())
-        .merge(project_routes)
+    let upload_routes = Router::new()
         .route(
             "/upload/bigquery/v2/projects/{projectId}/jobs",
             post(load_arrow::upload_load_job).put(load_arrow::put_resumable_upload),
@@ -32,6 +31,11 @@ pub fn build_router(state: ServerState) -> Router {
             "/upload/projects/{projectId}/jobs",
             post(load_arrow::upload_load_job).put(load_arrow::put_resumable_upload),
         )
+        .layer(DefaultBodyLimit::max(state.max_upload_bytes));
+    Router::new()
+        .nest("/bigquery/v2", project_routes.clone())
+        .merge(project_routes)
+        .merge(upload_routes)
         .route(
             "/_bqlite/arrow/{jobId}",
             get(load_arrow::download_arrow_ipc),

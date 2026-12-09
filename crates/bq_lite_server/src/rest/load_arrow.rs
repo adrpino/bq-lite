@@ -18,6 +18,7 @@ use crate::wire_json::{bq_error_response, decode_schema_fields};
 
 use super::job_json::job_json;
 use super::jobs_copy::write_rows_with_dispositions;
+use super::resumable::{process_resumable_put, ResumableOutcome};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct UploadQuery {
@@ -116,7 +117,7 @@ pub(super) async fn upload_load_job(
     }
 
     if let Some(uid) = q.upload_id {
-        return finish_resumable_upload(&state, &project_id, &uid, &body);
+        return finish_resumable_upload(&state, &project_id, &uid, &headers, &body);
     }
 
     let content_type = headers
@@ -143,6 +144,7 @@ pub(super) async fn put_resumable_upload(
     State(state): State<ServerState>,
     Path(project_id): Path<String>,
     Query(q): Query<UploadQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let Some(uid) = q.upload_id else {
@@ -150,21 +152,21 @@ pub(super) async fn put_resumable_upload(
             "Resumable PUT requires upload_id query parameter",
         ));
     };
-    finish_resumable_upload(&state, &project_id, &uid, &body)
+    finish_resumable_upload(&state, &project_id, &uid, &headers, &body)
 }
 
 fn finish_resumable_upload(
     state: &ServerState,
     project_id: &str,
     upload_id: &str,
+    headers: &HeaderMap,
     body: &[u8],
 ) -> Response {
-    let Some(meta_json) = state.resumable_uploads.write().remove(upload_id) else {
-        return bq_error_response(&BqError::not_found(format!(
-            "Resumable upload session '{upload_id}' not found"
-        )));
+    let (meta_json, payload) = match process_resumable_put(state, upload_id, headers, body) {
+        ResumableOutcome::Complete(meta, data) => (meta, data),
+        ResumableOutcome::Respond(resp) => return resp,
     };
-    match execute_load_job(state, project_id, &meta_json, body) {
+    match execute_load_job(state, project_id, &meta_json, &payload) {
         Ok(rec) => {
             let resp = job_json(&rec);
             state.record_job(rec);
