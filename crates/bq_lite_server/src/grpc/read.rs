@@ -400,6 +400,7 @@ pub(super) fn bq_err_to_status(err: &BqError) -> Box<Status> {
     let s = match err.kind {
         bq_lite_core::BqErrorKind::NotFound => Status::not_found(err.message.clone()),
         bq_lite_core::BqErrorKind::AlreadyExists => Status::already_exists(err.message.clone()),
+        bq_lite_core::BqErrorKind::Stopped => Status::cancelled(err.message.clone()),
         bq_lite_core::BqErrorKind::PermissionDenied => {
             Status::permission_denied(err.message.clone())
         }

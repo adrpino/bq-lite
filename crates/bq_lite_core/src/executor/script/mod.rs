@@ -235,6 +235,16 @@ fn exec_single_stmt_body(
     storage: &mut StorageEngine,
     state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
+    if state
+        .governance
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return Err(BqError::stopped(
+            "Job execution was cancelled: User requested cancellation",
+        ));
+    }
     if let Statement::Query(q) = stmt {
         let ctx = state.make_ctx(catalog, storage);
         let qr = execute_query(q, &ctx)?;
@@ -250,6 +260,7 @@ fn exec_single_stmt_body(
         params: Some(&state.params),
         positional: &state.positional_params,
         allow_local_file_uris: state.governance.allow_local_file_uris,
+        cancel: state.governance.cancel.as_ref(),
     };
     if let Some(res) = execute_ddl_with_bindings(stmt, catalog, storage, bindings)? {
         state.last_result = res;

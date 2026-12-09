@@ -57,6 +57,7 @@ fn project_wildcard_rows(
     let mut out = Vec::with_capacity(rows.len());
     let mut cached_schema: Option<Arc<RowSchema>> = None;
     for row in rows {
+        ctx.check_cancelled()?;
         let cap = select.projection.len().max(row.col_len());
         let mut cols = Vec::with_capacity(cap);
         for (item, pre_name) in select.projection.iter().zip(proj_names) {
@@ -125,6 +126,7 @@ fn project_simple_rows(
     let mut base_schema: Option<Arc<RowSchema>> = None;
     let ncols = select.projection.len();
     for row in rows {
+        ctx.check_cancelled()?;
         let mut vals = Vec::with_capacity(ncols);
         for item in &select.projection {
             if let SelectItem::Expr { expr, .. } = item {

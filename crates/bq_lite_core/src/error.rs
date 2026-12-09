@@ -41,6 +41,7 @@ pub enum BqErrorKind {
     PermissionDenied,
     NotFound,
     AlreadyExists,
+    Stopped,
     Unimplemented,
     Internal,
 }
@@ -55,6 +56,7 @@ impl BqErrorKind {
         Self::PermissionDenied,
         Self::NotFound,
         Self::AlreadyExists,
+        Self::Stopped,
         Self::Unimplemented,
         Self::Internal,
     ];
@@ -69,6 +71,7 @@ impl BqErrorKind {
             Self::PermissionDenied => "PermissionDenied",
             Self::NotFound => "NotFound",
             Self::AlreadyExists => "AlreadyExists",
+            Self::Stopped => "Stopped",
             Self::Unimplemented => "Unimplemented",
             Self::Internal => "Internal",
         }
@@ -81,6 +84,7 @@ impl BqErrorKind {
             Self::PermissionDenied => 403,
             Self::NotFound => 404,
             Self::AlreadyExists => 409,
+            Self::Stopped => 499,
             Self::Unimplemented => 501,
             Self::Internal => 500,
         }
@@ -94,6 +98,7 @@ impl BqErrorKind {
             Self::PermissionDenied => "accessDenied",
             Self::NotFound => "notFound",
             Self::AlreadyExists => "duplicate",
+            Self::Stopped => "stopped",
             Self::Unimplemented => "notImplemented",
             Self::Internal => "internalError",
         }
@@ -108,6 +113,7 @@ impl BqErrorKind {
             Self::PermissionDenied => "PERMISSION_DENIED",
             Self::NotFound => "NOT_FOUND",
             Self::AlreadyExists => "ALREADY_EXISTS",
+            Self::Stopped => "CANCELLED",
             Self::Unimplemented => "UNIMPLEMENTED",
             Self::Internal => "INTERNAL",
         }
@@ -175,6 +181,11 @@ impl BqError {
     #[must_use]
     pub fn already_exists(message: impl Into<String>) -> Box<Self> {
         Self::new(BqErrorKind::AlreadyExists, message)
+    }
+
+    #[must_use]
+    pub fn stopped(message: impl Into<String>) -> Box<Self> {
+        Self::new(BqErrorKind::Stopped, message)
     }
 
     #[must_use]

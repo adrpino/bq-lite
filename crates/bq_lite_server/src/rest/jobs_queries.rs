@@ -87,19 +87,22 @@ pub(super) async fn sync_query(
         };
     }
 
-    let (job_id, progress) = register_running_query_job(&state, &project_id, "US", sql, None);
+    let (job_id, progress, cancel) =
+        register_running_query_job(&state, &project_id, "US", sql, None);
+    let script_parent = Some(ScriptParentCtx {
+        job_id: job_id.clone(),
+        project_id: project_id.clone(),
+        location: "US".to_owned(),
+    });
     let req = ParallelQueryReq {
         sql: sql.to_owned(),
         default_ds,
         named: named_params,
         pos: pos_params,
         dest: None,
-        script_parent: Some(ScriptParentCtx {
-            job_id: job_id.clone(),
-            project_id: project_id.clone(),
-            location: "US".to_owned(),
-        }),
+        script_parent,
         progress,
+        cancel: Some(cancel),
     };
     let (qr, mutated) = match execute_query_parallel(&state, req).await {
         Ok(pair) => pair,
@@ -111,14 +114,18 @@ pub(super) async fn sync_query(
     if mutated {
         state.persist_if_enabled();
     }
-    let fmt_opts = WireFormatOptions {
+    let fmt_opts = sync_wire_format_options(&body, &pag);
+    build_sync_query_response(&state, &project_id, &job_id, qr, max_results, fmt_opts)
+}
+
+fn sync_wire_format_options(body: &JsonValue, pag: &PaginationParams) -> WireFormatOptions {
+    WireFormatOptions {
         use_int64_timestamp: body
             .pointer("/formatOptions/useInt64Timestamp")
             .and_then(JsonValue::as_bool)
             .or(pag.use_int64_timestamp)
             .unwrap_or(false),
-    };
-    build_sync_query_response(&state, &project_id, &job_id, qr, max_results, fmt_opts)
+    }
 }
 
 fn make_script_meta(sql: &str) -> JobScriptMeta {
@@ -140,12 +147,13 @@ fn register_running_query_job(
 ) -> (
     String,
     Option<std::sync::Arc<bq_lite_core::executor::QueryProgress>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let job_id = format!("job_{}", uuid::Uuid::new_v4());
     let now = Utc::now();
     let progress = bq_lite_core::executor::QueryProgress::from_sql(sql, now.timestamp_millis())
         .map(std::sync::Arc::new);
-    let _ = state.start_running_job(JobRecord {
+    let cancel = state.start_running_job(JobRecord {
         job_id: job_id.clone(),
         project_id: project_id.to_owned(),
         location: location.to_owned(),
@@ -163,7 +171,7 @@ fn register_running_query_job(
         query_progress: progress.clone(),
         extract_stats: None,
     });
-    (job_id, progress)
+    (job_id, progress, cancel)
 }
 
 fn build_sync_query_response(
@@ -384,7 +392,7 @@ async fn run_insert_query_job(
         stored_cfg,
     );
     let progress = initial_rec.query_progress.clone();
-    let _ = state.start_running_job(initial_rec.clone());
+    let cancel = state.start_running_job(initial_rec.clone());
 
     let script_parent = ScriptParentCtx {
         job_id: job_id.clone(),
@@ -403,6 +411,7 @@ async fn run_insert_query_job(
         pos_params,
         dest,
         progress,
+        cancel,
     );
 
     let _ = state.wait_for_job(&job_id, INSERT_JOB_GRACE_WAIT).await;
@@ -449,7 +458,7 @@ fn make_running_job_record(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Background job worker needs owned server state, parent context, SQL, dataset, params, destination, and progress tracker"
+    reason = "Background job worker needs owned server state, parent context, SQL, dataset, params, destination, progress, and cancel flag"
 )]
 fn spawn_query_job_worker(
     bg_state: ServerState,
@@ -460,6 +469,7 @@ fn spawn_query_job_worker(
     pos_params: Vec<bq_lite_core::BqValue>,
     dest: Option<(String, JsonValue)>,
     progress: Option<std::sync::Arc<bq_lite_core::executor::QueryProgress>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let start_epoch = bg_state.reset_epoch();
     let bg_job_id = parent_ctx.job_id.clone();
@@ -472,6 +482,7 @@ fn spawn_query_job_worker(
             dest,
             script_parent: Some(parent_ctx),
             progress,
+            cancel: Some(cancel),
         };
         let (result, error, mutated) = match execute_query_parallel(&bg_state, req).await {
             Ok((qr, did_mutate)) => (Some(std::sync::Arc::new(qr)), None, did_mutate),
@@ -543,28 +554,18 @@ pub(super) async fn cancel_job(
     State(state): State<ServerState>,
     Path((project_id, job_id)): Path<(String, String)>,
 ) -> Response {
-    let resp = {
-        let mut jobs = state.jobs.write();
-        match jobs.get_mut(&job_id) {
-            Some(rec) => {
-                rec.state = JobStatus::Done;
-                if rec.ended_at.is_none() {
-                    rec.ended_at = Some(Utc::now());
-                }
-                Some(json!({ "kind": "bigquery#jobCancelResponse", "job": job_json(rec) }))
-            }
-            None => None,
-        }
-    };
-    resp.map_or_else(
+    state.cancel_running_job(&job_id).map_or_else(
         || {
             bq_error_response(&BqError::not_found(format!(
                 "Not found: Job {project_id}:{job_id}"
             )))
         },
-        |body| {
-            state.notify_job_cancelled(&job_id);
-            Json(body).into_response()
+        |rec| {
+            Json(json!({
+                "kind": "bigquery#jobCancelResponse",
+                "job": job_json(&rec),
+            }))
+            .into_response()
         },
     )
 }

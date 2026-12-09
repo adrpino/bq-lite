@@ -12,5 +12,6 @@ Every `BqErrorKind` variant in `crates/bq_lite_core/src/error.rs` must appear in
 | `PermissionDenied` | `403` | `accessDenied` | `PERMISSION_DENIED` | `false` | Policy/RLS or read-only/permission failure |
 | `NotFound` | `404` | `notFound` | `NOT_FOUND` | `false` | Missing project, dataset, table, routine, or job |
 | `AlreadyExists` | `409` | `duplicate` | `ALREADY_EXISTS` | `false` | Duplicate dataset, table, routine, or job ID |
+| `Stopped` | `499` | `stopped` | `CANCELLED` | `false` | Job execution cancelled by user request |
 | `Unimplemented` | `501` | `notImplemented` | `UNIMPLEMENTED` | `false` | Valid BigQuery syntax/feature not yet implemented |
 | `Internal` | `500` | `internalError` | `INTERNAL` | `false` | Unexpected internal storage or serialization failure |

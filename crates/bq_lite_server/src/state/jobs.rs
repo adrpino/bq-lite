@@ -1,12 +1,21 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use bq_lite_core::executor::{ScriptStackFrame, ScriptStatementEvent};
 use bq_lite_core::storage::persist::PersistHandle;
 use bq_lite_core::BqError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::state::{JobRecord, JobStatus, ServerState};
+
+#[derive(Debug, Clone)]
+pub(super) struct RunningJobControl {
+    pub(super) notify: Arc<Notify>,
+    pub(super) cancelled: Arc<AtomicBool>,
+}
 
 pub(super) const MAX_PERSISTED_QUERY_BYTES: usize = 64 * 1024;
 const TRUNCATED_QUERY_SUFFIX: &str = "\n-- [truncated by bq-lite]";
@@ -53,6 +62,61 @@ pub struct JobScriptMeta {
 }
 
 impl ServerState {
+    /// Registers a `RUNNING` job and returns its cooperative cancellation flag.
+    pub fn start_running_job(&self, rec: JobRecord) -> Arc<AtomicBool> {
+        let id = rec.job_id.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let ctrl = RunningJobControl {
+            notify: Arc::new(Notify::new()),
+            cancelled: Arc::clone(&cancelled),
+        };
+        self.job_notifiers.lock().insert(id, ctrl);
+        self.record_job_without_persist(rec);
+        cancelled
+    }
+
+    /// Cancels a `RUNNING` job atomically, setting its cooperative cancellation flag, marking it
+    /// `DONE` with a `stopped` error, cancelling its query progress, waking waiters, and persisting
+    /// the terminal state. Already-`DONE` jobs are returned unchanged.
+    pub fn cancel_running_job(&self, job_id: &str) -> Option<JobRecord> {
+        let mut cancelled_now = false;
+        let mut notify_to_wake: Option<Arc<Notify>> = None;
+        let rec = {
+            let mut jobs = self.jobs.write();
+            let Some(rec) = jobs.get_mut(job_id) else {
+                drop(jobs);
+                return None;
+            };
+            if rec.state == JobStatus::Running {
+                let now = Utc::now();
+                rec.state = JobStatus::Done;
+                rec.ended_at = Some(now);
+                rec.error = Some(*BqError::stopped(
+                    "Job execution was cancelled: User requested cancellation",
+                ));
+                if let Some(ref p) = rec.query_progress {
+                    p.cancel(now.timestamp_millis());
+                }
+                let ctrl = self.job_notifiers.lock().remove(job_id);
+                if let Some(ctrl) = ctrl {
+                    ctrl.cancelled.store(true, Ordering::Release);
+                    notify_to_wake = Some(ctrl.notify);
+                }
+                cancelled_now = true;
+            }
+            let cloned = rec.clone();
+            drop(jobs);
+            cloned
+        };
+        if let Some(n) = notify_to_wake {
+            n.notify_waiters();
+        }
+        if cancelled_now {
+            self.persist_job_if_enabled(job_id);
+        }
+        Some(rec)
+    }
+
     /// Creates a `RUNNING` child job for a statement inside a running script and increments the
     /// parent job's `num_child_jobs` counter.
     pub fn create_child_job(
@@ -106,7 +170,7 @@ impl ServerState {
                 None
             } else {
                 bq_lite_core::executor::QueryProgress::from_sql(&event.sql, now.timestamp_millis())
-                    .map(std::sync::Arc::new)
+                    .map(Arc::new)
             },
             extract_stats: None,
         };

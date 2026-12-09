@@ -13,7 +13,6 @@ use bq_lite_core::storage::DEFAULT_DISK_CACHE_BYTES;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, QueryResult};
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::Notify;
 
 use jobs::{
     encode_single_job, evict_job_results_over_budget, load_persisted_jobs,
@@ -101,7 +100,7 @@ pub struct ServerState {
     pub jobs: Arc<RwLock<BTreeMap<String, JobRecord>>>,
     pub job_order: Arc<RwLock<VecDeque<String>>>,
     job_result_bytes: Arc<Mutex<BTreeMap<String, usize>>>,
-    job_notifiers: Arc<Mutex<BTreeMap<String, Arc<Notify>>>>,
+    pub(in crate::state) job_notifiers: Arc<Mutex<BTreeMap<String, jobs::RunningJobControl>>>,
     next_job_seq: Arc<AtomicU64>,
     job_persist_seqs: Arc<Mutex<BTreeMap<String, u64>>>,
     pending_evicted_job_seqs: Arc<Mutex<Vec<u64>>>,
@@ -292,14 +291,6 @@ impl ServerState {
         self.reset_epoch.load(Ordering::Acquire)
     }
 
-    pub fn start_running_job(&self, rec: JobRecord) -> Arc<Notify> {
-        let id = rec.job_id.clone();
-        let notify = Arc::new(Notify::new());
-        self.job_notifiers.lock().insert(id, Arc::clone(&notify));
-        self.record_job_without_persist(rec);
-        notify
-    }
-
     pub fn finish_job(
         &self,
         job_id: &str,
@@ -318,6 +309,9 @@ impl ServerState {
         {
             let mut jobs = self.jobs.write();
             if let Some(rec) = jobs.get_mut(job_id) {
+                if rec.state == JobStatus::Done {
+                    return;
+                }
                 rec.state = JobStatus::Done;
                 rec.ended_at = Some(ended_at);
                 rec.result = result;
@@ -343,17 +337,9 @@ impl ServerState {
             }
             drop(jobs);
         }
-        let notify = self.job_notifiers.lock().remove(job_id);
-        if let Some(n) = notify {
-            n.notify_waiters();
-        }
-        self.persist_job_if_enabled(job_id);
-    }
-
-    pub fn notify_job_cancelled(&self, job_id: &str) {
-        let notify = self.job_notifiers.lock().remove(job_id);
-        if let Some(n) = notify {
-            n.notify_waiters();
+        let ctrl = self.job_notifiers.lock().remove(job_id);
+        if let Some(ctrl) = ctrl {
+            ctrl.notify.notify_waiters();
         }
         self.persist_job_if_enabled(job_id);
     }
@@ -361,7 +347,11 @@ impl ServerState {
     /// Waits up to `timeout` for `job_id` to leave `RUNNING` state. Returns `true` if the job is
     /// no longer running when this returns.
     pub async fn wait_for_job(&self, job_id: &str, timeout: Duration) -> bool {
-        let notify_opt = self.job_notifiers.lock().get(job_id).cloned();
+        let notify_opt = self
+            .job_notifiers
+            .lock()
+            .get(job_id)
+            .map(|c| Arc::clone(&c.notify));
         let Some(notify) = notify_opt else {
             return true;
         };
@@ -560,10 +550,12 @@ impl ServerState {
         self.job_result_bytes.lock().clear();
         self.job_persist_seqs.lock().clear();
         self.pending_evicted_job_seqs.lock().clear();
-        let old_notifiers: Vec<Arc<Notify>> = self.job_notifiers.lock().values().cloned().collect();
+        let old_notifiers: Vec<jobs::RunningJobControl> =
+            self.job_notifiers.lock().values().cloned().collect();
         self.job_notifiers.lock().clear();
-        for n in old_notifiers {
-            n.notify_waiters();
+        for c in old_notifiers {
+            c.cancelled.store(true, Ordering::Release);
+            c.notify.notify_waiters();
         }
         self.insert_dedup.write().clear();
         self.dedup_order.write().clear();

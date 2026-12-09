@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -36,6 +37,7 @@ pub(in crate::executor) struct ScriptBindings<'a> {
     pub params: Option<&'a BTreeMap<String, BqValue>>,
     pub positional: &'a [BqValue],
     pub allow_local_file_uris: bool,
+    pub cancel: Option<&'a Arc<AtomicBool>>,
 }
 
 impl Default for ScriptBindings<'_> {
@@ -45,6 +47,7 @@ impl Default for ScriptBindings<'_> {
             params: None,
             positional: &[],
             allow_local_file_uris: true,
+            cancel: None,
         }
     }
 }
@@ -61,6 +64,7 @@ pub(in crate::executor) struct GovernanceConfig {
     pub default_tz: crate::types::BqTimezone,
     pub allow_local_file_uris: bool,
     pub progress: Option<Arc<super::query_plan::QueryProgress>>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for GovernanceConfig {
@@ -75,6 +79,7 @@ impl Default for GovernanceConfig {
             default_tz: crate::types::BqTimezone::Utc,
             allow_local_file_uris: true,
             progress: None,
+            cancel: None,
         }
     }
 }
@@ -309,6 +314,21 @@ impl<'a> ExecContext<'a> {
         }
     }
 
+    #[inline]
+    pub(super) fn check_cancelled(&self) -> crate::error::BqResult<()> {
+        if self
+            .governance
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(crate::error::BqError::stopped(
+                "Job execution was cancelled: User requested cancellation",
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub(super) fn with_bindings(
         catalog: &'a Catalog,
@@ -323,6 +343,8 @@ impl<'a> ExecContext<'a> {
             ctx.params.clone_from(p);
         }
         ctx.positional_params = bindings.positional.to_vec();
+        ctx.governance.allow_local_file_uris = bindings.allow_local_file_uris;
+        ctx.governance.cancel = bindings.cancel.cloned();
         ctx
     }
 
