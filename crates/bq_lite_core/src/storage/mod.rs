@@ -294,6 +294,13 @@ impl StorageEngine {
     }
 
     #[must_use]
+    pub fn current_snapshot(&self, tref: &TableRef) -> TableSnapshot {
+        self.tables
+            .get(&tref.storage_key())
+            .map_or_else(TableSnapshot::default, |s| s.current.clone())
+    }
+
+    #[must_use]
     pub fn read_rows(&self, tref: &TableRef) -> Vec<Row> {
         self.tables
             .get(&tref.storage_key())

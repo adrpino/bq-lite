@@ -1,4 +1,5 @@
 mod assign;
+mod cow;
 mod hash_match;
 mod merge;
 mod pk;
@@ -22,6 +23,7 @@ use assign::{
     apply_assignment, build_returning_result, build_returning_result_with_actions,
     check_assert_rows_modified, eval_update_val, is_default_sentinel, schema_eval_row, AssignCtx,
 };
+use cow::CowSnapshotBuilder;
 use hash_match::{DmlJoinMatcher, MultiMatchKind};
 use merge::exec_merge;
 use pk::{apply_pk_insert, verify_pk_uniqueness};
@@ -281,6 +283,73 @@ pub(super) fn finalize_new_row(
     Ok(row)
 }
 
+struct UpdateChunkState<'a> {
+    stmt: &'a UpdateStmt,
+    meta: &'a TableMeta,
+    target_schema_row: &'a EvalRow,
+    from_rows: &'a [EvalRow],
+    matcher: Option<&'a DmlJoinMatcher<'a>>,
+    ctx: &'a ExecContext<'a>,
+}
+
+fn process_update_chunk(
+    chunk: &crate::storage::RowChunk,
+    state: &UpdateChunkState<'_>,
+    returned_evals: &mut Vec<EvalRow>,
+    affected: &mut u64,
+) -> BqResult<Option<Vec<Vec<BqValue>>>> {
+    let mut modified_rows: Option<Vec<Vec<BqValue>>> = None;
+    for (idx, row) in chunk.rows.iter().enumerate() {
+        let base_eval =
+            EvalRow::from_schema(Arc::clone(&state.target_schema_row.schema), row.clone());
+        let hit = if let Some(m) = state.matcher {
+            m.find_single_match(&base_eval, state.ctx, MultiMatchKind::Update)?
+        } else {
+            let is_match = match state.stmt.where_clause.as_ref() {
+                Some(pred) => {
+                    matches!(eval_expr(pred, &base_eval, state.ctx)?, BqValue::Bool(true))
+                }
+                None => true,
+            };
+            is_match.then(|| (0, base_eval.clone()))
+        };
+        if let Some((s_idx, eval_row)) = hit {
+            let mut updated = base_eval.values;
+            let mut actx = AssignCtx::new(&eval_row, state.ctx);
+            for assign in &state.stmt.assignments {
+                let val = eval_update_val(
+                    state.meta,
+                    &assign.path,
+                    &assign.value,
+                    &eval_row,
+                    state.ctx,
+                )?;
+                apply_assignment(state.meta, &mut updated, &assign.path, val, &mut actx)?;
+            }
+            if state.stmt.returning.is_some() {
+                let mut ret_row = EvalRow::from_schema(
+                    Arc::clone(&state.target_schema_row.schema),
+                    updated.clone(),
+                );
+                if let (Some(m), Some(frow)) = (state.matcher, state.from_rows.get(s_idx)) {
+                    ret_row = m.combine(&ret_row, frow);
+                }
+                returned_evals.push(ret_row);
+            }
+            let buf = modified_rows.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(chunk.rows.len());
+                v.extend_from_slice(chunk.rows.get(..idx).unwrap_or(&[]));
+                v
+            });
+            buf.push(updated);
+            *affected += 1;
+        } else if let Some(buf) = modified_rows.as_mut() {
+            buf.push(base_eval.values);
+        }
+    }
+    Ok(modified_rows)
+}
+
 fn exec_update(
     stmt: &UpdateStmt,
     catalog: &Catalog,
@@ -295,7 +364,9 @@ fn exec_update(
         .map_or_else(|| meta.name.clone(), |a| a.value.clone());
     let has_from = !stmt.from.is_empty();
 
-    let (out_rows, returned_evals, affected) = {
+    let (new_snapshot, returned_evals, affected) = {
+        let store = storage.chunk_store();
+        let base_snap = storage.current_snapshot(&tref);
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
         let target_schema_row = schema_eval_row(&meta, &qual);
         let from_rows = if has_from {
@@ -313,52 +384,38 @@ fn exec_update(
         } else {
             None
         };
-        let rows = storage.read_rows(&tref);
-        let mut out_rows = Vec::with_capacity(rows.len());
+        let state = UpdateChunkState {
+            stmt,
+            meta: &meta,
+            target_schema_row: &target_schema_row,
+            from_rows: &from_rows,
+            matcher: matcher.as_ref(),
+            ctx: &ctx,
+        };
+        let mut builder = CowSnapshotBuilder::new(Arc::clone(&store));
         let mut returned_evals = Vec::new();
         let mut affected = 0_u64;
 
-        for row in rows {
-            let base_eval = EvalRow::from_schema(Arc::clone(&target_schema_row.schema), row);
-            let hit = if let Some(m) = &matcher {
-                m.find_single_match(&base_eval, &ctx, MultiMatchKind::Update)?
+        for handle in base_snap.chunks {
+            let chunk = store.get_chunk(handle.id)?;
+            if let Some(updated_rows) =
+                process_update_chunk(&chunk, &state, &mut returned_evals, &mut affected)?
+            {
+                builder.write_chunk_rows(updated_rows, chunk.ingested_at)?;
             } else {
-                let is_match = match stmt.where_clause.as_ref() {
-                    Some(pred) => {
-                        matches!(eval_expr(pred, &base_eval, &ctx)?, BqValue::Bool(true))
-                    }
-                    None => true,
-                };
-                is_match.then(|| (0, base_eval.clone()))
-            };
-            if let Some((s_idx, eval_row)) = hit {
-                let mut updated = base_eval.values;
-                let mut actx = AssignCtx::new(&eval_row, &ctx);
-                for assign in &stmt.assignments {
-                    let val = eval_update_val(&meta, &assign.path, &assign.value, &eval_row, &ctx)?;
-                    apply_assignment(&meta, &mut updated, &assign.path, val, &mut actx)?;
-                }
-                if stmt.returning.is_some() {
-                    let mut ret_row = EvalRow::from_schema(
-                        Arc::clone(&target_schema_row.schema),
-                        updated.clone(),
-                    );
-                    if let (Some(m), Some(frow)) = (&matcher, from_rows.get(s_idx)) {
-                        ret_row = m.combine(&ret_row, frow);
-                    }
-                    returned_evals.push(ret_row);
-                }
-                out_rows.push(updated);
-                affected += 1;
-            } else {
-                out_rows.push(base_eval.values);
+                builder.keep_handle(handle);
             }
         }
-        verify_pk_uniqueness(&meta, &out_rows)?;
+        if affected > 0 && !meta.primary_key.is_empty() {
+            verify_pk_uniqueness(&meta, &builder.snapshot().to_rows(store.as_ref()))?;
+        }
         check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), affected, &ctx)?;
-        (out_rows, returned_evals, affected)
+        let snap = (affected > 0).then(|| builder.finish());
+        (snap, returned_evals, affected)
     };
-    storage.replace_rows(&tref, out_rows);
+    if let Some(snap) = new_snapshot {
+        storage.replace_table_snapshot(&tref, snap);
+    }
 
     stmt.returning.as_ref().map_or_else(
         || Ok(QueryResult::affected(affected)),
@@ -368,6 +425,49 @@ fn exec_update(
             build_returning_result(&schema, &returned_evals, returning, "UPDATE", &ctx)
         },
     )
+}
+
+struct DeleteChunkState<'a> {
+    stmt: &'a DeleteStmt,
+    target_schema_row: &'a EvalRow,
+    matcher: Option<&'a DmlJoinMatcher<'a>>,
+    ctx: &'a ExecContext<'a>,
+}
+
+fn process_delete_chunk(
+    chunk: &crate::storage::RowChunk,
+    state: &DeleteChunkState<'_>,
+    deleted_evals: &mut Vec<EvalRow>,
+    affected: &mut u64,
+) -> BqResult<Option<Vec<Vec<BqValue>>>> {
+    let mut kept_rows: Option<Vec<Vec<BqValue>>> = None;
+    for (idx, row) in chunk.rows.iter().enumerate() {
+        let eval_row =
+            EvalRow::from_schema(Arc::clone(&state.target_schema_row.schema), row.clone());
+        let match_del = match state.matcher {
+            Some(m) => m.has_any_match(&eval_row, state.ctx)?,
+            None => match state.stmt.where_clause.as_ref() {
+                Some(pred) => {
+                    matches!(eval_expr(pred, &eval_row, state.ctx)?, BqValue::Bool(true))
+                }
+                None => true,
+            },
+        };
+        if match_del {
+            if state.stmt.returning.is_some() {
+                deleted_evals.push(eval_row);
+            }
+            let _ = kept_rows.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(chunk.rows.len());
+                v.extend_from_slice(chunk.rows.get(..idx).unwrap_or(&[]));
+                v
+            });
+            *affected += 1;
+        } else if let Some(buf) = kept_rows.as_mut() {
+            buf.push(eval_row.values);
+        }
+    }
+    Ok(kept_rows)
 }
 
 fn exec_delete(
@@ -384,7 +484,9 @@ fn exec_delete(
         .map_or_else(|| meta.name.clone(), |a| a.value.clone());
     let has_using = !stmt.using.is_empty();
 
-    let (kept, deleted_evals, affected) = {
+    let (new_snapshot, deleted_evals, affected) = {
+        let store = storage.chunk_store();
+        let base_snap = storage.current_snapshot(&tref);
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
         let target_schema_row = schema_eval_row(&meta, &qual);
         let using_rows = if has_using {
@@ -402,33 +504,33 @@ fn exec_delete(
         } else {
             None
         };
-        let rows = storage.read_rows(&tref);
-        let mut kept = Vec::with_capacity(rows.len());
+        let state = DeleteChunkState {
+            stmt,
+            target_schema_row: &target_schema_row,
+            matcher: matcher.as_ref(),
+            ctx: &ctx,
+        };
+        let mut builder = CowSnapshotBuilder::new(Arc::clone(&store));
         let mut deleted_evals = Vec::new();
         let mut affected = 0_u64;
 
-        for row in rows {
-            let eval_row = EvalRow::from_schema(Arc::clone(&target_schema_row.schema), row);
-            let match_del = match &matcher {
-                Some(m) => m.has_any_match(&eval_row, &ctx)?,
-                None => match stmt.where_clause.as_ref() {
-                    Some(pred) => matches!(eval_expr(pred, &eval_row, &ctx)?, BqValue::Bool(true)),
-                    None => true,
-                },
-            };
-            if match_del {
-                if stmt.returning.is_some() {
-                    deleted_evals.push(eval_row);
-                }
-                affected += 1;
+        for handle in base_snap.chunks {
+            let chunk = store.get_chunk(handle.id)?;
+            if let Some(kept_rows) =
+                process_delete_chunk(&chunk, &state, &mut deleted_evals, &mut affected)?
+            {
+                builder.write_chunk_rows(kept_rows, chunk.ingested_at)?;
             } else {
-                kept.push(eval_row.values);
+                builder.keep_handle(handle);
             }
         }
         check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), affected, &ctx)?;
-        (kept, deleted_evals, affected)
+        let snap = (affected > 0).then(|| builder.finish());
+        (snap, deleted_evals, affected)
     };
-    storage.replace_rows(&tref, kept);
+    if let Some(snap) = new_snapshot {
+        storage.replace_table_snapshot(&tref, snap);
+    }
 
     stmt.returning.as_ref().map_or_else(
         || Ok(QueryResult::affected(affected)),
