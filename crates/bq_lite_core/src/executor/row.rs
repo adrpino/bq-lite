@@ -411,15 +411,6 @@ fn slot_to_binding_parts<'a>(
 }
 
 impl<'a> RowRef<'a> {
-    #[must_use]
-    pub(super) const fn schema_arc(self) -> Option<&'a Arc<RowSchema>> {
-        match self {
-            Self::Single(row) => Some(&row.schema),
-            Self::Borrowed { schema, .. } => Some(schema),
-            Self::Joined { .. } => None,
-        }
-    }
-
     pub(super) fn resolve_ident(self, name: &str) -> BqResult<Option<BindingRef<'a>>> {
         match self {
             Self::Single(row) => row.resolve_ident(name),
