@@ -4,6 +4,16 @@ use base64::Engine as _;
 use crate::error::{BqError, BqResult};
 use crate::types::BqValue;
 
+const MAX_FORMAT_OUTPUT_LEN: usize = 1_048_576;
+const MAX_FORMAT_DYNAMIC_LIMIT: i64 = i32::MAX as i64;
+const MIN_FORMAT_DYNAMIC_WIDTH_EXCLUSIVE: i64 = i32::MIN as i64;
+
+fn output_too_long<T>() -> BqResult<T> {
+    Err(BqError::semantic(format!(
+        "Output string too long while evaluating FORMAT; limit {MAX_FORMAT_OUTPUT_LEN}"
+    )))
+}
+
 pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
     let mut it = args.into_iter();
     let fmt_val = it
@@ -17,17 +27,26 @@ pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
     };
     let rest: Vec<BqValue> = it.collect();
     let mut out = String::new();
+    let mut out_chars = 0_usize;
     let mut chars = fmt_str.chars().peekable();
     let mut arg_idx = 0_usize;
     let mut saw_null = false;
     while let Some(ch) = chars.next() {
         if ch != '%' {
+            if out_chars >= MAX_FORMAT_OUTPUT_LEN {
+                return output_too_long();
+            }
             out.push(ch);
+            out_chars += 1;
             continue;
         }
         if chars.peek() == Some(&'%') {
             chars.next();
+            if out_chars >= MAX_FORMAT_OUTPUT_LEN {
+                return output_too_long();
+            }
             out.push('%');
+            out_chars += 1;
             continue;
         }
         let Some(spec) = parse_format_spec(&mut chars, &rest, &mut arg_idx)? else {
@@ -43,8 +62,10 @@ pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
             .get(arg_idx)
             .ok_or_else(|| BqError::query("Not enough arguments for FORMAT string"))?;
         arg_idx += 1;
-        if let Some(piece) = format_value_with_spec(val, spec)? {
+        let remaining = MAX_FORMAT_OUTPUT_LEN.saturating_sub(out_chars);
+        if let Some((piece, piece_chars)) = format_value_with_spec(val, spec, remaining)? {
             out.push_str(&piece);
+            out_chars += piece_chars;
         } else {
             saw_null = true;
         }
@@ -129,6 +150,11 @@ fn parse_format_spec(
     let width = if chars.peek() == Some(&'*') {
         chars.next();
         match consume_dynamic_i64(args, arg_idx)? {
+            Some(n) if n <= MIN_FORMAT_DYNAMIC_WIDTH_EXCLUSIVE || n > MAX_FORMAT_DYNAMIC_LIMIT => {
+                return Err(BqError::semantic(
+                    "Width in the format string should be within the range (-2147483648, 2147483647] while evaluating FORMAT",
+                ));
+            }
             Some(n) if n < 0 => {
                 flags |= FLAG_LEFT_ALIGN;
                 Some(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX))
@@ -140,13 +166,18 @@ fn parse_format_spec(
             }
         }
     } else {
-        parse_digits_opt(chars, "Invalid FORMAT width")?
+        parse_literal_width(chars)?
     };
     let precision = if chars.peek() == Some(&'.') {
         chars.next();
         if chars.peek() == Some(&'*') {
             chars.next();
             match consume_dynamic_i64(args, arg_idx)? {
+                Some(n) if n > MAX_FORMAT_DYNAMIC_LIMIT => {
+                    return Err(BqError::semantic(format!(
+                        "Precision in the format string is too large while evaluating FORMAT; limit: {MAX_FORMAT_DYNAMIC_LIMIT}"
+                    )));
+                }
                 Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(0)),
                 Some(_) => None,
                 None => {
@@ -155,7 +186,7 @@ fn parse_format_spec(
                 }
             }
         } else {
-            Some(parse_digits_opt(chars, "Invalid FORMAT precision")?.unwrap_or(0))
+            Some(parse_literal_precision(chars)?)
         }
     } else {
         None
@@ -174,10 +205,7 @@ fn parse_format_spec(
     }))
 }
 
-fn parse_digits_opt(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    err_msg: &str,
-) -> BqResult<Option<usize>> {
+fn collect_ascii_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut s = String::new();
     while let Some(&c) = chars.peek() {
         if c.is_ascii_digit() {
@@ -187,16 +215,44 @@ fn parse_digits_opt(
             break;
         }
     }
+    s
+}
+
+fn parse_literal_width(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> BqResult<Option<usize>> {
+    let s = collect_ascii_digits(chars);
     if s.is_empty() {
-        Ok(None)
-    } else {
-        s.parse::<usize>()
-            .map(Some)
-            .map_err(|_| BqError::semantic(err_msg))
+        return Ok(None);
+    }
+    match s.parse::<usize>() {
+        Ok(w) if w <= MAX_FORMAT_OUTPUT_LEN => Ok(Some(w)),
+        _ => Err(BqError::semantic(format!(
+            "Width {s} exceeds the maximum supported output width of FORMAT. Limit: {MAX_FORMAT_OUTPUT_LEN}"
+        ))),
     }
 }
 
-fn format_value_with_spec(val: &BqValue, spec: FormatSpec) -> BqResult<Option<String>> {
+fn parse_literal_precision(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> BqResult<usize> {
+    let s = collect_ascii_digits(chars);
+    if s.is_empty() {
+        return Ok(0);
+    }
+    match s.parse::<i64>() {
+        Ok(p) if p <= MAX_FORMAT_DYNAMIC_LIMIT => Ok(usize::try_from(p).unwrap_or(0)),
+        _ => Err(BqError::semantic(format!(
+            "Precision in the format string is too large while evaluating FORMAT; limit: {MAX_FORMAT_DYNAMIC_LIMIT}"
+        ))),
+    }
+}
+
+fn format_value_with_spec(
+    val: &BqValue,
+    spec: FormatSpec,
+    remaining_budget: usize,
+) -> BqResult<Option<(String, usize)>> {
     if val.is_null() && !matches!(spec.kind, 't' | 'T' | 'p') {
         if !matches!(
             spec.kind,
@@ -213,8 +269,8 @@ fn format_value_with_spec(val: &BqValue, spec: FormatSpec) -> BqResult<Option<St
         's' | 'p' => val.to_string(),
         't' => format_t_human(val),
         'T' => format_t_literal(val),
-        'd' | 'i' | 'u' | 'o' | 'x' | 'X' => format_int_spec(val, spec)?,
-        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => format_float_spec(val, spec)?,
+        'd' | 'i' | 'u' | 'o' | 'x' | 'X' => format_int_spec(val, spec, remaining_budget)?,
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => format_float_spec(val, spec, remaining_budget)?,
         other => {
             return Err(BqError::semantic(format!(
                 "Unsupported FORMAT specifier '%{other}'"
@@ -226,26 +282,32 @@ fn format_value_with_spec(val: &BqValue, spec: FormatSpec) -> BqResult<Option<St
             raw = raw.chars().take(prec).collect();
         }
     }
+    let raw_chars = raw.chars().count();
+    let final_chars = spec.width.map_or(raw_chars, |w| raw_chars.max(w));
+    if final_chars > remaining_budget {
+        return output_too_long();
+    }
     if let Some(w) = spec.width {
-        if raw.chars().count() < w {
-            let pad_len = w - raw.chars().count();
+        if raw_chars < w {
+            let pad_len = w - raw_chars;
             let pad_ch = if spec.zero_pad() && !spec.left_align() && spec.precision.is_none() {
                 '0'
             } else {
                 ' '
             };
             let pad: String = std::iter::repeat_n(pad_ch, pad_len).collect();
-            return Ok(Some(if spec.left_align() {
+            let padded = if spec.left_align() {
                 format!("{raw}{pad}")
             } else if pad_ch == '0' && (raw.starts_with('-') || raw.starts_with('+')) {
                 let (sign, rest) = raw.split_at(1);
                 format!("{sign}{pad}{rest}")
             } else {
                 format!("{pad}{raw}")
-            }));
+            };
+            return Ok(Some((padded, w)));
         }
     }
-    Ok(Some(raw))
+    Ok(Some((raw, raw_chars)))
 }
 
 #[expect(
@@ -366,7 +428,7 @@ fn encode_bytes_literal(bytes: &[u8]) -> String {
     clippy::wildcard_enum_match_arm,
     reason = "Integer format specifiers only accept INT64 or NULL"
 )]
-fn format_int_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
+fn format_int_spec(val: &BqValue, spec: FormatSpec, remaining_budget: usize) -> BqResult<String> {
     match val {
         BqValue::Null => Ok("NULL".to_owned()),
         BqValue::Int64(n) => {
@@ -381,6 +443,9 @@ fn format_int_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
             let padded_digits = match spec.precision {
                 Some(0) if *n == 0 => String::new(),
                 Some(p) if digits.len() < p => {
+                    if p > remaining_budget {
+                        return output_too_long();
+                    }
                     let zeros: String = std::iter::repeat_n('0', p - digits.len()).collect();
                     format!("{zeros}{digits}")
                 }
@@ -414,7 +479,7 @@ fn format_int_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
     clippy::wildcard_enum_match_arm,
     reason = "Float format specifiers only accept numeric types or NULL"
 )]
-fn format_float_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
+fn format_float_spec(val: &BqValue, spec: FormatSpec, remaining_budget: usize) -> BqResult<String> {
     let f = match val {
         BqValue::Null => return Ok("NULL".to_owned()),
         BqValue::Float64(v) => *v,
@@ -429,7 +494,13 @@ fn format_float_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
             )))
         }
     };
+    if !f.is_finite() {
+        return Ok(f.to_string());
+    }
     let prec = spec.precision.unwrap_or(6);
+    if prec > remaining_budget {
+        return output_too_long();
+    }
     let mut s = match spec.kind {
         'f' | 'F' => format!("{f:.prec$}"),
         'e' => format!("{f:.prec$e}"),
@@ -442,7 +513,7 @@ fn format_float_spec(val: &BqValue, spec: FormatSpec) -> BqResult<String> {
             }
         }
     };
-    if spec.plus_sign() && f.is_sign_positive() && f.is_finite() {
+    if spec.plus_sign() && f.is_sign_positive() {
         s.insert(0, '+');
     }
     Ok(s)
