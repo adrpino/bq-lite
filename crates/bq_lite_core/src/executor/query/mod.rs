@@ -21,6 +21,7 @@ mod from_unnest;
 mod governance;
 mod join_stream;
 mod join_stream_exec;
+mod join_stream_probe;
 mod joins;
 mod joins_equi;
 mod joins_hash;
@@ -435,8 +436,8 @@ fn try_execute_streaming_select(
             }
         }
     }
-    if has_grouping && !has_windows && order_by.is_empty() {
-        if let Some(mut qr) = agg_stream::try_stream_grouped_select(select, ctx)? {
+    if has_grouping && !has_windows {
+        if let Some(mut qr) = agg_stream::try_stream_grouped_select(select, order_by, ctx)? {
             let (skip, take) = eval_limit_offset_bounds(limit, offset, ctx)?;
             if skip > 0 {
                 qr.rows.drain(..skip.min(qr.rows.len()));

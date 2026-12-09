@@ -7,6 +7,18 @@ use crate::executor::context::{EvalRow, ExecContext, RowSchema};
 use crate::executor::evaluator::{compare_values, eval_expr};
 use crate::types::BqValue;
 
+/// Returns true when every `ORDER BY` expression can be evaluated purely from `schema`
+/// (with integer ordinals validated within `1..=schema.cols.len()`).
+pub(super) fn order_by_resolved_by_schema(order_by: &[OrderByExpr], schema: &RowSchema) -> bool {
+    order_by.iter().all(|ob| {
+        if let Expr::Literal(lit) = &ob.expr {
+            matches!(lit, Literal::Int(pos) if usize::try_from(*pos - 1).is_ok_and(|idx| idx < schema.cols.len()))
+        } else {
+            expr_resolved_by_schema(&ob.expr, schema)
+        }
+    })
+}
+
 /// Returns true when every `ORDER BY` expression can be evaluated purely from `projected`
 /// without retaining or merging the pre-projection source rows.
 pub(super) fn order_by_resolved_by_projection(

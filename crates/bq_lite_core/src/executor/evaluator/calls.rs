@@ -336,10 +336,17 @@ fn eval_coalesce_short_circuit(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let branch_exprs: Vec<&Expr> = call.args.iter().map(|a| &a.expr).collect();
     for arg in &call.args {
         let val = eval_expr_ref(&arg.expr, row, ctx)?;
         if !val.is_null() {
+            if call
+                .args
+                .iter()
+                .all(|a| super::case_coerce::expr_matches_value_type(&val, &a.expr, row))
+            {
+                return Ok(val);
+            }
+            let branch_exprs: Vec<&Expr> = call.args.iter().map(|a| &a.expr).collect();
             return coerce_to_expr_supertype_ref(val, &branch_exprs, row, ctx);
         }
     }

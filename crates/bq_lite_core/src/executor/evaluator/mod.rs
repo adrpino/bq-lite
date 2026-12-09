@@ -1,4 +1,5 @@
 mod calls;
+mod case_coerce;
 mod cast_fmt;
 mod exists_decorr;
 mod exists_scope;
@@ -20,17 +21,16 @@ pub(super) use calls::{
     is_date_part_arg_pos, lookup_udf_return_type, validate_date_add_sub_interval_unit,
     validate_json_extract_path,
 };
+use case_coerce::eval_case_expr;
+pub(in crate::executor) use case_coerce::{coerce_to_expr_supertype, coerce_to_expr_supertype_ref};
 pub(super) use lambda::infer_expr_col_name;
 pub(super) use ops::{
     combine_logical, compare_values, eval_binary, eval_is_test, eval_unary, to_opt_bool,
     values_distinct_eq, values_equal,
 };
-pub(in crate::executor) use subquery::{
-    coerce_to_expr_supertype, coerce_to_expr_supertype_ref, eval_like_quantified_values,
-};
+pub(in crate::executor) use subquery::eval_like_quantified_values;
 use subquery::{
-    eval_case_expr, eval_extract, eval_in_expr, eval_like_quantified_expr, eval_subscript,
-    eval_with_expr,
+    eval_extract, eval_in_expr, eval_like_quantified_expr, eval_subscript, eval_with_expr,
 };
 pub(in crate::executor) use subquery_cache::SubqueryCache;
 use subquery_cache::{
