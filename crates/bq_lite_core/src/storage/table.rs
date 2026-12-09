@@ -2,16 +2,18 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::BqResult;
 
+use super::chunk_codec::{estimate_chunk_bytes, estimate_row_bytes, MAX_CHUNK_BYTES};
 use super::chunk_store::{ChunkHandle, ChunkId, ChunkStore};
 use super::writer::split_rows_into_chunks;
 use super::{Row, RowChunk};
 
 const MAX_TABLE_HISTORY: usize = 16;
+const TAIL_COALESCE_MAX_ROWS: usize = 512;
 pub(super) const MAX_HISTORY_EXTRA_ROWS: usize = 50_000;
 
 static NEXT_TABLE_VERSION: AtomicU64 = AtomicU64::new(1);
@@ -57,15 +59,59 @@ impl TableSnapshot {
         rows: Vec<Row>,
         ingested_at: DateTime<Utc>,
     ) -> BqResult<()> {
-        let batches = split_rows_into_chunks(rows, ingested_at);
-        if batches.is_empty() {
+        if rows.is_empty() {
             return Ok(());
         }
-        let handles = store.put_chunks(batches)?;
-        for h in handles {
-            self.push_handle(h);
+        if let Some(remaining) = self.try_coalesce_tail(store, rows, ingested_at)? {
+            let batches = split_rows_into_chunks(remaining, ingested_at);
+            if batches.is_empty() {
+                return Ok(());
+            }
+            let handles = store.put_chunks(batches)?;
+            for h in handles {
+                self.push_handle(h);
+            }
         }
         Ok(())
+    }
+
+    fn try_coalesce_tail(
+        &mut self,
+        store: &dyn ChunkStore,
+        rows: Vec<Row>,
+        ingested_at: DateTime<Utc>,
+    ) -> BqResult<Option<Vec<Row>>> {
+        let Some(last) = self.chunks.last() else {
+            return Ok(Some(rows));
+        };
+        let added = rows.len();
+        if last.row_count >= TAIL_COALESCE_MAX_ROWS
+            || last.row_count.saturating_add(added) > TAIL_COALESCE_MAX_ROWS
+            || last.ingested_at.date_naive() != ingested_at.date_naive()
+            || last.ingested_at.hour() != ingested_at.hour()
+        {
+            return Ok(Some(rows));
+        }
+        let last_chunk = store.get_chunk(last.id)?;
+        let added_bytes = rows
+            .iter()
+            .fold(0_usize, |acc, r| acc.saturating_add(estimate_row_bytes(r)));
+        if estimate_chunk_bytes(&last_chunk).saturating_add(added_bytes) > MAX_CHUNK_BYTES {
+            return Ok(Some(rows));
+        }
+        let mut merged = Vec::with_capacity(last_chunk.rows.len().saturating_add(added));
+        merged.extend(last_chunk.rows.iter().cloned());
+        merged.extend(rows);
+        let mut handles = store.put_chunks(vec![RowChunk {
+            rows: merged,
+            ingested_at: last_chunk.ingested_at,
+        }])?;
+        if let Some(new_handle) = handles.pop() {
+            let _ = self.chunks.pop();
+            self.chunks.push(new_handle);
+            self.total_rows = self.total_rows.saturating_add(added);
+        }
+        Ok(None)
     }
 
     #[must_use]
@@ -129,6 +175,8 @@ pub struct TableStorage {
     pub history: Vec<TableVersion>,
     #[serde(skip, default = "next_table_version")]
     version: u64,
+    #[serde(skip)]
+    extra_rows: usize,
 }
 
 impl PartialEq for TableStorage {
@@ -154,6 +202,7 @@ impl TableStorage {
                 snapshot: snap,
             }],
             version: next_table_version(),
+            extra_rows: 0,
         }
     }
 
@@ -167,16 +216,23 @@ impl TableStorage {
                 snapshot: snap,
             }],
             version: next_table_version(),
+            extra_rows: 0,
         }
     }
 
     #[cfg(feature = "persistence")]
     #[must_use]
     pub(crate) fn from_parts(current: TableSnapshot, history: Vec<TableVersion>) -> Self {
+        let extra_rows = if history.len() > 1 {
+            history_extra_rows(&history, &current)
+        } else {
+            0
+        };
         Self {
             current,
             history,
             version: next_table_version(),
+            extra_rows,
         }
     }
 
@@ -186,26 +242,30 @@ impl TableStorage {
         self.version
     }
 
+    #[must_use]
+    pub(super) const fn extra_rows(&self) -> usize {
+        self.extra_rows
+    }
+
     pub fn append_at(
         &mut self,
         store: &dyn ChunkStore,
         new_rows: Vec<Row>,
         at: DateTime<Utc>,
-    ) -> BqResult<()> {
+    ) -> BqResult<bool> {
         if new_rows.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.current.push_rows(store, new_rows, at)?;
-        self.record_version();
-        Ok(())
+        Ok(self.record_version())
     }
 
-    pub fn append_snapshot(&mut self, snap: TableSnapshot) {
+    pub fn append_snapshot(&mut self, snap: TableSnapshot) -> bool {
         if snap.is_empty() {
-            return;
+            return false;
         }
         self.current.extend_snapshot(snap);
-        self.record_version();
+        self.record_version()
     }
 
     pub fn replace(&mut self, store: &dyn ChunkStore, rows: Vec<Row>) -> BqResult<()> {
@@ -230,37 +290,46 @@ impl TableStorage {
             .map(|v| v.snapshot.clone())
     }
 
-    fn record_version(&mut self) {
+    fn record_version(&mut self) -> bool {
         self.version = next_table_version();
         self.history.push(TableVersion {
             timestamp: Utc::now(),
             snapshot: self.current.clone(),
         });
+        let mut evicted = false;
         while self.history.len() > MAX_TABLE_HISTORY {
             self.history.remove(1);
+            evicted = true;
         }
-        while self.history.len() > 2
-            && history_extra_rows(&self.history, &self.current) > MAX_HISTORY_EXTRA_ROWS
-        {
+        let mut extra = history_extra_rows(&self.history, &self.current);
+        while self.history.len() > 2 && extra > MAX_HISTORY_EXTRA_ROWS {
             self.history.remove(1);
+            evicted = true;
+            extra = history_extra_rows(&self.history, &self.current);
         }
         while self.history.len() > 1
             && self.history.first().is_some_and(|v| !v.snapshot.is_empty())
-            && history_extra_rows(&self.history, &self.current) > MAX_HISTORY_EXTRA_ROWS
+            && extra > MAX_HISTORY_EXTRA_ROWS
         {
             self.history.remove(0);
+            evicted = true;
+            extra = history_extra_rows(&self.history, &self.current);
         }
+        self.extra_rows = extra;
+        evicted
     }
 
     pub(super) fn evict_one_unshared_history(&mut self) -> bool {
         if self.history.len() > 2 {
             self.history.remove(1);
             self.version = next_table_version();
+            self.extra_rows = history_extra_rows(&self.history, &self.current);
             return true;
         }
-        if self.history.len() == 2 && history_extra_rows(&self.history, &self.current) > 0 {
+        if self.history.len() == 2 && self.extra_rows > 0 {
             self.history.remove(0);
             self.version = next_table_version();
+            self.extra_rows = history_extra_rows(&self.history, &self.current);
             return true;
         }
         false

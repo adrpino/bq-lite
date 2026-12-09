@@ -29,8 +29,6 @@ pub use table::{TableChunkIter, TableSnapshot, TableStorage, TableVersion};
 pub use temp_arena::TempChunkArena;
 pub use writer::TableChunkWriter;
 
-use table::history_extra_rows;
-
 pub type Row = Vec<BqValue>;
 
 const MAX_GLOBAL_HISTORY_EXTRA_ROWS: usize = 25_000;
@@ -42,12 +40,15 @@ pub struct RowChunk {
     pub ingested_at: DateTime<Utc>,
 }
 
+const APPEND_GC_EVICTION_THRESHOLD: usize = 64;
+
 /// Copy-on-write storage engine keyed by `(project, dataset, table)` backed by a [`ChunkStore`].
 #[derive(Debug, Clone)]
 pub struct StorageEngine {
     tables: BTreeMap<(String, String, String), Arc<TableStorage>>,
     store: Arc<dyn ChunkStore>,
     gc_token: Arc<()>,
+    pending_gc_evictions: usize,
 }
 
 impl Default for StorageEngine {
@@ -73,6 +74,7 @@ impl StorageEngine {
             tables: BTreeMap::new(),
             store,
             gc_token: Arc::new(()),
+            pending_gc_evictions: 0,
         }
     }
 
@@ -123,9 +125,14 @@ impl StorageEngine {
             .tables
             .entry(tref.storage_key())
             .or_insert_with(|| Arc::new(TableStorage::new()));
-        Arc::make_mut(storage_arc).append_at(self.store.as_ref(), rows, at)?;
-        self.enforce_global_history_budget();
-        self.gc_orphaned_chunks();
+        let evicted = Arc::make_mut(storage_arc).append_at(self.store.as_ref(), rows, at)?;
+        let global_evicted = self.enforce_global_history_budget();
+        if evicted || global_evicted {
+            self.pending_gc_evictions = self.pending_gc_evictions.saturating_add(1);
+            if self.pending_gc_evictions >= APPEND_GC_EVICTION_THRESHOLD {
+                self.gc_orphaned_chunks();
+            }
+        }
         Ok(())
     }
 
@@ -134,9 +141,14 @@ impl StorageEngine {
             .tables
             .entry(tref.storage_key())
             .or_insert_with(|| Arc::new(TableStorage::new()));
-        Arc::make_mut(storage_arc).append_snapshot(snapshot);
-        self.enforce_global_history_budget();
-        self.gc_orphaned_chunks();
+        let evicted = Arc::make_mut(storage_arc).append_snapshot(snapshot);
+        let global_evicted = self.enforce_global_history_budget();
+        if evicted || global_evicted {
+            self.pending_gc_evictions = self.pending_gc_evictions.saturating_add(1);
+            if self.pending_gc_evictions >= APPEND_GC_EVICTION_THRESHOLD {
+                self.gc_orphaned_chunks();
+            }
+        }
     }
 
     pub fn replace_rows(&mut self, tref: &TableRef, rows: Vec<Row>) {
@@ -192,6 +204,7 @@ impl StorageEngine {
         if Arc::strong_count(&self.gc_token) != 1 {
             return;
         }
+        self.pending_gc_evictions = 0;
         let mut live = HashSet::new();
         for ts in self.tables.values() {
             for h in &ts.current.chunks {
@@ -245,28 +258,22 @@ impl StorageEngine {
         Some((next, changed))
     }
 
-    fn enforce_global_history_budget(&mut self) {
+    fn enforce_global_history_budget(&mut self) -> bool {
         let mut total_extra = 0_usize;
         for ts in self.tables.values() {
-            if ts.history.len() > 1 {
-                total_extra =
-                    total_extra.saturating_add(history_extra_rows(&ts.history, &ts.current));
-            }
+            total_extra = total_extra.saturating_add(ts.extra_rows());
         }
+        let mut evicted_any = false;
         while total_extra > MAX_GLOBAL_HISTORY_EXTRA_ROWS {
             let victim = self
                 .tables
                 .iter()
                 .filter_map(|(k, ts)| {
-                    if ts.history.len() <= 1 {
-                        return None;
-                    }
-                    let extra = history_extra_rows(&ts.history, &ts.current);
-                    if extra == 0 {
+                    if ts.history.len() <= 1 || ts.extra_rows() == 0 {
                         return None;
                     }
                     let oldest_ts = ts.history.get(1).or_else(|| ts.history.first())?.timestamp;
-                    Some((oldest_ts, extra, k.clone()))
+                    Some((oldest_ts, ts.extra_rows(), k.clone()))
                 })
                 .min_by_key(|(ts, _, _)| *ts);
             let Some((_, before_extra, key)) = victim else {
@@ -279,9 +286,11 @@ impl StorageEngine {
             if !tbl.evict_one_unshared_history() {
                 break;
             }
-            let after_extra = history_extra_rows(&tbl.history, &tbl.current);
+            evicted_any = true;
+            let after_extra = tbl.extra_rows();
             total_extra = total_extra.saturating_sub(before_extra.saturating_sub(after_extra));
         }
+        evicted_any
     }
 
     #[must_use]
@@ -400,13 +409,14 @@ impl StorageEngine {
             tables,
             store,
             gc_token: Arc::new(()),
+            pending_gc_evictions: 0,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::table::MAX_HISTORY_EXTRA_ROWS;
+    use super::table::{history_extra_rows, MAX_HISTORY_EXTRA_ROWS};
     use super::*;
 
     #[test]
@@ -441,9 +451,7 @@ mod tests {
         }
         let ts = store.tables.get(&src.storage_key()).unwrap();
         assert_eq!(ts.current.len(), 5);
-        assert_eq!(ts.current.chunks.len(), 5);
-        assert_eq!(ts.current.chunks[0].id, ts.history[1].snapshot.chunks[0].id);
-        assert_eq!(ts.current.chunks[2].id, ts.history[3].snapshot.chunks[2].id);
+        assert_eq!(ts.current.chunks.len(), 1);
 
         store.clone_table_data(&src, &dst, None).unwrap();
         {
