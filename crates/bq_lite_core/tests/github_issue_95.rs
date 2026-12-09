@@ -5,7 +5,7 @@
 use bq_lite_core::catalog::TableRef;
 use bq_lite_core::storage::StorageEngine;
 use bq_lite_core::{BqValue, Engine};
-use chrono::{TimeZone, Utc};
+use chrono::{SecondsFormat, TimeZone, Utc};
 
 #[test]
 fn streaming_single_row_inserts_coalesce_tail_chunks() -> Result<(), Box<dyn std::error::Error>> {
@@ -63,10 +63,12 @@ fn tail_coalescing_preserves_time_travel_and_clones() -> Result<(), Box<dyn std:
     let tref = TableRef::new("local", "ds", "t");
 
     engine.insert_rows(&tref, vec![vec![BqValue::Int64(1)]])?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
     let t1 = Utc::now();
     std::thread::sleep(std::time::Duration::from_millis(5));
 
     engine.insert_rows(&tref, vec![vec![BqValue::Int64(2)]])?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
     let t2 = Utc::now();
     engine.exec("CREATE TABLE ds.cloned CLONE ds.t")?;
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -75,13 +77,13 @@ fn tail_coalescing_preserves_time_travel_and_clones() -> Result<(), Box<dyn std:
 
     let q1 = format!(
         "SELECT COUNT(*) FROM ds.t FOR SYSTEM_TIME AS OF TIMESTAMP '{}'",
-        t1.to_rfc3339()
+        t1.to_rfc3339_opts(SecondsFormat::Micros, true)
     );
     assert_eq!(engine.exec(&q1)?.rows, vec![vec![BqValue::Int64(1)]]);
 
     let q2 = format!(
         "SELECT COUNT(*) FROM ds.t FOR SYSTEM_TIME AS OF TIMESTAMP '{}'",
-        t2.to_rfc3339()
+        t2.to_rfc3339_opts(SecondsFormat::Micros, true)
     );
     assert_eq!(engine.exec(&q2)?.rows, vec![vec![BqValue::Int64(2)]]);
 
