@@ -128,55 +128,86 @@ pub(super) async fn execute_query_parallel(
     Ok((qr, mutated))
 }
 
+const MAX_OPTIMISTIC_ATTEMPTS: usize = 3;
+
 fn execute_mutating_optimistic(
     state: &ServerState,
     start_epoch: u64,
     req: &ParallelQueryReq,
 ) -> BqResult<(QueryResult, bool)> {
-    let base = state.engine.read().fork_isolated();
-    let mut fork = base.fork_isolated();
-    let qr = match run_sql_and_dest(state, &mut fork, req) {
-        Ok(qr) => qr,
-        Err(err) => {
-            drop(fork);
-            drop(base);
-            state.engine.write().storage_mut().gc_orphaned_chunks();
-            return Err(err);
-        }
-    };
-
-    let _w = state.write_lock.lock();
-    if state.reset_epoch() != start_epoch {
-        drop(fork);
-        drop(base);
-        state.engine.write().storage_mut().gc_orphaned_chunks();
-        return Err(BqError::internal("Server was reset during job execution"));
-    }
-    let merge_status = {
-        let mut eng = state.engine.write();
-        eng.try_merge_fork(&base, &fork)
-    };
-    drop(fork);
-    drop(base);
-    match merge_status {
-        ForkMergeStatus::Unchanged => Ok((qr, false)),
-        ForkMergeStatus::Merged => {
-            state.engine.write().storage_mut().gc_orphaned_chunks();
-            Ok((qr, true))
-        }
-        ForkMergeStatus::Conflict => {
-            // Rare true write-write conflict on the exact same object: re-execute once serially
-            // while holding `state.write_lock` to preserve strict serializability.
+    for attempt in 0..MAX_OPTIMISTIC_ATTEMPTS {
+        if attempt > 0 {
             if let Some(ref parent) = req.script_parent {
                 state.clear_child_jobs(&parent.job_id);
             }
-            let mut retry_fork = state.engine.read().fork_isolated();
-            let retry_qr = run_sql_and_dest(state, &mut retry_fork, req)?;
+        }
+        let base = state.engine.read().fork_isolated();
+        let mut fork = base.fork_isolated();
+        let qr = match run_sql_and_dest(state, &mut fork, req) {
+            Ok(qr) => qr,
+            Err(err) => {
+                drop(fork);
+                drop(base);
+                state.engine.write().storage_mut().gc_orphaned_chunks();
+                return Err(err);
+            }
+        };
+
+        let _w = state.write_lock.lock();
+        if state.reset_epoch() != start_epoch {
+            drop(fork);
+            drop(base);
+            state.engine.write().storage_mut().gc_orphaned_chunks();
+            return Err(BqError::internal("Server was reset during job execution"));
+        }
+        let merge_status = {
             let mut eng = state.engine.write();
-            *eng = retry_fork;
+            let status = eng.try_merge_fork(&base, &fork);
+            if matches!(status, ForkMergeStatus::Merged) {
+                eng.storage_mut().gc_orphaned_chunks();
+            }
+            status
+        };
+        drop(fork);
+        drop(base);
+        match merge_status {
+            ForkMergeStatus::Unchanged => return Ok((qr, false)),
+            ForkMergeStatus::Merged => return Ok((qr, true)),
+            ForkMergeStatus::Conflict => {}
+        }
+    }
+
+    // All optimistic attempts conflicted on the same object: run one final isolated fork while
+    // holding `state.engine.write()` so no concurrent commit can land and be overwritten.
+    execute_mutating_serial_fallback(state, start_epoch, req)
+}
+
+fn execute_mutating_serial_fallback(
+    state: &ServerState,
+    start_epoch: u64,
+    req: &ParallelQueryReq,
+) -> BqResult<(QueryResult, bool)> {
+    let _w = state.write_lock.lock();
+    if state.reset_epoch() != start_epoch {
+        return Err(BqError::internal("Server was reset during job execution"));
+    }
+    if let Some(ref parent) = req.script_parent {
+        state.clear_child_jobs(&parent.job_id);
+    }
+    let mut eng = state.engine.write();
+    let mut final_fork = eng.fork_isolated();
+    match run_sql_and_dest(state, &mut final_fork, req) {
+        Ok(retry_qr) => {
+            *eng = final_fork;
             eng.storage_mut().gc_orphaned_chunks();
             drop(eng);
             Ok((retry_qr, true))
+        }
+        Err(err) => {
+            drop(final_fork);
+            eng.storage_mut().gc_orphaned_chunks();
+            drop(eng);
+            Err(err)
         }
     }
 }

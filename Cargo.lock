@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-core"
-version = "0.2.72"
+version = "0.2.73"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-server"
-version = "0.2.72"
+version = "0.2.73"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-test-support"
-version = "0.2.72"
+version = "0.2.73"
 dependencies = [
  "bq-lite-core",
 ]
