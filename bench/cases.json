@@ -100,6 +100,17 @@
     "iterations": 10
   },
   {
+    "name": "like_filter_50k",
+    "category": "expr",
+    "heavy": false,
+    "setup": [
+      "CREATE TABLE {{ds}}.t AS SELECT id, CONCAT('user_', CAST(id AS STRING), '@corp-', CAST(MOD(id, 50) AS STRING), '.example.com') AS email FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id"
+    ],
+    "query": "SELECT COUNT(*) AS cnt FROM {{ds}}.t WHERE email LIKE 'user_1%corp-2_.example.com'",
+    "warmup": 2,
+    "iterations": 10
+  },
+  {
     "name": "json_extract_25k",
     "category": "expr",
     "heavy": false,
@@ -178,6 +189,18 @@
     "iterations": 10
   },
   {
+    "name": "join_left_agg_50k",
+    "category": "join",
+    "heavy": false,
+    "setup": [
+      "CREATE TABLE {{ds}}.a AS SELECT id, MOD(id, 1000) AS k FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id",
+      "CREATE TABLE {{ds}}.b AS SELECT k, k * 3 AS v FROM UNNEST(GENERATE_ARRAY(0, 499)) AS k"
+    ],
+    "query": "SELECT MOD(a.k, 20) AS bucket, COUNT(*) AS rows_cnt, COUNT(b.v) AS matched, SUM(COALESCE(b.v, 0)) AS total FROM {{ds}}.a LEFT JOIN {{ds}}.b ON a.k = b.k GROUP BY bucket ORDER BY bucket",
+    "warmup": 2,
+    "iterations": 10
+  },
+  {
     "name": "subquery_in_50k",
     "category": "subquery",
     "heavy": false,
@@ -186,6 +209,41 @@
       "CREATE TABLE {{ds}}.b AS SELECT k FROM UNNEST(GENERATE_ARRAY(0, 199)) AS k"
     ],
     "query": "SELECT COUNT(*) AS cnt FROM {{ds}}.a WHERE k IN (SELECT k FROM {{ds}}.b)",
+    "warmup": 2,
+    "iterations": 10
+  },
+  {
+    "name": "subquery_exists_50k",
+    "category": "subquery",
+    "heavy": false,
+    "setup": [
+      "CREATE TABLE {{ds}}.a AS SELECT id, MOD(id, 1000) AS k FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id",
+      "CREATE TABLE {{ds}}.b AS SELECT k FROM UNNEST(GENERATE_ARRAY(0, 199)) AS k"
+    ],
+    "query": "SELECT COUNT(*) AS cnt FROM {{ds}}.a WHERE EXISTS (SELECT 1 FROM {{ds}}.b WHERE b.k = a.k)",
+    "warmup": 2,
+    "iterations": 10
+  },
+  {
+    "name": "cte_pipeline_50k",
+    "category": "cte",
+    "heavy": false,
+    "setup": [
+      "CREATE TABLE {{ds}}.t AS SELECT id, MOD(id, 200) AS grp, CAST(MOD(id * 13, 1000) AS FLOAT64) AS amt FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id"
+    ],
+    "query": "WITH filtered AS (SELECT grp, amt FROM {{ds}}.t WHERE amt >= 250), agg AS (SELECT grp, COUNT(*) AS cnt, SUM(amt) AS total FROM filtered GROUP BY grp) SELECT grp, cnt, total FROM agg WHERE total > 80000 ORDER BY total DESC LIMIT 20",
+    "warmup": 2,
+    "iterations": 10
+  },
+  {
+    "name": "set_except_50k",
+    "category": "set_op",
+    "heavy": false,
+    "setup": [
+      "CREATE TABLE {{ds}}.a AS SELECT id, MOD(id, 10000) AS k FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id",
+      "CREATE TABLE {{ds}}.b AS SELECT k FROM UNNEST(GENERATE_ARRAY(0, 4999)) AS k"
+    ],
+    "query": "SELECT COUNT(*) AS cnt FROM (SELECT k FROM {{ds}}.a EXCEPT DISTINCT SELECT k FROM {{ds}}.b)",
     "warmup": 2,
     "iterations": 10
   },
@@ -208,6 +266,28 @@
       "CREATE TABLE {{ds}}.t AS SELECT id, MOD(id, 100) AS k FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id"
     ],
     "query": "SELECT k, rn FROM (SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM {{ds}}.t) WHERE rn <= 3 ORDER BY k, rn LIMIT 500",
+    "warmup": 2,
+    "iterations": 10
+  },
+  {
+    "name": "window_running_sum_50k",
+    "category": "window",
+    "heavy": false,
+    "setup": [
+      "CREATE TABLE {{ds}}.t AS SELECT id, MOD(id, 100) AS k, MOD(id * 7, 100) AS v FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id"
+    ],
+    "query": "SELECT COUNT(*) AS cnt FROM (SELECT k, SUM(v) OVER (PARTITION BY k ORDER BY id) AS running_sum FROM {{ds}}.t) WHERE running_sum > 10000",
+    "warmup": 2,
+    "iterations": 10
+  },
+  {
+    "name": "dml_update_50k",
+    "category": "dml",
+    "heavy": false,
+    "setup": [
+      "CREATE TABLE {{ds}}.t AS SELECT id, MOD(id, 100) AS k, id AS v FROM UNNEST(GENERATE_ARRAY(1, 50000)) AS id"
+    ],
+    "query": "UPDATE {{ds}}.t SET v = v + 1 WHERE k = 7",
     "warmup": 2,
     "iterations": 10
   },

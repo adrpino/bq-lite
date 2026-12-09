@@ -193,42 +193,51 @@ bq --api http://127.0.0.1:9050 --project_id=local --use_gce_service_account=fals
 
 ## Benchmarks
 
-End-to-end BigQuery REST v2 (`POST /bigquery/v2/projects/{project}/queries`) median (`p50`) latency across 19 workloads (up to 100k rows), measured in identical `--platform linux/amd64` in-memory Docker containers (`bq-lite:0.2.32` vs `vantaboard/bigquery-emulator:latest` vs `goccy/bigquery-emulator:0.8.1`).
+End-to-end BigQuery REST v2 (`POST /bigquery/v2/projects/{project}/queries`) median (`p50`) latency across 26 workloads (up to 100k rows), measured in identical `--platform linux/amd64` in-memory Docker containers (`bq-lite:0.2.79` vs `vantaboard/bigquery-emulator:latest` vs `goccy/bigquery-emulator:0.8.1`).
 
-**Highlights:** `1.1x–59x` faster than `vantaboard` and `4x–58x` faster than `goccy` across all 19 workloads:
+**Highlights:** Faster than `vantaboard` on 24/25 completed workloads (`1.1x–221.9x`, plus `vantaboard` timed out on `subquery_exists_50k` and was 1.47 ms ahead on `join_left_agg_50k`) and `9.4x–1,286x` faster than `goccy` across all 25 completed workloads:
 
 | Case | Rows | bq-lite p50 | vantaboard p50 | goccy p50 | vs vantaboard | vs goccy |
 |---|---:|---:|---:|---:|---:|---:|
-| `select_literal` | 1 | 0.33 ms | 12.73 ms | 9.31 ms | **38.7x faster** | **28.3x faster** |
-| `scan_100k` | 1 | 7.20 ms | 32.75 ms | 255.15 ms | **4.6x faster** | **35.5x faster** |
-| `json_extract_25k` | 1 | 13.19 ms | 779.52 ms | 216.83 ms | **59.1x faster** | **16.4x faster** |
-| `agg_group_by_100k` | 100 | 19.51 ms | 43.54 ms | 444.63 ms | **2.2x faster** | **22.8x faster** |
-| `window_row_number_50k` | 300 | 24.02 ms | 57.40 ms | 255.59 ms | **2.4x faster** | **10.6x faster** |
+| `select_literal` | 1 | 0.38 ms | 15.34 ms | 10.45 ms | **40.8x faster** | **27.8x faster** |
+| `scan_100k` | 1 | 4.82 ms | 38.94 ms | 283.49 ms | **8.1x faster** | **58.8x faster** |
+| `like_filter_50k` | 1 | 3.51 ms | 779.59 ms | 385.48 ms | **221.9x faster** | **109.7x faster** |
+| `json_extract_25k` | 1 | 8.75 ms | 793.49 ms | 248.46 ms | **90.7x faster** | **28.4x faster** |
+| `dml_update_50k` | 0 | 12.65 ms | 946.91 ms | 161.01 ms | **74.9x faster** | **12.7x faster** |
+| `order_by_100k` | 1000 | 12.97 ms | 131.78 ms | 150.19 ms | **10.2x faster** | **11.6x faster** |
+| `window_running_sum_50k` | 1 | 31.54 ms | 46.02 ms | 418.08 ms | **1.5x faster** | **13.3x faster** |
 
 <details>
-<summary>Full 19-workload benchmark table</summary>
+<summary>Full 26-workload benchmark table</summary>
 
 | Case | Category | Rows | bq-lite p50 | vantaboard p50 | goccy p50 | vs vantaboard | vs goccy |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `select_literal` | overhead | 1 | 0.33 ms | 12.73 ms | 9.31 ms | **38.7x faster** | **28.3x faster** |
-| `create_view_100k` | ddl | 0 | 0.39 ms | 11.67 ms | 22.87 ms | **29.9x faster** | **58.6x faster** |
-| `view_agg_100k` | ddl | 100 | 18.12 ms | 43.23 ms | 419.43 ms | **2.4x faster** | **23.1x faster** |
-| `ctas_agg_100k` | ddl | 0 | 17.70 ms | 39.06 ms | 435.37 ms | **2.2x faster** | **24.6x faster** |
-| `scan_100k` | scan | 1 | 7.20 ms | 32.75 ms | 255.15 ms | **4.6x faster** | **35.5x faster** |
-| `filter_100k` | scan | 10 | 5.46 ms | 34.23 ms | 265.89 ms | **6.3x faster** | **48.7x faster** |
-| `case_when_100k` | expr | 5 | 27.37 ms | 34.69 ms | 520.55 ms | **1.3x faster** | **19.0x faster** |
-| `string_funcs_50k` | expr | 1 | 30.83 ms | 35.41 ms | 302.47 ms | **1.1x faster** | **9.8x faster** |
-| `regex_50k` | expr | 1 | 16.14 ms | 37.72 ms | 293.39 ms | **2.3x faster** | **18.2x faster** |
-| `json_extract_25k` | expr | 1 | 13.19 ms | 779.52 ms | 216.83 ms | **59.1x faster** | **16.4x faster** |
-| `date_funcs_50k` | expr | 12 | 8.39 ms | 440.37 ms | 205.53 ms | **52.5x faster** | **24.5x faster** |
-| `unnest_array_50k` | array | 1 | 44.43 ms | 145.94 ms | 505.50 ms | **3.3x faster** | **11.4x faster** |
-| `agg_group_by_100k` | agg | 100 | 19.51 ms | 43.54 ms | 444.63 ms | **2.2x faster** | **22.8x faster** |
-| `multi_agg_100k` | agg | 50 | 33.55 ms | 44.21 ms | 933.50 ms | **1.3x faster** | **27.8x faster** |
-| `distinct_count_100k` | agg | 1 | 13.72 ms | 33.48 ms | 327.97 ms | **2.4x faster** | **23.9x faster** |
-| `join_hash_100k` | join | 1 | 30.45 ms | 36.10 ms | ERR | **1.2x faster** | — |
-| `subquery_in_50k` | subquery | 1 | 4.57 ms | 33.75 ms | 74.98 ms | **7.4x faster** | **16.4x faster** |
-| `order_by_100k` | sort | 1000 | 23.90 ms | 93.41 ms | 96.03 ms | **3.9x faster** | **4.0x faster** |
-| `window_row_number_50k` | window | 300 | 24.02 ms | 57.40 ms | 255.59 ms | **2.4x faster** | **10.6x faster** |
+| `select_literal` | overhead | 1 | 0.38 ms | 15.34 ms | 10.45 ms | **40.8x faster** | **27.8x faster** |
+| `create_view_100k` | ddl | 0 | 0.51 ms | 14.35 ms | 27.16 ms | **28.2x faster** | **53.5x faster** |
+| `view_agg_100k` | ddl | 100 | 16.24 ms | 52.89 ms | 392.19 ms | **3.3x faster** | **24.1x faster** |
+| `ctas_agg_100k` | ddl | 0 | 16.00 ms | 43.49 ms | 412.03 ms | **2.7x faster** | **25.7x faster** |
+| `scan_100k` | scan | 1 | 4.82 ms | 38.94 ms | 283.49 ms | **8.1x faster** | **58.8x faster** |
+| `filter_100k` | scan | 10 | 12.80 ms | 39.56 ms | 228.00 ms | **3.1x faster** | **17.8x faster** |
+| `case_when_100k` | expr | 5 | 37.33 ms | 39.44 ms | 467.13 ms | **1.1x faster** | **12.5x faster** |
+| `string_funcs_50k` | expr | 1 | 30.02 ms | 39.06 ms | 282.39 ms | **1.3x faster** | **9.4x faster** |
+| `regex_50k` | expr | 1 | 16.11 ms | 41.55 ms | 328.71 ms | **2.6x faster** | **20.4x faster** |
+| `like_filter_50k` | expr | 1 | 3.51 ms | 779.59 ms | 385.48 ms | **221.9x faster** | **109.7x faster** |
+| `json_extract_25k` | expr | 1 | 8.75 ms | 793.49 ms | 248.46 ms | **90.7x faster** | **28.4x faster** |
+| `date_funcs_50k` | expr | 12 | 10.31 ms | 463.02 ms | 234.61 ms | **44.9x faster** | **22.7x faster** |
+| `unnest_array_50k` | array | 1 | 24.38 ms | 151.00 ms | 557.16 ms | **6.2x faster** | **22.9x faster** |
+| `agg_group_by_100k` | agg | 100 | 26.38 ms | 47.07 ms | 482.01 ms | **1.8x faster** | **18.3x faster** |
+| `multi_agg_100k` | agg | 50 | 44.78 ms | 48.37 ms | 1009.85 ms | **1.1x faster** | **22.5x faster** |
+| `distinct_count_100k` | agg | 1 | 16.73 ms | 37.46 ms | 301.03 ms | **2.2x faster** | **18.0x faster** |
+| `join_hash_100k` | join | 1 | 26.80 ms | 39.23 ms | ERR | **1.5x faster** | — |
+| `join_left_agg_50k` | join | 20 | 43.30 ms | 41.83 ms | 18052.96 ms | 1.0x slower | **417.0x faster** |
+| `subquery_in_50k` | subquery | 1 | 5.03 ms | 37.41 ms | 85.80 ms | **7.4x faster** | **17.0x faster** |
+| `subquery_exists_50k` | subquery | 1 | 5.28 ms | ERR | 6797.16 ms | — | **1286.3x faster** |
+| `cte_pipeline_50k` | cte | 20 | 18.04 ms | 42.30 ms | 280.91 ms | **2.3x faster** | **15.6x faster** |
+| `set_except_50k` | set_op | 1 | 10.78 ms | 45.52 ms | 157.62 ms | **4.2x faster** | **14.6x faster** |
+| `order_by_100k` | sort | 1000 | 12.97 ms | 131.78 ms | 150.19 ms | **10.2x faster** | **11.6x faster** |
+| `window_row_number_50k` | window | 300 | 25.37 ms | 77.28 ms | 315.88 ms | **3.0x faster** | **12.5x faster** |
+| `window_running_sum_50k` | window | 1 | 31.54 ms | 46.02 ms | 418.08 ms | **1.5x faster** | **13.3x faster** |
+| `dml_update_50k` | dml | 0 | 12.65 ms | 946.91 ms | 161.01 ms | **74.9x faster** | **12.7x faster** |
 
 </details>
 
