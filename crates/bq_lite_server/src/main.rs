@@ -78,6 +78,10 @@ struct Cli {
     /// Decoded chunk LRU cache budget in MiB for compressed RAM and redb disk storage (env: `BQ_LITE_CHUNK_CACHE_MB`, default: 64)
     #[arg(long, global = true)]
     chunk_cache_mb: Option<usize>,
+
+    /// Maximum media upload body size in MiB for multipart and resumable load jobs (env: `BQ_LITE_MAX_UPLOAD_MB`, default: 512)
+    #[arg(long, global = true)]
+    max_upload_mb: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -110,33 +114,17 @@ struct ResolvedConfig {
     allow_local_files: bool,
     cors_origin: Option<String>,
     chunk_cache_bytes: usize,
+    max_upload_bytes: usize,
+}
+
+fn env_parse<T: std::str::FromStr>(cli_val: Option<T>, key: &str) -> Option<T> {
+    cli_val.or_else(|| std::env::var(key).ok().and_then(|s| s.parse().ok()))
 }
 
 fn resolve_config(cli: &Cli) -> ResolvedConfig {
-    let host = cli
-        .host
-        .or_else(|| {
-            std::env::var("BQ_LITE_HOST")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
-    let port = cli
-        .port
-        .or_else(|| {
-            std::env::var("BQ_LITE_PORT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(9050);
-    let grpc_port = cli
-        .grpc_port
-        .or_else(|| {
-            std::env::var("BQ_LITE_GRPC_PORT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(9060);
+    let host = env_parse(cli.host, "BQ_LITE_HOST").unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+    let port = env_parse(cli.port, "BQ_LITE_PORT").unwrap_or(9050);
+    let grpc_port = env_parse(cli.grpc_port, "BQ_LITE_GRPC_PORT").unwrap_or(9060);
     let project = cli
         .project
         .clone()
@@ -149,16 +137,8 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
             .clone()
             .or_else(|| std::env::var("BQ_LITE_DATA_DIR").ok().map(PathBuf::from))
     };
-    let max_jobs = cli.max_jobs.or_else(|| {
-        std::env::var("BQ_LITE_MAX_JOBS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-    });
-    let max_result_bytes = cli.max_result_bytes.or_else(|| {
-        std::env::var("BQ_LITE_MAX_RESULT_BYTES")
-            .ok()
-            .and_then(|s| s.parse().ok())
-    });
+    let max_jobs = env_parse(cli.max_jobs, "BQ_LITE_MAX_JOBS");
+    let max_result_bytes = env_parse(cli.max_result_bytes, "BQ_LITE_MAX_RESULT_BYTES");
     let allow_local_files = cli.allow_local_files
         || std::env::var("BQ_LITE_ALLOW_LOCAL_FILES")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -167,15 +147,12 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
         .clone()
         .or_else(|| std::env::var("BQ_LITE_CORS_ORIGIN").ok())
         .filter(|s| !s.trim().is_empty());
-    let chunk_cache_mb = cli
-        .chunk_cache_mb
-        .or_else(|| {
-            std::env::var("BQ_LITE_CHUNK_CACHE_MB")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(64);
-    let chunk_cache_bytes = chunk_cache_mb.saturating_mul(1024 * 1024);
+    let chunk_cache_bytes = env_parse(cli.chunk_cache_mb, "BQ_LITE_CHUNK_CACHE_MB")
+        .unwrap_or(64)
+        .saturating_mul(1024 * 1024);
+    let max_upload_bytes = env_parse(cli.max_upload_mb, "BQ_LITE_MAX_UPLOAD_MB")
+        .unwrap_or(512)
+        .saturating_mul(1024 * 1024);
     ResolvedConfig {
         host,
         port,
@@ -187,6 +164,7 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
         allow_local_files,
         cors_origin,
         chunk_cache_bytes,
+        max_upload_bytes,
     }
 }
 
@@ -233,6 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state = state.with_max_retained_result_bytes(max_bytes);
     }
     state = state
+        .with_max_upload_bytes(cfg.max_upload_bytes)
         .with_allow_local_file_uris(cfg.allow_local_files)
         .with_cors_origin(cfg.cors_origin);
     if let Some(ref seed_path) = cli.seed {

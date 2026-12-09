@@ -1,4 +1,5 @@
 mod jobs;
+mod uploads;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use jobs::{
     strip_duplicate_config_query,
 };
 pub use jobs::{ExtractJobStats, JobScriptMeta, JobStackFrame};
+pub use uploads::{ResumableUploadSession, DEFAULT_MAX_UPLOAD_BYTES};
 
 pub const MAX_RETAINED_JOBS: usize = 500;
 pub const DEFAULT_MAX_RETAINED_RESULT_BYTES: usize = 32 * 1024 * 1024;
@@ -105,7 +107,7 @@ pub struct ServerState {
     pending_evicted_job_seqs: Arc<Mutex<Vec<u64>>>,
     pub insert_dedup: Arc<RwLock<BTreeSet<(String, String)>>>,
     pub dedup_order: Arc<RwLock<VecDeque<(String, String)>>>,
-    pub resumable_uploads: Arc<RwLock<BTreeMap<String, serde_json::Value>>>,
+    pub resumable_uploads: Arc<RwLock<BTreeMap<String, ResumableUploadSession>>>,
     pub upload_order: Arc<RwLock<VecDeque<String>>>,
     pub read_sessions: Arc<RwLock<BTreeMap<String, ReadSessionRecord>>>,
     pub read_session_order: Arc<RwLock<VecDeque<String>>>,
@@ -115,6 +117,7 @@ pub struct ServerState {
     persist_handle: Option<Arc<Mutex<PersistHandle>>>,
     pub max_retained_jobs: usize,
     pub max_retained_result_bytes: usize,
+    pub max_upload_bytes: usize,
     pub allow_local_file_uris: bool,
     pub cors_origin: Option<String>,
 }
@@ -230,6 +233,7 @@ impl ServerState {
             persist_handle: persist_handle.map(|h| Arc::new(Mutex::new(h))),
             max_retained_jobs: MAX_RETAINED_JOBS,
             max_retained_result_bytes: DEFAULT_MAX_RETAINED_RESULT_BYTES,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             allow_local_file_uris: false,
             cors_origin: None,
         }
@@ -244,6 +248,12 @@ impl ServerState {
     #[must_use]
     pub const fn with_max_retained_result_bytes(mut self, max_bytes: usize) -> Self {
         self.max_retained_result_bytes = max_bytes;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_upload_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_upload_bytes = max_bytes;
         self
     }
 
@@ -470,7 +480,7 @@ impl ServerState {
             &self.resumable_uploads,
             &self.upload_order,
             upload_id,
-            meta,
+            ResumableUploadSession::new(meta),
             MAX_EPHEMERAL_ENTRIES,
         );
     }
