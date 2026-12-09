@@ -21,11 +21,40 @@ pub(in crate::executor) struct SubqueryCache {
     pub(super) entries: HashMap<usize, CachedSubquery>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum OuterSchemaKey {
+    Single(Arc<RowSchema>),
+    Joined(Arc<RowSchema>, Arc<RowSchema>),
+}
+
+impl OuterSchemaKey {
+    fn from_row(row: RowRef<'_>) -> Self {
+        match row {
+            RowRef::Single(r) => Self::Single(Arc::clone(&r.schema)),
+            RowRef::Borrowed { schema, .. } => Self::Single(Arc::clone(schema)),
+            RowRef::Joined { left, right } => {
+                Self::Joined(Arc::clone(&left.schema), Arc::clone(&right.schema))
+            }
+        }
+    }
+
+    fn matches(&self, row: RowRef<'_>) -> bool {
+        match (self, row) {
+            (Self::Single(s), RowRef::Single(r)) => Arc::ptr_eq(s, &r.schema),
+            (Self::Single(s), RowRef::Borrowed { schema, .. }) => Arc::ptr_eq(s, schema),
+            (Self::Joined(l, r), RowRef::Joined { left, right }) => {
+                Arc::ptr_eq(l, &left.schema) && Arc::ptr_eq(r, &right.schema)
+            }
+            (Self::Single(_), RowRef::Joined { .. })
+            | (Self::Joined(_, _), RowRef::Single(_) | RowRef::Borrowed { .. }) => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum CachedSubquery {
     Uncacheable,
     In {
-        outer_schema: Arc<RowSchema>,
         col_count: usize,
         index: InLookupIndex,
     },
@@ -34,19 +63,16 @@ pub(super) enum CachedSubquery {
         index: InLookupIndex,
     },
     Exists {
-        outer_schema: Arc<RowSchema>,
         value: bool,
     },
     ExistsCorrelated {
-        outer_schema: Arc<RowSchema>,
+        outer_schema: OuterSchemaKey,
         plan: CorrelatedExistsPlan,
     },
     Scalar {
-        outer_schema: Arc<RowSchema>,
         value: BqValue,
     },
     Array {
-        outer_schema: Arc<RowSchema>,
         value: BqValue,
     },
 }
@@ -113,14 +139,7 @@ pub(super) fn eval_in_subquery(
     let mut is_uncacheable = false;
     if let Ok(cache) = ctx.subquery_cache.try_borrow() {
         match cache.entries.get(&key) {
-            Some(CachedSubquery::In {
-                outer_schema,
-                col_count,
-                index,
-            }) if row
-                .schema_arc()
-                .is_some_and(|s| Arc::ptr_eq(outer_schema, s)) =>
-            {
+            Some(CachedSubquery::In { col_count, index }) => {
                 validate_in_col_count(lhs, *col_count)?;
                 return probe_in_index(lhs, negated, index);
             }
@@ -149,14 +168,9 @@ pub(super) fn eval_in_subquery(
         let result = validate_in_col_count(lhs, col_count)
             .and_then(|()| probe_in_index(lhs, negated, &index));
         if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
-            cache.entries.insert(
-                key,
-                CachedSubquery::In {
-                    outer_schema: Arc::clone(&row_ref.schema),
-                    col_count,
-                    index,
-                },
-            );
+            cache
+                .entries
+                .insert(key, CachedSubquery::In { col_count, index });
         }
         return result;
     }
@@ -178,19 +192,11 @@ pub(super) fn eval_exists_subquery(
     let mut is_uncacheable = false;
     if let Ok(cache) = ctx.subquery_cache.try_borrow() {
         match cache.entries.get(&key) {
-            Some(CachedSubquery::Exists {
-                outer_schema,
-                value,
-            }) if row
-                .schema_arc()
-                .is_some_and(|s| Arc::ptr_eq(outer_schema, s)) =>
-            {
+            Some(CachedSubquery::Exists { value }) => {
                 return Ok(BqValue::Bool(*value));
             }
             Some(CachedSubquery::ExistsCorrelated { outer_schema, plan })
-                if row
-                    .schema_arc()
-                    .is_some_and(|s| Arc::ptr_eq(outer_schema, s)) =>
+                if outer_schema.matches(row) =>
             {
                 return Ok(BqValue::Bool(plan.probe(row, ctx)?));
             }
@@ -210,7 +216,7 @@ pub(super) fn eval_exists_subquery(
             cache.entries.insert(
                 key,
                 CachedSubquery::ExistsCorrelated {
-                    outer_schema: Arc::clone(&row_ref.schema),
+                    outer_schema: OuterSchemaKey::from_row(row),
                     plan,
                 },
             );
@@ -223,10 +229,7 @@ pub(super) fn eval_exists_subquery(
         cache.entries.insert(
             key,
             if cacheable {
-                CachedSubquery::Exists {
-                    outer_schema: Arc::clone(&row_ref.schema),
-                    value: exists,
-                }
+                CachedSubquery::Exists { value: exists }
             } else {
                 CachedSubquery::Uncacheable
             },
@@ -237,37 +240,33 @@ pub(super) fn eval_exists_subquery(
 
 pub(super) fn eval_scalar_subquery_cached(
     q: &Query,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let key = query_key(q);
     let mut is_uncacheable = false;
     if let Ok(cache) = ctx.subquery_cache.try_borrow() {
         match cache.entries.get(&key) {
-            Some(CachedSubquery::Scalar {
-                outer_schema,
-                value,
-            }) if Arc::ptr_eq(outer_schema, &row.schema) => {
+            Some(CachedSubquery::Scalar { value }) => {
                 return Ok(value.clone());
             }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
         }
     }
+    let owned_row = row.as_eval_row();
+    let row_ref = owned_row.as_ref();
     if is_uncacheable {
-        let res = execute_query(q, &ctx.with_outer(row))?;
+        let res = execute_query(q, &ctx.with_outer(row_ref))?;
         return extract_scalar_result(res);
     }
-    let (res, cacheable) = execute_tracked(q, row, ctx)?;
+    let (res, cacheable) = execute_tracked(q, row_ref, ctx)?;
     let val = extract_scalar_result(res)?;
     if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
         cache.entries.insert(
             key,
             if cacheable {
-                CachedSubquery::Scalar {
-                    outer_schema: Arc::clone(&row.schema),
-                    value: val.clone(),
-                }
+                CachedSubquery::Scalar { value: val.clone() }
             } else {
                 CachedSubquery::Uncacheable
             },
@@ -278,37 +277,33 @@ pub(super) fn eval_scalar_subquery_cached(
 
 pub(super) fn eval_array_subquery_cached(
     q: &Query,
-    row: &EvalRow,
+    row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let key = query_key(q);
     let mut is_uncacheable = false;
     if let Ok(cache) = ctx.subquery_cache.try_borrow() {
         match cache.entries.get(&key) {
-            Some(CachedSubquery::Array {
-                outer_schema,
-                value,
-            }) if Arc::ptr_eq(outer_schema, &row.schema) => {
+            Some(CachedSubquery::Array { value }) => {
                 return Ok(value.clone());
             }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
         }
     }
+    let owned_row = row.as_eval_row();
+    let row_ref = owned_row.as_ref();
     if is_uncacheable {
-        let res = execute_query(q, &ctx.with_outer(row))?;
+        let res = execute_query(q, &ctx.with_outer(row_ref))?;
         return extract_array_result(res);
     }
-    let (res, cacheable) = execute_tracked(q, row, ctx)?;
+    let (res, cacheable) = execute_tracked(q, row_ref, ctx)?;
     let val = extract_array_result(res)?;
     if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
         cache.entries.insert(
             key,
             if cacheable {
-                CachedSubquery::Array {
-                    outer_schema: Arc::clone(&row.schema),
-                    value: val.clone(),
-                }
+                CachedSubquery::Array { value: val.clone() }
             } else {
                 CachedSubquery::Uncacheable
             },

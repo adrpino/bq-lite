@@ -146,8 +146,8 @@ pub(super) fn eval_expr_ref(
             time_zone,
         } => eval_extract(&part.value, expr, time_zone.as_deref(), row, ctx),
         Expr::Exists(q) => eval_exists_subquery(q, row, ctx),
-        Expr::Subquery(q) => eval_scalar_subquery_cached(q, row.as_eval_row().as_ref(), ctx),
-        Expr::ArraySubquery(q) => eval_array_subquery_cached(q, row.as_eval_row().as_ref(), ctx),
+        Expr::Subquery(q) => eval_scalar_subquery_cached(q, row, ctx),
+        Expr::ArraySubquery(q) => eval_array_subquery_cached(q, row, ctx),
         Expr::Interval {
             value,
             unit,
