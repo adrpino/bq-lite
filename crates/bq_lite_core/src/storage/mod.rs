@@ -301,6 +301,31 @@ impl StorageEngine {
     }
 
     #[must_use]
+    pub fn read_row_range(&self, tref: &TableRef, start: usize, limit: usize) -> (usize, Vec<Row>) {
+        self.tables
+            .get(&tref.storage_key())
+            .map_or((0, Vec::new()), |s| {
+                s.current.read_row_range(self.store.as_ref(), start, limit)
+            })
+    }
+
+    #[must_use]
+    pub fn read_row_range_for_date(
+        &self,
+        tref: &TableRef,
+        date: chrono::NaiveDate,
+        start: usize,
+        limit: usize,
+    ) -> (usize, Vec<Row>) {
+        self.tables
+            .get(&tref.storage_key())
+            .map_or((0, Vec::new()), |s| {
+                s.current
+                    .read_row_range_for_date(self.store.as_ref(), date, start, limit)
+            })
+    }
+
+    #[must_use]
     pub fn scan_chunks(&self, tref: &TableRef) -> (usize, TableChunkIter<'_>) {
         self.tables
             .get(&tref.storage_key())

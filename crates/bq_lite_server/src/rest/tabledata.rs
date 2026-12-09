@@ -42,7 +42,14 @@ pub(super) async fn list_tabledata(
         };
     }
     let tref = TableRef::new(&project_id, &dataset_id, base_table);
-    let (cols, all_rows) = {
+    let requested_start = pag
+        .page_token
+        .as_deref()
+        .and_then(|t| t.parse::<usize>().ok())
+        .or(pag.start_index)
+        .unwrap_or(0);
+    let max_res = pag.max_results.unwrap_or(10_000);
+    let (cols, total, page_rows) = {
         let eng = state.engine.read();
         let canonical = eng.catalog().canonical_table_ref(&tref);
         let meta = match eng.catalog().get_table(&canonical) {
@@ -54,21 +61,26 @@ pub(super) async fn list_tabledata(
             .iter()
             .map(|c| QueryColumn::new(&c.name, c.ty.clone()))
             .collect();
-        let rows = part_ts.map_or_else(
-            || eng.storage().read_rows(&canonical),
-            |pts| {
+        let (total, rows) = part_ts.map_or_else(
+            || {
                 eng.storage()
-                    .read_rows_with_times(&canonical, meta.created_at)
-                    .into_iter()
-                    .filter(|(_, ts)| ts.date_naive() == pts.date_naive())
-                    .map(|(r, _)| r)
-                    .collect()
+                    .read_row_range(&canonical, requested_start, max_res)
+            },
+            |pts| {
+                eng.storage().read_row_range_for_date(
+                    &canonical,
+                    pts.date_naive(),
+                    requested_start,
+                    max_res,
+                )
             },
         );
         drop(eng);
-        (cols, rows)
+        (cols, total, rows)
     };
-    paginate_tabledata(&cols, &all_rows, &pag)
+    let start = requested_start.min(total);
+    let end = start.saturating_add(page_rows.len()).min(total);
+    build_tabledata_response(&cols, total, end, &page_rows, &pag)
 }
 
 fn paginate_tabledata(
@@ -86,11 +98,26 @@ fn paginate_tabledata(
         .min(total);
     let max_res = pag.max_results.unwrap_or(10_000);
     let end = start.saturating_add(max_res).min(total);
+    build_tabledata_response(
+        cols,
+        total,
+        end,
+        all_rows.get(start..end).unwrap_or(&[]),
+        pag,
+    )
+}
+
+fn build_tabledata_response(
+    cols: &[QueryColumn],
+    total: usize,
+    end: usize,
+    page_slice: &[Vec<BqValue>],
+    pag: &PaginationParams,
+) -> Response {
     let fmt_opts = WireFormatOptions {
         use_int64_timestamp: pag.use_int64_timestamp.unwrap_or(false),
     };
-    let page_rows =
-        encode_rows_with_options(cols, all_rows.get(start..end).unwrap_or(&[]), fmt_opts);
+    let page_rows = encode_rows_with_options(cols, page_slice, fmt_opts);
     let mut out = json!({
         "kind": "bigquery#tableDataList",
         "totalRows": total.to_string(),
