@@ -322,6 +322,43 @@ impl QueryProgress {
         });
         inner.last_sample_elapsed_ms = elapsed_ms;
     }
+
+    /// Marks active and pending stages as `CANCELLED` and appends the terminal timeline sample.
+    pub fn cancel(&self, ended_at_ms: i64) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let elapsed_ms =
+            u64::try_from(ended_at_ms.saturating_sub(self.started_at_ms).max(0)).unwrap_or(0);
+        let scanned = self.rows_scanned.load(Ordering::Relaxed);
+        let active = self.active_stage.load(Ordering::Relaxed);
+        let stage_count = inner.stages.len().max(1);
+        let per_stage_slot = elapsed_ms / u64::try_from(stage_count).unwrap_or(1);
+
+        for (idx, st) in inner.stages.iter_mut().enumerate() {
+            if idx >= active {
+                st.status = PlanStageStatus::Cancelled;
+                st.end_ms = Some(ended_at_ms);
+                if idx == active {
+                    st.slot_ms = st.slot_ms.max(per_stage_slot);
+                }
+            }
+        }
+        let total_units = u64::try_from(stage_count)
+            .unwrap_or(1)
+            .saturating_add(scanned / 100_000);
+        let done = u64::try_from(active).unwrap_or(0);
+        inner.timeline.push(TimelineSample {
+            elapsed_ms,
+            total_slot_ms: elapsed_ms,
+            pending_units: total_units.saturating_sub(done),
+            completed_units: done,
+            active_units: 0,
+            estimated_runnable_units: 0,
+        });
+        inner.last_sample_elapsed_ms = elapsed_ms;
+    }
 }
 
 #[cfg(test)]

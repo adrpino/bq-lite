@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bq_lite_core::ast::{CreateTableKind, CreateTableStmt, Statement};
@@ -67,6 +68,15 @@ pub(super) struct ParallelQueryReq {
     pub dest: Option<(String, JsonValue)>,
     pub script_parent: Option<ScriptParentCtx>,
     pub progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+fn cancelled_error() -> BqError {
+    *BqError::stopped("Job execution was cancelled: User requested cancellation")
 }
 
 pub(super) async fn execute_query_parallel(
@@ -85,6 +95,7 @@ pub(super) async fn execute_query_parallel(
                     req.pos,
                     req.dest,
                     req.progress,
+                    req.cancel,
                 )
                 .await;
             }
@@ -101,6 +112,7 @@ pub(super) async fn execute_query_parallel(
                     req.named,
                     req.pos,
                     req.progress,
+                    req.cancel,
                 )
                 .await;
             }
@@ -160,6 +172,12 @@ fn execute_mutating_optimistic(
             state.engine.write().storage_mut().gc_orphaned_chunks();
             return Err(BqError::internal("Server was reset during job execution"));
         }
+        if is_cancelled(req.cancel.as_ref()) {
+            drop(fork);
+            drop(base);
+            state.engine.write().storage_mut().gc_orphaned_chunks();
+            return Err(Box::new(cancelled_error()));
+        }
         let merge_status = {
             let mut eng = state.engine.write();
             let status = eng.try_merge_fork(&base, &fork);
@@ -191,6 +209,9 @@ fn execute_mutating_serial_fallback(
     if state.reset_epoch() != start_epoch {
         return Err(BqError::internal("Server was reset during job execution"));
     }
+    if is_cancelled(req.cancel.as_ref()) {
+        return Err(Box::new(cancelled_error()));
+    }
     if let Some(ref parent) = req.script_parent {
         state.clear_child_jobs(&parent.job_id);
     }
@@ -198,6 +219,12 @@ fn execute_mutating_serial_fallback(
     let mut final_fork = eng.fork_isolated();
     match run_sql_and_dest(state, &mut final_fork, req) {
         Ok(retry_qr) => {
+            if is_cancelled(req.cancel.as_ref()) {
+                drop(final_fork);
+                eng.storage_mut().gc_orphaned_chunks();
+                drop(eng);
+                return Err(Box::new(cancelled_error()));
+            }
             *eng = final_fork;
             eng.storage_mut().gc_orphaned_chunks();
             drop(eng);
@@ -218,6 +245,7 @@ fn run_sql_and_dest(
     req: &ParallelQueryReq,
 ) -> BqResult<QueryResult> {
     fork.set_query_progress(req.progress.clone());
+    fork.set_cancel_flag(req.cancel.clone());
     let qr = run_sql_on_fork(
         fork,
         &req.sql,
@@ -227,6 +255,9 @@ fn run_sql_and_dest(
         req.script_parent.as_ref().map(|p| (state, p)),
     )?;
     if let Some((ref project_id, ref query_cfg)) = req.dest {
+        if is_cancelled(req.cancel.as_ref()) {
+            return Err(Box::new(cancelled_error()));
+        }
         apply_query_destination(fork, project_id, query_cfg, &qr)?;
     }
     Ok(qr)
@@ -234,7 +265,7 @@ fn run_sql_and_dest(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Lock-free query execution carries state, SQL, dataset, params, destination, and progress tracker"
+    reason = "Lock-free query execution carries state, SQL, dataset, params, destination, progress, and cancel flag"
 )]
 async fn execute_single_query_lock_free(
     state: &ServerState,
@@ -244,6 +275,7 @@ async fn execute_single_query_lock_free(
     pos: Vec<BqValue>,
     dest: Option<(String, JsonValue)>,
     progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> BqResult<(QueryResult, bool)> {
     let start_epoch = state.reset_epoch();
     let mut snapshot = state.engine.read().fork_isolated();
@@ -251,6 +283,7 @@ async fn execute_single_query_lock_free(
     let has_dest = dest.is_some();
     let qr = tokio::task::spawn_blocking(move || {
         snapshot.set_query_progress(progress);
+        snapshot.set_cancel_flag(cancel.clone());
         if default_ds.is_some() {
             snapshot.catalog_mut().set_default_dataset(default_ds);
         }
@@ -260,6 +293,9 @@ async fn execute_single_query_lock_free(
             let _w = state_clone.write_lock.lock();
             if state_clone.reset_epoch() != start_epoch {
                 return Err(BqError::internal("Server was reset during job execution"));
+            }
+            if is_cancelled(cancel.as_ref()) {
+                return Err(Box::new(cancelled_error()));
             }
             let mut eng = state_clone.engine.write();
             apply_query_destination(&mut eng, &project_id, &query_cfg, &qr)?;
@@ -271,6 +307,10 @@ async fn execute_single_query_lock_free(
     Ok((qr, has_dest))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Lock-free CTAS execution carries state, statement, dataset, params, progress, and cancel flag"
+)]
 async fn execute_ctas_lock_free(
     state: &ServerState,
     ct: CreateTableStmt,
@@ -278,12 +318,14 @@ async fn execute_ctas_lock_free(
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
     progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> BqResult<(QueryResult, bool)> {
     let start_epoch = state.reset_epoch();
     let mut snapshot = state.engine.read().fork_isolated();
     let state_clone = state.clone();
     let qr = tokio::task::spawn_blocking(move || {
         snapshot.set_query_progress(progress);
+        snapshot.set_cancel_flag(cancel.clone());
         if default_ds.is_some() {
             snapshot.catalog_mut().set_default_dataset(default_ds);
         }
@@ -309,6 +351,15 @@ async fn execute_ctas_lock_free(
                 .storage_mut()
                 .gc_orphaned_chunks();
             return Err(BqError::internal("Server was reset during job execution"));
+        }
+        if is_cancelled(cancel.as_ref()) {
+            drop(prepared);
+            state_clone
+                .engine
+                .write()
+                .storage_mut()
+                .gc_orphaned_chunks();
+            return Err(Box::new(cancelled_error()));
         }
         let mut eng = state_clone.engine.write();
         eng.commit_prepared_ctas(prepared)

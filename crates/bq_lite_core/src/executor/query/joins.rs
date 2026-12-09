@@ -118,6 +118,7 @@ pub(super) fn cross_product_filtered(
         .zip(right_rows.first())
         .map(|(l, r)| RowSchema::concat(&l.schema, &r.schema));
     for lrow in left_rows {
+        ctx.check_cancelled()?;
         for rrow in right_rows {
             if !where_preds.is_empty() {
                 let joined = RowRef::Joined {
@@ -170,6 +171,7 @@ fn nested_loop_join(
         .then(|| RowSchema::concat(&left_schema.schema, &right_schema.schema));
 
     for lrow in left_rows {
+        ctx.check_cancelled()?;
         let mut l_matched = false;
         if let JoinConstraint::On(ref expr) = join.constraint {
             for (r_idx, rrow) in right_rows.iter().enumerate() {
@@ -369,6 +371,7 @@ fn eval_correlated_unnest_join(
     let mut cached_null: Option<(Arc<RowSchema>, EvalRow)> = None;
     let is_outer = matches!(join.kind, JoinKind::Left | JoinKind::Full);
     for lrow in left_rows {
+        ctx.check_cancelled()?;
         let unnested = eval_table_factor(&join.relation, Some(lrow), ctx)?;
         let mut matched_any = false;
         for urow in unnested {

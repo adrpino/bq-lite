@@ -28,14 +28,6 @@ use hash_match::{DmlJoinMatcher, MultiMatchKind};
 use merge::exec_merge;
 use pk::{apply_pk_insert, verify_pk_uniqueness};
 
-pub(in crate::executor) fn execute_dml(
-    stmt: &Statement,
-    catalog: &Catalog,
-    storage: &mut StorageEngine,
-) -> BqResult<Option<QueryResult>> {
-    execute_dml_with_bindings(stmt, catalog, storage, ScriptBindings::default())
-}
-
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "Non-DML Statement variants fall through to None"
@@ -300,6 +292,7 @@ fn process_update_chunk(
 ) -> BqResult<Option<Vec<Vec<BqValue>>>> {
     let mut modified_rows: Option<Vec<Vec<BqValue>>> = None;
     for (idx, row) in chunk.rows.iter().enumerate() {
+        state.ctx.check_cancelled()?;
         let base_eval =
             EvalRow::from_schema(Arc::clone(&state.target_schema_row.schema), row.clone());
         let hit = if let Some(m) = state.matcher {
@@ -442,6 +435,7 @@ fn process_delete_chunk(
 ) -> BqResult<Option<Vec<Vec<BqValue>>>> {
     let mut kept_rows: Option<Vec<Vec<BqValue>>> = None;
     for (idx, row) in chunk.rows.iter().enumerate() {
+        state.ctx.check_cancelled()?;
         let eval_row =
             EvalRow::from_schema(Arc::clone(&state.target_schema_row.schema), row.clone());
         let match_del = match state.matcher {

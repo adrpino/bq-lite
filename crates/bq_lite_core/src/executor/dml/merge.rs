@@ -39,6 +39,7 @@ fn process_merge_chunk(
 ) -> BqResult<Option<Vec<Vec<BqValue>>>> {
     let mut modified_rows: Option<Vec<Vec<BqValue>>> = None;
     for (idx, trow) in chunk.rows.iter().enumerate() {
+        state.ctx.check_cancelled()?;
         let t_eval =
             EvalRow::from_schema(Arc::clone(&state.target_schema_row.schema), trow.clone());
         let outcome = if let Some((s_idx, combined)) =
@@ -127,6 +128,7 @@ pub(super) fn exec_merge(
 
         let mut inserted_rows = Vec::new();
         for (s_idx, srow) in source_rows.iter().enumerate() {
+            ctx.check_cancelled()?;
             if !source_matched.get(s_idx).copied().unwrap_or(false) {
                 apply_not_matched_by_target(
                     stmt,

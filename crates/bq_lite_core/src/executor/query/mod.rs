@@ -300,6 +300,7 @@ fn execute_select_full(
     if !remaining_where.is_empty() {
         let mut filtered = Vec::new();
         for row in rows {
+            ctx.check_cancelled()?;
             let mut keep = true;
             for pred in &remaining_where {
                 if !exec_util::expect_bool_predicate(&eval_expr(pred, &row, ctx)?, "WHERE")? {

@@ -13,7 +13,7 @@ use crate::types::BqValue;
 
 use super::context::{ExecContext, GovernanceConfig, ScriptBindings};
 use super::ddl::execute_ddl_with_bindings;
-use super::dml::execute_dml;
+use super::dml::execute_dml_with_bindings;
 use super::query::execute_query;
 use super::result::QueryResult;
 use super::script::{
@@ -87,6 +87,11 @@ impl Engine {
 
     pub fn set_query_progress(&mut self, progress: Option<Arc<super::query_plan::QueryProgress>>) {
         self.governance.progress = progress;
+    }
+
+    /// Sets or clears the cooperative cancellation flag checked during query/DML/script execution.
+    pub fn set_cancel_flag(&mut self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.governance.cancel = cancel;
     }
 
     pub fn set_masking_policy(
@@ -345,6 +350,7 @@ impl Engine {
             params: Some(named_params),
             positional: positional_params,
             allow_local_file_uris: self.governance.allow_local_file_uris,
+            cancel: self.governance.cancel.as_ref(),
         };
         super::ddl::prepare_ctas_table(stmt, &self.catalog, &self.storage, bindings)
     }
@@ -363,6 +369,7 @@ impl Engine {
             params: Some(named_params),
             positional: positional_params,
             allow_local_file_uris: self.governance.allow_local_file_uris,
+            cancel: self.governance.cancel.as_ref(),
         };
         super::ddl::prepare_export_data(stmt, &self.catalog, &self.storage, bindings)
     }
@@ -385,6 +392,7 @@ impl Engine {
         }
         let bindings = ScriptBindings {
             allow_local_file_uris: self.governance.allow_local_file_uris,
+            cancel: self.governance.cancel.as_ref(),
             ..ScriptBindings::default()
         };
         if let Some(res) =
@@ -392,7 +400,9 @@ impl Engine {
         {
             return Ok(res);
         }
-        if let Some(res) = execute_dml(&stmt, &self.catalog, &mut self.storage)? {
+        if let Some(res) =
+            execute_dml_with_bindings(&stmt, &self.catalog, &mut self.storage, bindings)?
+        {
             return Ok(res);
         }
         if let Statement::Set(ref set_stmt) = stmt {
