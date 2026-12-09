@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::BqResult;
@@ -130,6 +130,85 @@ impl TableSnapshot {
             out.extend(chunk.rows.iter().cloned());
         }
         out
+    }
+
+    #[must_use]
+    pub fn read_row_range(
+        &self,
+        store: &dyn ChunkStore,
+        start: usize,
+        limit: usize,
+    ) -> (usize, Vec<Row>) {
+        let total = self.total_rows;
+        if start >= total || limit == 0 {
+            return (total, Vec::new());
+        }
+        let end = start.saturating_add(limit).min(total);
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        let mut offset = 0_usize;
+        for handle in &self.chunks {
+            let chunk_end = offset.saturating_add(handle.row_count);
+            if chunk_end <= start {
+                offset = chunk_end;
+                continue;
+            }
+            if offset >= end {
+                break;
+            }
+            if let Ok(chunk) = store.get_chunk(handle.id) {
+                let local_start = start.saturating_sub(offset);
+                let local_end = end.saturating_sub(offset).min(chunk.rows.len());
+                if let Some(slice) = chunk.rows.get(local_start..local_end) {
+                    out.extend(slice.iter().cloned());
+                }
+            }
+            offset = chunk_end;
+        }
+        (total, out)
+    }
+
+    #[must_use]
+    pub fn read_row_range_for_date(
+        &self,
+        store: &dyn ChunkStore,
+        date: NaiveDate,
+        start: usize,
+        limit: usize,
+    ) -> (usize, Vec<Row>) {
+        let mut total = 0_usize;
+        for handle in &self.chunks {
+            if handle.ingested_at.date_naive() == date {
+                total = total.saturating_add(handle.row_count);
+            }
+        }
+        if start >= total || limit == 0 {
+            return (total, Vec::new());
+        }
+        let end = start.saturating_add(limit).min(total);
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        let mut offset = 0_usize;
+        for handle in &self.chunks {
+            if handle.ingested_at.date_naive() != date {
+                continue;
+            }
+            let chunk_end = offset.saturating_add(handle.row_count);
+            if chunk_end <= start {
+                offset = chunk_end;
+                continue;
+            }
+            if offset >= end {
+                break;
+            }
+            if let Ok(chunk) = store.get_chunk(handle.id) {
+                let local_start = start.saturating_sub(offset);
+                let local_end = end.saturating_sub(offset).min(chunk.rows.len());
+                if let Some(slice) = chunk.rows.get(local_start..local_end) {
+                    out.extend(slice.iter().cloned());
+                }
+            }
+            offset = chunk_end;
+        }
+        (total, out)
     }
 }
 
