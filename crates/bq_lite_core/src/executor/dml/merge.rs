@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use chrono::Utc;
+
 use crate::ast::{MergeAction, MergeConditionKind, MergeStmt, UpdateAssignment};
 use crate::catalog::TableMeta;
 use crate::error::{BqError, BqResult};
@@ -7,12 +9,77 @@ use crate::executor::context::{EvalRow, ExecContext, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
 use crate::executor::query::eval_table_factor_public;
 use crate::executor::result::QueryResult;
-use crate::storage::StorageEngine;
+use crate::storage::{RowChunk, StorageEngine};
 use crate::types::BqValue;
 
 use super::assign::{apply_assignment, schema_eval_row, AssignCtx};
+use super::cow::CowSnapshotBuilder;
 use super::finalize_new_row;
 use super::hash_match::{DmlJoinMatcher, MultiMatchKind};
+
+enum MergeRowOutcome {
+    Unchanged,
+    Updated(Vec<BqValue>),
+    Deleted,
+}
+
+struct MergeChunkState<'a> {
+    stmt: &'a MergeStmt,
+    meta: &'a TableMeta,
+    target_schema_row: &'a EvalRow,
+    matcher: &'a DmlJoinMatcher<'a>,
+    ctx: &'a ExecContext<'a>,
+}
+
+fn process_merge_chunk(
+    chunk: &RowChunk,
+    state: &MergeChunkState<'_>,
+    source_matched: &mut [bool],
+    affected: &mut u64,
+) -> BqResult<Option<Vec<Vec<BqValue>>>> {
+    let mut modified_rows: Option<Vec<Vec<BqValue>>> = None;
+    for (idx, trow) in chunk.rows.iter().enumerate() {
+        let t_eval =
+            EvalRow::from_schema(Arc::clone(&state.target_schema_row.schema), trow.clone());
+        let outcome = if let Some((s_idx, combined)) =
+            state
+                .matcher
+                .find_single_match(&t_eval, state.ctx, MultiMatchKind::Merge)?
+        {
+            if let Some(slot) = source_matched.get_mut(s_idx) {
+                *slot = true;
+            }
+            apply_matched_clauses(state.stmt, state.meta, &t_eval.values, &combined, state.ctx)?
+        } else {
+            apply_not_matched_by_source(state.stmt, state.meta, &t_eval.values, &t_eval, state.ctx)?
+        };
+        match outcome {
+            MergeRowOutcome::Unchanged => {
+                if let Some(buf) = modified_rows.as_mut() {
+                    buf.push(t_eval.values);
+                }
+            }
+            MergeRowOutcome::Updated(updated) => {
+                let buf = modified_rows.get_or_insert_with(|| {
+                    let mut v = Vec::with_capacity(chunk.rows.len());
+                    v.extend_from_slice(chunk.rows.get(..idx).unwrap_or(&[]));
+                    v
+                });
+                buf.push(updated);
+                *affected += 1;
+            }
+            MergeRowOutcome::Deleted => {
+                let _ = modified_rows.get_or_insert_with(|| {
+                    let mut v = Vec::with_capacity(chunk.rows.len());
+                    v.extend_from_slice(chunk.rows.get(..idx).unwrap_or(&[]));
+                    v
+                });
+                *affected += 1;
+            }
+        }
+    }
+    Ok(modified_rows)
+}
 
 pub(super) fn exec_merge(
     stmt: &MergeStmt,
@@ -27,55 +94,59 @@ pub(super) fn exec_merge(
         .as_ref()
         .map_or_else(|| meta.name.clone(), |a| a.value.clone());
 
-    let mut out_rows: Vec<Vec<BqValue>> = Vec::with_capacity(storage.row_count(&tref));
-    let affected = {
+    let (new_snapshot, affected) = {
+        let store = storage.chunk_store();
+        let base_snap = storage.current_snapshot(&tref);
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
         let target_schema_row = schema_eval_row(&meta, &target_qual);
-        let target_rows = storage.read_rows(&tref);
         let source_rows = eval_table_factor_public(&stmt.source, &ctx)?;
         let matcher =
             DmlJoinMatcher::build(&target_schema_row, &source_rows, Some(&stmt.on), &ctx)?;
+        let state = MergeChunkState {
+            stmt,
+            meta: &meta,
+            target_schema_row: &target_schema_row,
+            matcher: &matcher,
+            ctx: &ctx,
+        };
 
         let mut source_matched = vec![false; source_rows.len()];
+        let mut builder = CowSnapshotBuilder::new(Arc::clone(&store));
         let mut affected = 0_u64;
 
-        for trow in target_rows {
-            let t_eval = EvalRow::from_schema(Arc::clone(&target_schema_row.schema), trow);
-            if let Some((s_idx, combined)) =
-                matcher.find_single_match(&t_eval, &ctx, MultiMatchKind::Merge)?
+        for handle in base_snap.chunks {
+            let chunk = store.get_chunk(handle.id)?;
+            if let Some(updated_rows) =
+                process_merge_chunk(&chunk, &state, &mut source_matched, &mut affected)?
             {
-                if let Some(slot) = source_matched.get_mut(s_idx) {
-                    *slot = true;
-                }
-                apply_matched_clauses(
-                    stmt,
-                    &meta,
-                    &t_eval.values,
-                    &combined,
-                    &ctx,
-                    (&mut out_rows, &mut affected),
-                )?;
+                builder.write_chunk_rows(updated_rows, chunk.ingested_at)?;
             } else {
-                apply_not_matched_by_source(
-                    stmt,
-                    &meta,
-                    &t_eval.values,
-                    &t_eval,
-                    &ctx,
-                    (&mut out_rows, &mut affected),
-                )?;
+                builder.keep_handle(handle);
             }
         }
 
+        let mut inserted_rows = Vec::new();
         for (s_idx, srow) in source_rows.iter().enumerate() {
             if !source_matched.get(s_idx).copied().unwrap_or(false) {
-                apply_not_matched_by_target(stmt, &meta, srow, &ctx, &mut out_rows, &mut affected)?;
+                apply_not_matched_by_target(
+                    stmt,
+                    &meta,
+                    srow,
+                    &ctx,
+                    &mut inserted_rows,
+                    &mut affected,
+                )?;
             }
         }
-
-        affected
+        if !inserted_rows.is_empty() {
+            builder.write_chunk_rows(inserted_rows, Utc::now())?;
+        }
+        let snap = (affected > 0).then(|| builder.finish());
+        (snap, affected)
     };
-    storage.replace_rows(&tref, out_rows);
+    if let Some(snap) = new_snapshot {
+        storage.replace_table_snapshot(&tref, snap);
+    }
     Ok(QueryResult::affected(affected))
 }
 
@@ -85,9 +156,7 @@ fn apply_matched_clauses(
     trow: &[BqValue],
     combined: &EvalRow,
     ctx: &ExecContext<'_>,
-    out_state: (&mut Vec<Vec<BqValue>>, &mut u64),
-) -> BqResult<()> {
-    let (out_rows, affected) = out_state;
+) -> BqResult<MergeRowOutcome> {
     for clause in &stmt.clauses {
         if clause.kind != MergeConditionKind::Matched {
             continue;
@@ -100,21 +169,15 @@ fn apply_matched_clauses(
         match &clause.action {
             MergeAction::Update(assignments) => {
                 let updated = update_row_with_assignments(meta, trow, assignments, combined, ctx)?;
-                out_rows.push(updated);
-                *affected += 1;
-                return Ok(());
+                return Ok(MergeRowOutcome::Updated(updated));
             }
-            MergeAction::Delete => {
-                *affected += 1;
-                return Ok(());
-            }
+            MergeAction::Delete => return Ok(MergeRowOutcome::Deleted),
             MergeAction::Insert { .. } => {
                 return Err(BqError::query("INSERT is not valid in WHEN MATCHED"));
             }
         }
     }
-    out_rows.push(trow.to_vec());
-    Ok(())
+    Ok(MergeRowOutcome::Unchanged)
 }
 
 fn apply_not_matched_by_source(
@@ -123,9 +186,7 @@ fn apply_not_matched_by_source(
     trow: &[BqValue],
     t_eval: &EvalRow,
     ctx: &ExecContext<'_>,
-    out_state: (&mut Vec<Vec<BqValue>>, &mut u64),
-) -> BqResult<()> {
-    let (out_rows, affected) = out_state;
+) -> BqResult<MergeRowOutcome> {
     for clause in &stmt.clauses {
         if clause.kind != MergeConditionKind::NotMatchedBySource {
             continue;
@@ -138,14 +199,9 @@ fn apply_not_matched_by_source(
         match &clause.action {
             MergeAction::Update(assignments) => {
                 let updated = update_row_with_assignments(meta, trow, assignments, t_eval, ctx)?;
-                out_rows.push(updated);
-                *affected += 1;
-                return Ok(());
+                return Ok(MergeRowOutcome::Updated(updated));
             }
-            MergeAction::Delete => {
-                *affected += 1;
-                return Ok(());
-            }
+            MergeAction::Delete => return Ok(MergeRowOutcome::Deleted),
             MergeAction::Insert { .. } => {
                 return Err(BqError::query(
                     "INSERT is not valid in WHEN NOT MATCHED BY SOURCE",
@@ -153,8 +209,7 @@ fn apply_not_matched_by_source(
             }
         }
     }
-    out_rows.push(trow.to_vec());
-    Ok(())
+    Ok(MergeRowOutcome::Unchanged)
 }
 
 fn apply_not_matched_by_target(
