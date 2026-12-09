@@ -180,6 +180,73 @@ impl JoinOutputPlan {
             }
         }
     }
+
+    pub(super) fn combine_slices_into(
+        &self,
+        lschema: &Arc<RowSchema>,
+        lvals: &[BqValue],
+        rrow: &EvalRow,
+        out_values: &mut Vec<BqValue>,
+        out_pseudo: &mut Vec<BqValue>,
+    ) -> Option<&Arc<RowSchema>> {
+        match self {
+            Self::Concat {
+                left_schema,
+                right_schema,
+                out_schema,
+            } => {
+                if !Arc::ptr_eq(lschema, left_schema) || !Arc::ptr_eq(&rrow.schema, right_schema) {
+                    return None;
+                }
+                out_values.clear();
+                out_values.extend_from_slice(lvals);
+                out_values.extend_from_slice(&rrow.values);
+                out_pseudo.clear();
+                out_pseudo.extend_from_slice(&rrow.pseudo_values);
+                Some(out_schema)
+            }
+            Self::Using(plan) => {
+                if !Arc::ptr_eq(lschema, &plan.left_schema)
+                    || !Arc::ptr_eq(&rrow.schema, &plan.right_schema)
+                {
+                    return None;
+                }
+                out_values.clear();
+                for &src in &plan.col_sources {
+                    out_values.push(read_source_slices(src, lvals, rrow));
+                }
+                out_pseudo.clear();
+                for &src in &plan.pseudo_sources {
+                    out_pseudo.push(read_source_slices(src, lvals, rrow));
+                }
+                Some(&plan.out_schema)
+            }
+        }
+    }
+}
+
+#[inline]
+fn read_source_slices(src: ValueSource, lvals: &[BqValue], rrow: &EvalRow) -> BqValue {
+    match src {
+        ValueSource::LeftCol(i) => lvals.get(i).cloned().unwrap_or(BqValue::Null),
+        ValueSource::RightCol(i) => rrow.values.get(i).cloned().unwrap_or(BqValue::Null),
+        ValueSource::LeftPseudo(_) => BqValue::Null,
+        ValueSource::RightPseudo(i) => rrow.pseudo_values.get(i).cloned().unwrap_or(BqValue::Null),
+        ValueSource::CoalesceCol { left, right } => {
+            let lv = left
+                .and_then(|i| lvals.get(i))
+                .cloned()
+                .unwrap_or(BqValue::Null);
+            if lv.is_null() {
+                right
+                    .and_then(|i| rrow.values.get(i))
+                    .cloned()
+                    .unwrap_or(BqValue::Null)
+            } else {
+                lv
+            }
+        }
+    }
 }
 
 #[inline]

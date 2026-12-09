@@ -181,7 +181,7 @@ fn try_stream_special_select(
         if let Some(ref with) = query.with {
             eval_with_clause(with, Some(query), local_ctx)?;
         }
-        if let Some(qr) = super::agg_stream::try_stream_grouped_select(sel, local_ctx)? {
+        if let Some(qr) = super::agg_stream::try_stream_grouped_select(sel, &[], local_ctx)? {
             let mut bounds = stream_bounds_from_query(query, local_ctx)?;
             for row in qr.rows {
                 if bounds.done() {

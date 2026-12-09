@@ -1,15 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::ast::{Expr, GroupByClause, GroupByItem, Select, SelectItem};
+use crate::ast::{Expr, GroupByClause, GroupByItem, Literal, OrderByExpr, Select, SelectItem};
 use crate::error::{BqError, BqResult};
-use crate::executor::context::{EvalRow, ExecContext, RowRef};
-use crate::executor::evaluator::{eval_expr_ref, values_distinct_eq};
+use crate::executor::context::{ColMeta, EvalRow, ExecContext, RowRef, RowSchema};
+use crate::executor::evaluator::{eval_expr_ref, infer_expr_col_name, values_distinct_eq};
 use crate::executor::result::QueryResult;
 use crate::storage::Row;
 use crate::types::{BqType, BqValue};
 
 use super::agg::expr_has_aggregate;
+use super::agg_grouping::unwrap_grouped;
 use super::agg_stream_eval::{eval_stream_expr, StreamAggState, StreamEvalCtx};
 use super::agg_stream_plan::{plan_stream_projection, StreamAggKind, StreamPlan};
 use super::chunk_source::StreamedFrom;
@@ -17,7 +18,9 @@ use super::exec_util::{expect_bool_predicate, hash_value_slice};
 use super::from_unnest::validate_unique_from_aliases;
 use super::project::{has_untyped_null, project_eval_rows};
 use super::schema::infer_select_columns;
+use super::sort::{apply_order_by, order_by_resolved_by_schema};
 use super::type_infer::infer_expr_type;
+use super::window::expr_has_window;
 use super::window_dedup::expr_idents_in_schema;
 
 /// Streams a single concrete table or chunked CTE through a `SELECT DISTINCT` deduplicator
@@ -134,6 +137,7 @@ fn project_borrowed_row(
 /// straight into O(groups) aggregate accumulators without materializing all source rows in RAM.
 pub(super) fn try_stream_grouped_select(
     select: &Select,
+    order_by: &[OrderByExpr],
     ctx: &ExecContext<'_>,
 ) -> BqResult<Option<QueryResult>> {
     if select.distinct
@@ -144,15 +148,15 @@ pub(super) fn try_stream_grouped_select(
     {
         return Ok(None);
     }
-    let Some(group_exprs) = extract_simple_group_exprs(select.group_by.as_ref()) else {
-        return Ok(None);
-    };
     validate_unique_from_aliases(&select.from)?;
     let Some((source, schema)) = StreamedFrom::resolve_for_select(select, ctx)? else {
         return Ok(None);
     };
     let schema_row =
         EvalRow::from_schema(Arc::clone(&schema), vec![BqValue::Null; schema.cols.len()]);
+    let Some(group_exprs) = resolve_stream_group_exprs(select, &schema_row) else {
+        return Ok(None);
+    };
     if !group_exprs.iter().all(|e| {
         expr_idents_in_schema(e, &schema)
             && !expr_has_aggregate(e)
@@ -174,8 +178,37 @@ pub(super) fn try_stream_grouped_select(
     if has_duplicate_col_name(&columns) {
         return Ok(None);
     }
+    let out_schema = if order_by.is_empty() {
+        None
+    } else {
+        let s = RowSchema::from_cols(
+            columns
+                .iter()
+                .map(|c| ColMeta {
+                    qualifier: None,
+                    name: Arc::from(c.name.as_str()),
+                    ty: c.ty.clone(),
+                    is_range_var: false,
+                })
+                .collect(),
+        );
+        if !order_by_resolved_by_schema(order_by, &s) {
+            return Ok(None);
+        }
+        Some(s)
+    };
 
-    let rows = run_streaming_groups(select, &group_exprs, &plan, source, &schema_row, ctx)?;
+    let mut rows = run_streaming_groups(select, &group_exprs, &plan, source, &schema_row, ctx)?;
+    if let Some(s) = out_schema {
+        if !rows.is_empty() {
+            let mut eval_rows: Vec<EvalRow> = rows
+                .into_iter()
+                .map(|vals| EvalRow::from_schema(Arc::clone(&s), vals))
+                .collect();
+            apply_order_by(&mut eval_rows, order_by, ctx)?;
+            rows = eval_rows.into_iter().map(|r| r.values).collect();
+        }
+    }
     Ok(Some(QueryResult::new(columns, rows)))
 }
 
@@ -190,21 +223,113 @@ fn has_duplicate_col_name(cols: &[crate::executor::result::QueryColumn]) -> bool
     false
 }
 
-fn extract_simple_group_exprs(clause: Option<&GroupByClause>) -> Option<Vec<&Expr>> {
-    match clause {
+struct SelectAliasIndex<'a> {
+    alias_map: BTreeMap<String, &'a Expr>,
+    explicit_aliases: BTreeSet<String>,
+    ambiguous_select: BTreeSet<String>,
+    proj_exprs: Option<Vec<&'a Expr>>,
+}
+
+fn build_select_alias_index(select: &Select) -> SelectAliasIndex<'_> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut raw: Vec<(String, &Expr, bool)> = Vec::new();
+    let mut has_wildcard = false;
+    let mut proj_exprs = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        match item {
+            SelectItem::Expr { expr, alias } => {
+                proj_exprs.push(expr.as_ref());
+                let is_explicit = alias.is_some();
+                let col_name = alias
+                    .as_ref()
+                    .map(|a| a.value.clone())
+                    .or_else(|| infer_expr_col_name(expr));
+                if let Some(name) = col_name {
+                    let key = name.to_ascii_lowercase();
+                    *counts.entry(key.clone()).or_insert(0) += 1;
+                    raw.push((key, expr.as_ref(), is_explicit));
+                }
+            }
+            SelectItem::Wildcard { .. } => has_wildcard = true,
+        }
+    }
+    let mut alias_map = BTreeMap::new();
+    let mut explicit_aliases = BTreeSet::new();
+    let mut ambiguous_select = BTreeSet::new();
+    for (k, e, is_explicit) in raw {
+        if counts.get(&k).copied().unwrap_or(0) == 1 {
+            if is_explicit {
+                explicit_aliases.insert(k.clone());
+            }
+            alias_map.insert(k, e);
+        } else {
+            ambiguous_select.insert(k);
+        }
+    }
+    SelectAliasIndex {
+        alias_map,
+        explicit_aliases,
+        ambiguous_select,
+        proj_exprs: (!has_wildcard).then_some(proj_exprs),
+    }
+}
+
+fn resolve_stream_group_exprs<'a>(
+    select: &'a Select,
+    schema_row: &EvalRow,
+) -> Option<Vec<&'a Expr>> {
+    match select.group_by.as_ref() {
         None => Some(Vec::new()),
-        Some(GroupByClause::All) => None,
+        Some(GroupByClause::All) => {
+            let mut keys = Vec::new();
+            for item in &select.projection {
+                let SelectItem::Expr { expr, .. } = item else {
+                    return None;
+                };
+                if !expr_has_aggregate(expr) && !expr_has_window(expr) {
+                    keys.push(unwrap_grouped(expr));
+                }
+            }
+            Some(keys)
+        }
         Some(GroupByClause::Items(items)) => {
+            let idx = build_select_alias_index(select);
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let GroupByItem::Expr(e) = item else {
                     return None;
                 };
-                out.push(e.as_ref());
+                out.push(resolve_single_stream_gb_expr(e, &idx, schema_row)?);
             }
             Some(out)
         }
     }
+}
+
+fn resolve_single_stream_gb_expr<'a>(
+    expr: &'a Expr,
+    idx: &SelectAliasIndex<'a>,
+    schema_row: &EvalRow,
+) -> Option<&'a Expr> {
+    let inner = unwrap_grouped(expr);
+    if let Expr::Literal(Literal::Int(pos)) = inner {
+        let proj = idx.proj_exprs.as_ref()?;
+        let pos_idx = usize::try_from(*pos - 1).ok()?;
+        return proj.get(pos_idx).map(|e| unwrap_grouped(e));
+    }
+    if let Expr::Ident(id) = inner {
+        let lower = id.value.to_ascii_lowercase();
+        if idx.ambiguous_select.contains(&lower) {
+            return None;
+        }
+        let unambiguous_in_from = matches!(schema_row.resolve_ident(&id.value), Ok(Some(_)));
+        if idx.explicit_aliases.contains(&lower) || !unambiguous_in_from {
+            if let Some(aliased) = idx.alias_map.get(&lower) {
+                return Some(unwrap_grouped(aliased));
+            }
+        }
+    }
+    Some(inner)
 }
 
 struct GroupBucket {
@@ -323,4 +448,38 @@ fn finalize_group_rows(
         out.push(row);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn left_join_groupby_alias_order_by_uses_streaming_path() {
+        let mut engine = Engine::new();
+        engine.exec("CREATE SCHEMA ds").unwrap();
+        engine
+            .exec("CREATE TABLE ds.a AS SELECT id, MOD(id, 10) AS k FROM UNNEST(GENERATE_ARRAY(1, 20)) AS id")
+            .unwrap();
+        engine
+            .exec(
+                "CREATE TABLE ds.b AS SELECT k, k * 3 AS v FROM UNNEST(GENERATE_ARRAY(0, 4)) AS k",
+            )
+            .unwrap();
+        let sql = "SELECT MOD(a.k, 5) AS bucket, COUNT(*) AS rows_cnt, COUNT(b.v) AS matched, SUM(COALESCE(b.v, 0)) AS total FROM ds.a LEFT JOIN ds.b ON a.k = b.k GROUP BY bucket ORDER BY bucket";
+        let stmt = crate::parser::parse_script(sql).unwrap();
+        let crate::ast::Statement::Query(q) = &stmt[0] else {
+            panic!("expected query");
+        };
+        let crate::ast::SetExpr::Select(sel) = &q.body else {
+            panic!("expected select");
+        };
+        let ctx = ExecContext::new(engine.catalog(), engine.storage());
+        let res = try_stream_grouped_select(sel, &q.order_by, &ctx).unwrap();
+        assert!(
+            res.is_some(),
+            "expected try_stream_grouped_select to handle LEFT JOIN + GROUP BY alias + ORDER BY"
+        );
+    }
 }

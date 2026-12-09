@@ -493,13 +493,7 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                 left_schema,
                 tail,
             } => for_each_correlated_unnest(&source, left_schema, &tail, ctx, &mut f),
-            Self::JoinChain(plan) => plan.for_each_row(ctx, |row| {
-                f(RowRef::Borrowed {
-                    schema: &row.schema,
-                    values: row.values.as_slice(),
-                    pseudo_values: row.pseudo_values.as_slice(),
-                })
-            }),
+            Self::JoinChain(plan) => plan.for_each_row_ref(ctx, f),
             Self::WindowDedup { plan, schema } => {
                 let mut stopped = false;
                 plan.execute(ctx, |row_vals| {
