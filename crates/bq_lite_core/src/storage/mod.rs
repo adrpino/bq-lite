@@ -1,3 +1,4 @@
+mod chunk_bin;
 pub mod chunk_codec;
 pub mod chunk_store;
 #[cfg(feature = "persistence")]
