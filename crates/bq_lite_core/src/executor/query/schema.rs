@@ -17,6 +17,9 @@ pub(in crate::executor) fn infer_query_columns(
     query: &Query,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<QueryColumn>> {
+    if ctx.outer_rows.is_empty() {
+        super::correlated_check::validate_correlated_subqueries(query)?;
+    }
     let empty_row = EvalRow::default();
     let mut local_ctx = ctx.with_outer(&empty_row);
     local_ctx.outer_rows.clone_from(&ctx.outer_rows);
