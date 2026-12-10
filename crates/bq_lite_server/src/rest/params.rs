@@ -102,12 +102,14 @@ fn parse_param_type(ty_json: &JsonValue) -> BqResult<BqType> {
 fn decode_param_value(val_json: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
     match ty {
         BqType::Array(inner) => {
+            // BigQuery decodes empty or omitted `arrayValues` in REST query
+            // parameters (including array fields nested inside STRUCTs) as NULL.
             let Some(items_json) = val_json.get("arrayValues").and_then(JsonValue::as_array) else {
-                if val_json.get("value").is_some_and(JsonValue::is_null) || val_json.is_null() {
-                    return Ok(BqValue::Null);
-                }
-                return Ok(BqValue::Array(Vec::new()));
+                return Ok(BqValue::Null);
             };
+            if items_json.is_empty() {
+                return Ok(BqValue::Null);
+            }
             let mut items = Vec::with_capacity(items_json.len());
             for el in items_json {
                 items.push(decode_param_value(el, inner)?);
