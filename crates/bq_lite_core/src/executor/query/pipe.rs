@@ -282,7 +282,8 @@ fn pipe_select(
         window: window.to_vec(),
     };
     let rows_for_proj = if select_has_windows(&dummy_sel) {
-        let (rewritten, augmented) = apply_windows(&dummy_sel, state.rows, ctx)?;
+        let (rewritten, augmented) =
+            apply_windows(&dummy_sel, state.rows, &EvalRow::default(), ctx)?;
         dummy_sel = rewritten;
         augmented
     } else {

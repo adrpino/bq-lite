@@ -441,7 +441,7 @@ pub(super) fn access_struct_field(base: &BqValue, field: &str) -> BqResult<BqVal
             BqValue::Json(std::sync::Arc::new(v.clone()))
         })),
         other => Err(BqError::query(format!(
-            "Cannot access field '{field}' on {}",
+            "Cannot access field {field} on a value with type {}",
             other.infer_type()?
         ))),
     }

@@ -97,6 +97,7 @@ pub(super) fn expr_has_window(expr: &Expr) -> bool {
 pub(super) fn apply_windows(
     select: &Select,
     mut rows: Vec<EvalRow>,
+    schema_row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<(Select, Vec<EvalRow>)> {
     let mut calls: Vec<FunctionCall> = Vec::new();
@@ -111,7 +112,9 @@ pub(super) fn apply_windows(
             }
         }
     }
+    super::qualify_alias::rewrite_qualify_aliases(&mut rewritten)?;
     if let Some(ref mut qual) = rewritten.qualify {
+        super::qualify_alias::validate_qualify_field_accesses(qual, schema_row, &calls, ctx)?;
         rewrite_expr_windows(qual, &mut calls);
     }
 
@@ -162,7 +165,9 @@ pub(super) fn execute_grouped_with_windows(
             }
         }
     }
+    super::qualify_alias::rewrite_qualify_aliases(&mut rewritten)?;
     if let Some(ref mut qual) = rewritten.qualify {
+        super::qualify_alias::validate_qualify_field_accesses(qual, schema_row, &calls, ctx)?;
         rewrite_expr_windows(qual, &mut calls);
     }
 

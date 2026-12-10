@@ -32,6 +32,7 @@ mod pipe;
 mod pipe_ops;
 mod pivot;
 mod project;
+mod qualify_alias;
 mod schema;
 mod set_ops;
 mod sort;
@@ -331,7 +332,7 @@ fn execute_select_full(
             execute_grouped_select_with_order(select, order_by, &rows, &schema_row, ctx)?
         }
     } else if has_windows {
-        execute_windowed_select(select, order_by, order_has_windows, rows, ctx)?
+        execute_windowed_select(select, order_by, order_has_windows, rows, &schema_row, ctx)?
     } else {
         let out = project_eval_rows(select, &rows, ctx)?;
         let keep_src = select.qualify.is_some()
@@ -478,9 +479,10 @@ fn execute_windowed_select(
     order_by: &[OrderByExpr],
     order_has_windows: bool,
     rows: Vec<EvalRow>,
+    schema_row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<agg::GroupedSelectOut> {
-    let (rewritten, mut aug_rows) = apply_windows(select, rows, ctx)?;
+    let (rewritten, mut aug_rows) = apply_windows(select, rows, schema_row, ctx)?;
     let mut eff_order = order_by.to_vec();
     if order_has_windows {
         let mut ob_exprs: Vec<Expr> = eff_order.iter().map(|o| o.expr.clone()).collect();
