@@ -51,7 +51,9 @@ pub(super) fn match_qualify_row_number_eq_one(select: &Select) -> Option<DedupSp
     };
 
     if let Some(spec) = extract_row_number_spec(target_expr) {
-        if projection_has_any_window_or_expr_star(select, None) {
+        if projection_has_any_window_or_expr_star(select, None)
+            || super::qualify_alias::spec_refs_select_alias(select, spec)
+        {
             return None;
         }
         return Some(DedupSpec {
