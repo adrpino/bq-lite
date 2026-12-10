@@ -368,22 +368,7 @@ fn eval_pad(args: Vec<BqValue>, left: bool) -> BqResult<BqValue> {
         return Err(BqError::semantic("LPAD/RPAD pattern cannot be empty"));
     }
     let target_len = usize::try_from(target).unwrap_or(usize::MAX);
-    if target_len > 1_048_576 {
-        return Err(BqError::semantic("LPAD/RPAD output size exceeds limit"));
-    }
-    let cur_chars: Vec<char> = s.chars().collect();
-    if cur_chars.len() >= target_len {
-        return Ok(BqValue::String(
-            cur_chars.into_iter().take(target_len).collect(),
-        ));
-    }
-    let needed = target_len - cur_chars.len();
-    let pad_chars: String = pad_str.chars().cycle().take(needed).collect();
-    Ok(BqValue::String(if left {
-        format!("{pad_chars}{s}")
-    } else {
-        format!("{s}{pad_chars}")
-    }))
+    super::string_bounds::pad_string_bounded(&s, target_len, &pad_str, left).map(BqValue::String)
 }
 
 fn eval_replace(args: Vec<BqValue>) -> BqResult<BqValue> {
@@ -394,12 +379,12 @@ fn eval_replace(args: Vec<BqValue>) -> BqResult<BqValue> {
         return Ok(BqValue::Null);
     }
     if let (BqValue::Bytes(sb), BqValue::Bytes(fb), BqValue::Bytes(tb)) = (&s, &from, &to) {
-        return Ok(eval_bytes_replace(sb, fb, tb));
+        return eval_bytes_replace(sb, fb, tb);
     }
     let (BqValue::String(s), BqValue::String(f), BqValue::String(t)) = (s, from, to) else {
         return Err(BqError::query("REPLACE expects STRING or BYTES arguments"));
     };
-    Ok(BqValue::String(s.replace(&f, &t)))
+    super::string_bounds::replace_string_bounded(&s, &f, &t).map(BqValue::String)
 }
 
 fn eval_repeat(args: Vec<BqValue>) -> BqResult<BqValue> {

@@ -15,6 +15,7 @@ mod math_hash;
 mod range_geo_net;
 mod regex_fn;
 mod string;
+mod string_bounds;
 mod string_fmt;
 mod string_instr;
 
