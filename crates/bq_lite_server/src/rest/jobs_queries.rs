@@ -275,7 +275,7 @@ pub(super) async fn insert_job(
         .to_owned();
 
     if let Some(copy_cfg) = body.get("configuration").and_then(|c| c.get("copy")) {
-        return match execute_copy_job(&state, &project_id, job_id, location, copy_cfg) {
+        return match execute_copy_job(&state, &project_id, job_id, location, copy_cfg).await {
             Ok(rec) => {
                 let resp = job_json(&rec);
                 state.record_job(rec);

@@ -6,6 +6,7 @@ use bq_lite_core::ast::{CreateTableKind, CreateTableStmt, Statement};
 use bq_lite_core::catalog::{ColumnSchema, TableKind, TableMeta, TableRef};
 use bq_lite_core::executor::{is_script_stmts, ScriptStatementEvent, ScriptStatementObserver};
 use bq_lite_core::parser::parse_script;
+use bq_lite_core::storage::TableSnapshot;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, ForkMergeStatus, QueryResult};
 use chrono::Utc;
 use serde_json::Value as JsonValue;
@@ -416,7 +417,53 @@ fn run_sql_on_fork(
     res
 }
 
-pub(super) fn execute_copy_job(
+fn run_copy_on_snapshot(
+    state: &ServerState,
+    start_epoch: u64,
+    sources: &[TableRef],
+    dest_ref: &TableRef,
+    write_disp: &str,
+    create_disp: &str,
+) -> BqResult<()> {
+    // Take an O(1) CoW read snapshot (pinning gc_token so shared chunks cannot be evicted
+    // before commit) and assemble the destination snapshot from source chunk handles without
+    // decoding rows or holding the engine write lock.
+    let snapshot = state.engine.read().fork_isolated();
+    let first_ref = sources
+        .first()
+        .ok_or_else(|| BqError::invalid_argument("Missing source table"))?;
+    let first_meta = snapshot.catalog().get_table(first_ref)?.clone();
+    let mut combined = TableSnapshot::default();
+    for sref in sources {
+        let _ = snapshot.catalog().get_table(sref)?;
+        let canonical_src = snapshot.catalog().canonical_table_ref(sref);
+        combined.extend_snapshot(snapshot.storage().current_snapshot(&canonical_src));
+    }
+
+    let write_guard = state.write_lock.lock();
+    if state.reset_epoch() != start_epoch {
+        drop(write_guard);
+        drop(snapshot);
+        return Err(BqError::internal("Server was reset during job execution"));
+    }
+    {
+        let mut eng = state.engine.write();
+        write_snapshot_with_dispositions(
+            &mut eng,
+            dest_ref,
+            &first_meta.columns,
+            combined,
+            write_disp,
+            create_disp,
+        )?;
+    }
+    drop(write_guard);
+    drop(snapshot);
+    state.persist_if_enabled();
+    Ok(())
+}
+
+pub(super) async fn execute_copy_job(
     state: &ServerState,
     project_id: &str,
     job_id: String,
@@ -446,33 +493,28 @@ pub(super) fn execute_copy_job(
     let write_disp = copy_cfg
         .get("writeDisposition")
         .and_then(JsonValue::as_str)
-        .unwrap_or("WRITE_EMPTY");
+        .unwrap_or("WRITE_EMPTY")
+        .to_owned();
     let create_disp = copy_cfg
         .get("createDisposition")
         .and_then(JsonValue::as_str)
-        .unwrap_or("CREATE_IF_NEEDED");
+        .unwrap_or("CREATE_IF_NEEDED")
+        .to_owned();
 
-    let mut eng = state.engine.write();
-    let first_ref = sources
-        .first()
-        .ok_or_else(|| BqError::invalid_argument("Missing source table"))?;
-    let first_meta = eng.catalog().get_table(first_ref)?.clone();
-    let mut all_rows = Vec::new();
-    for sref in &sources {
-        let _ = eng.catalog().get_table(sref)?;
-        all_rows.extend(eng.storage().read_rows(sref));
-    }
-
-    write_rows_with_dispositions(
-        &mut eng,
-        &dest_ref,
-        &first_meta.columns,
-        all_rows,
-        write_disp,
-        create_disp,
-    )?;
-    drop(eng);
-    state.persist_if_enabled();
+    let start_epoch = state.reset_epoch();
+    let state_clone = state.clone();
+    tokio::task::spawn_blocking(move || {
+        run_copy_on_snapshot(
+            &state_clone,
+            start_epoch,
+            &sources,
+            &dest_ref,
+            &write_disp,
+            &create_disp,
+        )
+    })
+    .await
+    .map_err(|e| BqError::internal(format!("Copy worker join error: {e}")))??;
 
     let now = Utc::now();
     Ok(JobRecord {
@@ -528,16 +570,13 @@ pub(super) fn apply_query_destination(
     )
 }
 
-pub(super) fn write_rows_with_dispositions(
+fn ensure_destination_table(
     eng: &mut Engine,
     dest_ref: &TableRef,
     columns: &[ColumnSchema],
-    rows: Vec<Vec<BqValue>>,
-    write_disp: &str,
     create_disp: &str,
-) -> BqResult<()> {
-    let exists = eng.catalog().get_table(dest_ref).is_ok();
-    if !exists {
+) -> BqResult<TableRef> {
+    if eng.catalog().get_table(dest_ref).is_err() {
         if create_disp.eq_ignore_ascii_case("CREATE_NEVER") {
             return Err(BqError::not_found(format!(
                 "Not found: Table {}:{}.{}",
@@ -568,8 +607,47 @@ pub(super) fn write_rows_with_dispositions(
             },
         )?;
     }
+    Ok(eng.catalog().canonical_table_ref(dest_ref))
+}
 
-    let canonical = eng.catalog().canonical_table_ref(dest_ref);
+fn write_snapshot_with_dispositions(
+    eng: &mut Engine,
+    dest_ref: &TableRef,
+    columns: &[ColumnSchema],
+    snapshot: TableSnapshot,
+    write_disp: &str,
+    create_disp: &str,
+) -> BqResult<()> {
+    let canonical = ensure_destination_table(eng, dest_ref, columns, create_disp)?;
+    match write_disp.to_ascii_uppercase().as_str() {
+        "WRITE_TRUNCATE" => {
+            eng.storage_mut()
+                .replace_table_snapshot(&canonical, snapshot);
+        }
+        "WRITE_EMPTY" => {
+            if eng.storage().row_count(&canonical) > 0 {
+                return Err(BqError::already_exists(
+                    "Destination table already has rows with WRITE_EMPTY",
+                ));
+            }
+            eng.storage_mut().append_snapshot(&canonical, snapshot);
+        }
+        _ => {
+            eng.storage_mut().append_snapshot(&canonical, snapshot);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_rows_with_dispositions(
+    eng: &mut Engine,
+    dest_ref: &TableRef,
+    columns: &[ColumnSchema],
+    rows: Vec<Vec<BqValue>>,
+    write_disp: &str,
+    create_disp: &str,
+) -> BqResult<()> {
+    let canonical = ensure_destination_table(eng, dest_ref, columns, create_disp)?;
     match write_disp.to_ascii_uppercase().as_str() {
         "WRITE_TRUNCATE" => {
             eng.storage_mut().replace_rows(&canonical, rows);
