@@ -16,9 +16,8 @@ pub fn can_implicitly_coerce(from: &BqType, to: &BqType) -> bool {
     match (from, to) {
         (BqType::Int64, BqType::Numeric | BqType::BigNumeric | BqType::Float64)
         | (BqType::Numeric, BqType::BigNumeric | BqType::Float64)
-        | (BqType::BigNumeric | BqType::Date, BqType::Float64 | BqType::Datetime) => {
-            matches!((from, to), (BqType::Date, BqType::Datetime)) || to.is_numeric()
-        }
+        | (BqType::BigNumeric, BqType::Float64)
+        | (BqType::Date, BqType::Datetime) => true,
         (BqType::Array(a), BqType::Array(b)) => can_implicitly_coerce(a, b),
         (BqType::Struct(fa), BqType::Struct(fb)) => can_coerce_struct(fa, fb),
         _ => false,
