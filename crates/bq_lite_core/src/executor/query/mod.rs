@@ -10,6 +10,8 @@ mod agg_stream_eval;
 mod agg_stream_fuse;
 mod agg_stream_plan;
 mod chunk_source;
+mod correlated_check;
+mod correlated_scope;
 mod cross_stream;
 mod cte;
 mod cte_inline;
@@ -88,6 +90,9 @@ use sort::{
 use window::{apply_windows, execute_grouped_with_windows, select_has_windows};
 
 pub(super) fn execute_query(query: &Query, ctx: &ExecContext<'_>) -> BqResult<QueryResult> {
+    if ctx.outer_rows.is_empty() {
+        correlated_check::validate_correlated_subqueries(query)?;
+    }
     let rewritten = cte_inline::inline_single_use_dedup_ctes(query);
     let query = rewritten.as_ref().unwrap_or(query);
     let mut local_ctx = ExecContext {
