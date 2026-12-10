@@ -8,8 +8,8 @@ use crate::types::BqValue;
 
 use super::agg_builtins::eval_aggregate_call;
 use super::exec_util::RowSlice;
+use super::window_agg_sliding::{compute_all_frame_bounds, compute_peer_ranges, eval_bounded_agg};
 use super::window_fns::{set_out, WindowPart};
-use super::window_frames::{frame_bounds, keys_equal};
 
 pub(super) fn eval_window_agg(
     upper: &str,
@@ -30,12 +30,18 @@ pub(super) fn eval_window_agg(
             return Ok(());
         }
     }
+    if let Some(use_peers) = suffix_frame_mode(spec) {
+        if eval_suffix_agg(upper, call, part, use_peers, ctx, out)? {
+            return Ok(());
+        }
+    }
+    let bounds = compute_all_frame_bounds(spec, part.indices.len(), part.keys, ctx)?;
     let is_count_star = upper == "COUNT"
         && call.having.is_none()
+        && call.null_handling.is_none()
         && matches!(call.args.first().map(|a| &a.expr), Some(Expr::Star));
     if is_count_star {
-        for (pos, &row_idx) in part.indices.iter().enumerate() {
-            let (start, end) = frame_bounds(spec, pos, part.indices.len(), part.keys, ctx)?;
+        for (&row_idx, &(start, end)) in part.indices.iter().zip(bounds.iter()) {
             let count = if start <= end && end < part.indices.len() {
                 end - start + 1
             } else {
@@ -49,8 +55,10 @@ pub(super) fn eval_window_agg(
         }
         return Ok(());
     }
-    for (pos, &row_idx) in part.indices.iter().enumerate() {
-        let (start, end) = frame_bounds(spec, pos, part.indices.len(), part.keys, ctx)?;
+    if eval_bounded_agg(upper, call, part, &bounds, ctx, out)? {
+        return Ok(());
+    }
+    for (&row_idx, &(start, end)) in part.indices.iter().zip(bounds.iter()) {
         let indices = part.indices.get(start..=end).unwrap_or(&[]);
         let val = eval_aggregate_call(
             call,
@@ -107,6 +115,20 @@ fn prefix_frame_mode(spec: &WindowSpec) -> Option<bool> {
     }
 }
 
+fn suffix_frame_mode(spec: &WindowSpec) -> Option<bool> {
+    let frame = spec.frame.as_ref()?;
+    if matches!(frame.start, WindowFrameBound::CurrentRow)
+        && matches!(frame.end, Some(WindowFrameBound::Following(None)))
+    {
+        return match frame.unit {
+            WindowFrameUnit::Rows => Some(false),
+            WindowFrameUnit::Range if !spec.order_by.is_empty() => Some(true),
+            WindowFrameUnit::Range => None,
+        };
+    }
+    None
+}
+
 fn eval_whole_partition_agg(
     upper: &str,
     call: &FunctionCall,
@@ -116,6 +138,7 @@ fn eval_whole_partition_agg(
 ) -> BqResult<()> {
     let val = if upper == "COUNT"
         && call.having.is_none()
+        && call.null_handling.is_none()
         && matches!(call.args.first().map(|a| &a.expr), Some(Expr::Star))
     {
         BqValue::Int64(i64::try_from(part.indices.len()).unwrap_or(i64::MAX))
@@ -135,27 +158,19 @@ fn eval_whole_partition_agg(
     Ok(())
 }
 
-fn compute_peer_ends(part_keys: &[Vec<BqValue>]) -> BqResult<Vec<usize>> {
-    let total = part_keys.len();
-    let mut ends = vec![0; total];
-    let mut start = 0;
-    while start < total {
-        let cur = part_keys.get(start).map_or(&[][..], Vec::as_slice);
-        let mut end = start + 1;
-        while end < total {
-            let next = part_keys.get(end).map_or(&[][..], Vec::as_slice);
-            if !keys_equal(cur, next)? {
-                break;
-            }
-            end += 1;
-        }
-        let peer_end = end - 1;
-        for slot in ends.get_mut(start..end).unwrap_or(&mut []) {
-            *slot = peer_end;
-        }
-        start = end;
-    }
-    Ok(ends)
+fn is_prefix_supported_agg(upper: &str) -> bool {
+    matches!(
+        upper,
+        "COUNT"
+            | "COUNTIF"
+            | "SUM"
+            | "MIN"
+            | "MAX"
+            | "AVG"
+            | "LOGICAL_OR"
+            | "LOGICAL_AND"
+            | "ANY_VALUE"
+    )
 }
 
 fn eval_prefix_agg(
@@ -166,7 +181,7 @@ fn eval_prefix_agg(
     ctx: &ExecContext<'_>,
     out: &mut [BqValue],
 ) -> BqResult<bool> {
-    if call.distinct || call.having.is_some() || call.safe_prefix {
+    if call.distinct || call.having.is_some() || call.safe_prefix || call.null_handling.is_some() {
         return Ok(false);
     }
     let Some(arg) = call.args.first() else {
@@ -174,7 +189,7 @@ fn eval_prefix_agg(
     };
     if upper == "COUNT" && matches!(arg.expr, Expr::Star) {
         let peer_ends = if use_peers {
-            Some(compute_peer_ends(part.keys)?)
+            Some(compute_peer_ranges(part.keys)?.1)
         } else {
             None
         };
@@ -191,7 +206,7 @@ fn eval_prefix_agg(
         }
         return Ok(true);
     }
-    if call.args.len() != 1 || !matches!(upper, "COUNT" | "SUM" | "MIN" | "MAX" | "AVG") {
+    if call.args.len() != 1 || !is_prefix_supported_agg(upper) {
         return Ok(false);
     }
     let mut vals = Vec::with_capacity(part.indices.len());
@@ -206,7 +221,7 @@ fn eval_prefix_agg(
         return Ok(false);
     };
     let peer_ends = if use_peers {
-        Some(compute_peer_ends(part.keys)?)
+        Some(compute_peer_ranges(part.keys)?.1)
     } else {
         None
     };
@@ -221,22 +236,96 @@ fn eval_prefix_agg(
     Ok(true)
 }
 
+fn eval_suffix_agg(
+    upper: &str,
+    call: &FunctionCall,
+    part: WindowPart<'_>,
+    use_peers: bool,
+    ctx: &ExecContext<'_>,
+    out: &mut [BqValue],
+) -> BqResult<bool> {
+    if call.distinct || call.having.is_some() || call.safe_prefix || call.null_handling.is_some() {
+        return Ok(false);
+    }
+    let Some(arg) = call.args.first() else {
+        return Ok(false);
+    };
+    let n = part.indices.len();
+    if upper == "COUNT" && matches!(arg.expr, Expr::Star) {
+        let peer_starts = if use_peers {
+            Some(compute_peer_ranges(part.keys)?.0)
+        } else {
+            None
+        };
+        for (pos, &row_idx) in part.indices.iter().enumerate() {
+            let start = peer_starts
+                .as_ref()
+                .and_then(|s| s.get(pos).copied())
+                .unwrap_or(pos);
+            set_out(
+                out,
+                row_idx,
+                BqValue::Int64(i64::try_from(n.saturating_sub(start)).unwrap_or(i64::MAX)),
+            );
+        }
+        return Ok(true);
+    }
+    if call.args.len() != 1 || !is_prefix_supported_agg(upper) {
+        return Ok(false);
+    }
+    let mut rev_vals = Vec::with_capacity(n);
+    for &row_idx in part.indices.iter().rev() {
+        let row = part
+            .rows
+            .get(row_idx)
+            .ok_or_else(|| BqError::internal("row idx"))?;
+        rev_vals.push(eval_expr(&arg.expr, row, ctx)?);
+    }
+    let Some(rev_prefix) = build_prefix_values(upper, &rev_vals)? else {
+        return Ok(false);
+    };
+    let peer_starts = if use_peers {
+        Some(compute_peer_ranges(part.keys)?.0)
+    } else {
+        None
+    };
+    for (pos, &row_idx) in part.indices.iter().enumerate() {
+        let start = peer_starts
+            .as_ref()
+            .and_then(|s| s.get(pos).copied())
+            .unwrap_or(pos);
+        let rev_idx = n.saturating_sub(1).saturating_sub(start);
+        let val = rev_prefix.get(rev_idx).cloned().unwrap_or(BqValue::Null);
+        set_out(out, row_idx, val);
+    }
+    Ok(true)
+}
+
 fn build_prefix_values(upper: &str, vals: &[BqValue]) -> BqResult<Option<Vec<BqValue>>> {
     match upper {
-        "COUNT" => Ok(Some(prefix_count(vals))),
+        "COUNT" => Ok(Some(prefix_count(vals, false))),
+        "COUNTIF" => Ok(Some(prefix_count(vals, true))),
         "SUM" => prefix_sum(vals).map(Some),
         "MIN" => prefix_min_max(vals, true).map(Some),
         "MAX" => prefix_min_max(vals, false).map(Some),
         "AVG" => Ok(prefix_avg(vals)),
+        "LOGICAL_OR" => prefix_logical(vals, false).map(Some),
+        "LOGICAL_AND" => prefix_logical(vals, true).map(Some),
+        "ANY_VALUE" => Ok(Some(prefix_any_value(vals))),
         _ => Ok(None),
     }
 }
 
-fn prefix_count(vals: &[BqValue]) -> Vec<BqValue> {
+fn prefix_count(vals: &[BqValue], count_if: bool) -> Vec<BqValue> {
     let mut prefix = Vec::with_capacity(vals.len());
     let mut count = 0_i64;
     for v in vals {
-        if !v.is_null() {
+        let hit = if count_if {
+            matches!(v, BqValue::Bool(true))
+        } else {
+            !v.is_null()
+        };
+        if hit {
             count = count.saturating_add(1);
         }
         prefix.push(BqValue::Int64(count));
@@ -244,7 +333,59 @@ fn prefix_count(vals: &[BqValue]) -> Vec<BqValue> {
     prefix
 }
 
+fn prefix_logical(vals: &[BqValue], is_and: bool) -> BqResult<Vec<BqValue>> {
+    let mut prefix = Vec::with_capacity(vals.len());
+    let mut acc: Option<bool> = None;
+    for v in vals {
+        if let BqValue::Bool(b) = v {
+            acc = Some(match acc {
+                None => *b,
+                Some(cur) if is_and => cur && *b,
+                Some(cur) => cur || *b,
+            });
+        } else if !v.is_null() {
+            return Err(BqError::query("LOGICAL_AND/OR expects BOOL"));
+        }
+        prefix.push(acc.map_or(BqValue::Null, BqValue::Bool));
+    }
+    Ok(prefix)
+}
+
+fn prefix_any_value(vals: &[BqValue]) -> Vec<BqValue> {
+    let mut prefix = Vec::with_capacity(vals.len());
+    let mut first: Option<BqValue> = None;
+    for v in vals {
+        if first.is_none() && !v.is_null() {
+            first = Some(v.clone());
+        }
+        prefix.push(first.clone().unwrap_or(BqValue::Null));
+    }
+    prefix
+}
+
 fn prefix_sum(vals: &[BqValue]) -> BqResult<Vec<BqValue>> {
+    if vals
+        .iter()
+        .all(|v| matches!(v, BqValue::Null | BqValue::Int64(_)))
+    {
+        let mut prefix = Vec::with_capacity(vals.len());
+        let mut sum = 0_i128;
+        let mut has_any = false;
+        for v in vals {
+            if let BqValue::Int64(n) = v {
+                sum += i128::from(*n);
+                has_any = true;
+            }
+            if has_any {
+                let narrowed =
+                    i64::try_from(sum).map_err(|_| BqError::semantic("INT64 overflow in SUM"))?;
+                prefix.push(BqValue::Int64(narrowed));
+            } else {
+                prefix.push(BqValue::Null);
+            }
+        }
+        return Ok(prefix);
+    }
     let mut prefix = Vec::with_capacity(vals.len());
     let mut acc: Option<BqValue> = None;
     for v in vals {
