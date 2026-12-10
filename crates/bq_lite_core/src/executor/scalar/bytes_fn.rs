@@ -204,41 +204,11 @@ pub(super) fn eval_bytes_pad(
         return Err(BqError::semantic("LPAD/RPAD pattern cannot be empty"));
     }
     let target_len = usize::try_from(target).unwrap_or(usize::MAX);
-    if bytes.len() >= target_len {
-        return Ok(BqValue::Bytes(
-            bytes.get(..target_len).unwrap_or(&[]).to_vec(),
-        ));
-    }
-    let needed = target_len - bytes.len();
-    let pad_bytes: Vec<u8> = pad.iter().copied().cycle().take(needed).collect();
-    let mut out = Vec::with_capacity(target_len);
-    if left {
-        out.extend_from_slice(&pad_bytes);
-        out.extend_from_slice(bytes);
-    } else {
-        out.extend_from_slice(bytes);
-        out.extend_from_slice(&pad_bytes);
-    }
-    Ok(BqValue::Bytes(out))
+    super::string_bounds::pad_bytes_bounded(bytes, target_len, &pad, left).map(BqValue::Bytes)
 }
 
-pub(super) fn eval_bytes_replace(src: &[u8], from: &[u8], to: &[u8]) -> BqValue {
-    if from.is_empty() {
-        return BqValue::Bytes(src.to_vec());
-    }
-    let mut out = Vec::with_capacity(src.len());
-    let mut idx = 0_usize;
-    while idx < src.len() {
-        let rest = src.get(idx..).unwrap_or(&[]);
-        if rest.starts_with(from) {
-            out.extend_from_slice(to);
-            idx += from.len();
-        } else if let Some(&b) = src.get(idx) {
-            out.push(b);
-            idx += 1;
-        }
-    }
-    BqValue::Bytes(out)
+pub(super) fn eval_bytes_replace(src: &[u8], from: &[u8], to: &[u8]) -> BqResult<BqValue> {
+    super::string_bounds::replace_bytes_bounded(src, from, to).map(BqValue::Bytes)
 }
 
 pub(super) fn eval_bytes_repeat(bytes: &[u8], cnt: i64) -> BqResult<BqValue> {
