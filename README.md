@@ -215,7 +215,7 @@ client, err := bigquery.NewClient(ctx, os.Getenv("GOOGLE_CLOUD_PROJECT"),
 
 Requests still need the endpoint to reach bq-lite: an SDK without it sends the dummy token to `bigquery.googleapis.com` and gets `401 Invalid Credentials`. bq-lite accepts any token, so missing IAM roles are not caught locally.
 
-Tested with `google-cloud-bigquery` 3.47.2 / `google-auth` 2.63.5, `cloud.google.com/go/bigquery` with `cloud.google.com/go/auth` 0.24.5, and BigQuery CLI 2.1.42, with and without a gcloud ADC file.
+Tested with `google-cloud-bigquery` 3.47.2 / `google-auth` 2.63.5, `cloud.google.com/go/bigquery` with `cloud.google.com/go/auth` 0.24.5, BigQuery CLI 2.1.42 and `dbt-bigquery` 1.12.5, with and without a gcloud ADC file. `./scripts/test-dbt.sh` runs the dbt suite through both paths.
 
 ### `dbt-bigquery` (`profiles.yml`)
 
