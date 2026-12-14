@@ -111,6 +111,38 @@ impl Catalog {
         self.projects.keys().map(String::as_str).collect()
     }
 
+    #[must_use]
+    pub fn has_ephemeral_datasets(&self) -> bool {
+        self.projects
+            .values()
+            .any(|proj| proj.datasets.values().any(|ds| ds.ephemeral))
+    }
+
+    /// Returns a clone of the catalog with ephemeral datasets (such as the
+    /// pre-bundled `bqutil.fn` library) removed so they are never persisted.
+    #[must_use]
+    pub fn without_ephemeral(&self) -> Self {
+        let mut projects = BTreeMap::new();
+        for (proj_id, proj_arc) in &self.projects {
+            let had_ephemeral = proj_arc.datasets.values().any(|ds| ds.ephemeral);
+            if !had_ephemeral {
+                projects.insert(proj_id.clone(), Arc::clone(proj_arc));
+                continue;
+            }
+            let mut filtered = (**proj_arc).clone();
+            filtered.datasets.retain(|_, ds| !ds.ephemeral);
+            if !filtered.datasets.is_empty() || proj_id == &self.default_project {
+                projects.insert(proj_id.clone(), Arc::new(filtered));
+            }
+        }
+        Self {
+            default_project: self.default_project.clone(),
+            default_dataset: self.default_dataset.clone(),
+            projects,
+            constants: self.constants.clone(),
+        }
+    }
+
     pub fn create_dataset(
         &mut self,
         project: &str,

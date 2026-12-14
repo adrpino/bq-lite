@@ -196,16 +196,27 @@ impl Engine {
     }
 
     #[cfg(feature = "persistence")]
+    fn catalog_for_persist(&self) -> std::borrow::Cow<'_, Catalog> {
+        if self.catalog.has_ephemeral_datasets() {
+            std::borrow::Cow::Owned(self.catalog.without_ephemeral())
+        } else {
+            std::borrow::Cow::Borrowed(&self.catalog)
+        }
+    }
+
+    #[cfg(feature = "persistence")]
     pub fn save_to_persist_handle(
         &self,
         handle: &mut crate::storage::persist::PersistHandle,
     ) -> BqResult<()> {
-        handle.save_incremental(&self.catalog, &self.storage)
+        let cat = self.catalog_for_persist();
+        handle.save_incremental(&cat, &self.storage)
     }
 
     #[cfg(feature = "persistence")]
     pub fn save_persistent(&self, path: &std::path::Path) -> BqResult<()> {
-        crate::storage::persist::save_snapshot(path, &self.catalog, &self.storage)
+        let cat = self.catalog_for_persist();
+        crate::storage::persist::save_snapshot(path, &cat, &self.storage)
     }
 
     #[cfg(feature = "persistence")]
@@ -214,12 +225,14 @@ impl Engine {
         path: &std::path::Path,
         cache: &mut crate::storage::persist::PersistCache,
     ) -> BqResult<()> {
-        crate::storage::persist::save_snapshot_incremental(
-            path,
-            &self.catalog,
-            &self.storage,
-            cache,
-        )
+        let cat = self.catalog_for_persist();
+        crate::storage::persist::save_snapshot_incremental(path, &cat, &self.storage, cache)
+    }
+
+    /// Loads the pre-bundled `bqutil.fn.*` community UDFs into an ephemeral
+    /// `bqutil.fn` dataset. Returns the number of registered UDFs.
+    pub fn load_bqutil(&mut self) -> BqResult<usize> {
+        crate::bqutil::load_into(self)
     }
 
     #[must_use]

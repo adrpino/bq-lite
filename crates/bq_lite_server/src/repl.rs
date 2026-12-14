@@ -15,6 +15,12 @@ pub enum OutputFormat {
     Csv,
 }
 
+/// Options for one-shot `exec` and interactive `repl` sessions.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecOptions {
+    pub with_bqutil: bool,
+}
+
 /// Runs a one-shot SQL script or query and writes results in `format`.
 pub fn run_exec(
     project: &str,
@@ -23,7 +29,19 @@ pub fn run_exec(
     format: OutputFormat,
     out: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut eng = open_engine(project, data_dir)?;
+    run_exec_with_options(project, data_dir, sql, format, ExecOptions::default(), out)
+}
+
+/// Runs a one-shot SQL script or query with explicit [`ExecOptions`].
+pub fn run_exec_with_options(
+    project: &str,
+    data_dir: Option<&Path>,
+    sql: &str,
+    format: OutputFormat,
+    options: ExecOptions,
+    out: &mut dyn Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut eng = open_engine(project, data_dir, options.with_bqutil)?;
     let qr = exec_sql_smart(&mut eng, sql)?;
     if let Some(dir) = data_dir {
         eng.save_persistent(&dir.join("bq_lite.redb"))?;
@@ -96,9 +114,17 @@ fn bq_value_to_cli_json(val: &BqValue) -> JsonValue {
 }
 
 pub fn run_repl(project: &str, data_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    run_repl_with_options(project, data_dir, ExecOptions::default())
+}
+
+pub fn run_repl_with_options(
+    project: &str,
+    data_dir: Option<&Path>,
+    options: ExecOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
-    run_repl_with_io(project, data_dir, &mut stdin.lock(), &mut stdout)
+    run_repl_with_io_and_options(project, data_dir, options, &mut stdin.lock(), &mut stdout)
 }
 
 pub fn run_repl_with_io(
@@ -107,7 +133,17 @@ pub fn run_repl_with_io(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut eng = open_engine(project, data_dir)?;
+    run_repl_with_io_and_options(project, data_dir, ExecOptions::default(), input, out)
+}
+
+pub fn run_repl_with_io_and_options(
+    project: &str,
+    data_dir: Option<&Path>,
+    options: ExecOptions,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut eng = open_engine(project, data_dir, options.with_bqutil)?;
     writeln!(
         out,
         "bq-lite REPL (project: {project}). Type .help, .tables, or .quit"
@@ -142,14 +178,19 @@ pub fn run_repl_with_io(
 fn open_engine(
     project: &str,
     data_dir: Option<&Path>,
+    with_bqutil: bool,
 ) -> Result<Engine, Box<dyn std::error::Error>> {
-    match data_dir {
+    let mut eng = match data_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)?;
-            Ok(Engine::open_persistent(&dir.join("bq_lite.redb"), project)?)
+            Engine::open_persistent(&dir.join("bq_lite.redb"), project)?
         }
-        None => Ok(Engine::with_project(project)),
+        None => Engine::with_project(project),
+    };
+    if with_bqutil {
+        eng.load_bqutil()?;
     }
+    Ok(eng)
 }
 
 fn exec_sql_smart(eng: &mut Engine, sql: &str) -> bq_lite_core::BqResult<QueryResult> {

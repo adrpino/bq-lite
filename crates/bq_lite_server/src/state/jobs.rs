@@ -2,14 +2,49 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use bq_lite_core::catalog::{JobInfoProvider, JobMetadataEntry};
 use bq_lite_core::executor::{ScriptStackFrame, ScriptStatementEvent};
 use bq_lite_core::storage::persist::PersistHandle;
 use bq_lite_core::BqError;
 use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::state::{JobRecord, JobStatus, ServerState};
+
+#[derive(Debug)]
+pub(super) struct ServerJobProvider {
+    pub(super) jobs: Arc<RwLock<BTreeMap<String, JobRecord>>>,
+}
+
+impl JobInfoProvider for ServerJobProvider {
+    fn list_jobs(&self, project_id: &str) -> Vec<JobMetadataEntry> {
+        self.jobs
+            .read()
+            .values()
+            .filter(|j| j.project_id == project_id)
+            .map(|j| JobMetadataEntry {
+                project_id: j.project_id.clone(),
+                job_id: j.job_id.clone(),
+                job_type: if j.load_output_rows.is_some() {
+                    "LOAD".to_owned()
+                } else if j.query.is_some() {
+                    "QUERY".to_owned()
+                } else {
+                    "COPY".to_owned()
+                },
+                state: j.state.as_str().to_owned(),
+                query: j.query.clone(),
+                creation_time: j.created_at,
+                start_time: j.started_at,
+                end_time: j.ended_at,
+                total_bytes_processed: i64::try_from(j.total_bytes_processed).unwrap_or(i64::MAX),
+                error_message: j.error.as_ref().map(|e| e.message.clone()),
+            })
+            .collect()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct RunningJobControl {

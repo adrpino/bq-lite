@@ -2,7 +2,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use bq_lite_server::grpc::serve_grpc_with_listener;
-use bq_lite_server::repl::{run_exec, run_repl, OutputFormat};
+use bq_lite_server::repl::{
+    run_exec_with_options, run_repl_with_options, ExecOptions, OutputFormat,
+};
 use bq_lite_server::{build_router, ServerState};
 use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
@@ -67,10 +69,6 @@ struct Cli {
     #[arg(long, global = true)]
     max_result_bytes: Option<usize>,
 
-    /// Allow non-gs:// local file URIs in LOAD DATA, external tables, and extract jobs (env: `BQ_LITE_ALLOW_LOCAL_FILES`)
-    #[arg(long, global = true)]
-    allow_local_files: bool,
-
     /// Optional Access-Control-Allow-Origin header value for browser clients (env: `BQ_LITE_CORS_ORIGIN`)
     #[arg(long, global = true)]
     cors_origin: Option<String>,
@@ -82,6 +80,20 @@ struct Cli {
     /// Maximum media upload body size in MiB for multipart and resumable load jobs (env: `BQ_LITE_MAX_UPLOAD_MB`, default: 512)
     #[arg(long, global = true)]
     max_upload_mb: Option<usize>,
+
+    #[command(flatten)]
+    features: FeatureFlags,
+}
+
+#[derive(Debug, clap::Args)]
+struct FeatureFlags {
+    /// Allow non-gs:// local file URIs in LOAD DATA, external tables, and extract jobs (env: `BQ_LITE_ALLOW_LOCAL_FILES`)
+    #[arg(long, global = true)]
+    allow_local_files: bool,
+
+    /// Pre-load curated Apache-2.0 `bqutil.fn.*` community UDFs on startup (env: `BQ_LITE_WITH_BQUTIL`)
+    #[arg(long, global = true)]
+    with_bqutil: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,6 +130,7 @@ struct ResolvedConfig {
     max_jobs: Option<usize>,
     max_result_bytes: Option<usize>,
     allow_local_files: bool,
+    with_bqutil: bool,
     cors_origin: Option<String>,
     chunk_cache_bytes: usize,
     max_upload_bytes: usize,
@@ -145,8 +158,11 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
     };
     let max_jobs = env_parse(cli.max_jobs, "BQ_LITE_MAX_JOBS");
     let max_result_bytes = env_parse(cli.max_result_bytes, "BQ_LITE_MAX_RESULT_BYTES");
-    let allow_local_files = cli.allow_local_files
+    let allow_local_files = cli.features.allow_local_files
         || std::env::var("BQ_LITE_ALLOW_LOCAL_FILES")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let with_bqutil = cli.features.with_bqutil
+        || std::env::var("BQ_LITE_WITH_BQUTIL")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let cors_origin = cli
         .cors_origin
@@ -168,6 +184,7 @@ fn resolve_config(cli: &Cli) -> ResolvedConfig {
         max_jobs,
         max_result_bytes,
         allow_local_files,
+        with_bqutil,
         cors_origin,
         chunk_cache_bytes,
         max_upload_bytes,
@@ -258,8 +275,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = resolve_config(&cli);
     let dir_opt = cfg.data_dir.as_deref();
 
+    let exec_opts = ExecOptions {
+        with_bqutil: cfg.with_bqutil,
+    };
     match cli.command {
-        Some(Command::Repl) => return run_repl(&cfg.project, dir_opt),
+        Some(Command::Repl) => run_repl_with_options(&cfg.project, dir_opt, exec_opts),
         Some(Command::Exec { sql, file, format }) => {
             let query = match (sql, file) {
                 (Some(s), _) => s,
@@ -269,15 +289,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let mut out = std::io::stdout();
-            return run_exec(&cfg.project, dir_opt, &query, format, &mut out);
+            run_exec_with_options(&cfg.project, dir_opt, &query, format, exec_opts, &mut out)
         }
         Some(Command::Env { credentials_json }) => {
             print_local_auth_env(&cfg, credentials_json)?;
-            return Ok(());
+            Ok(())
         }
-        Some(Command::Serve) | None => {}
+        Some(Command::Serve) | None => run_serve(&cli, cfg).await,
     }
+}
 
+async fn run_serve(cli: &Cli, cfg: ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let dir_opt = cfg.data_dir.as_deref();
     if !cli.quiet {
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -301,6 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state = state
         .with_max_upload_bytes(cfg.max_upload_bytes)
         .with_allow_local_file_uris(cfg.allow_local_files)
+        .with_bqutil(cfg.with_bqutil)?
         .with_cors_origin(cfg.cors_origin);
     if let Some(ref seed_path) = cli.seed {
         let seed_sql = std::fs::read_to_string(seed_path)?;
@@ -317,6 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         project = %cfg.project,
         data_dir = ?dir_opt,
         memory = cli.memory,
+        with_bqutil = cfg.with_bqutil,
         "bq-lite-server listening (HTTP REST + gRPC Storage API)"
     );
 
@@ -393,5 +418,16 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("-----BEGIN PRIVATE KEY-----"));
+    }
+
+    #[test]
+    fn with_bqutil_flag_defaults_false_and_parses_true() {
+        let cli_off = Cli::try_parse_from(["bq-lite-server", "serve"]).unwrap();
+        assert!(!cli_off.features.with_bqutil);
+
+        let cli_on = Cli::try_parse_from(["bq-lite-server", "--with-bqutil", "serve"]).unwrap();
+        assert!(cli_on.features.with_bqutil);
+        let cfg = resolve_config(&cli_on);
+        assert!(cfg.with_bqutil);
     }
 }
