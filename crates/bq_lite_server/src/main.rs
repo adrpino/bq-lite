@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bq_lite_server::grpc::serve_grpc_with_listener;
 use bq_lite_server::repl::{run_exec, run_repl, OutputFormat};
@@ -103,7 +103,7 @@ enum Command {
     },
     /// Print zero-credential environment exports (or dummy ADC JSON) for `bq` CLI, `dbt-bigquery`, and SDKs
     Env {
-        /// Print a dummy `authorized_user` credentials JSON pointing `token_uri` at this server
+        /// Print a dummy `service_account` credentials JSON pointing `token_uri` at this server
         #[arg(long)]
         credentials_json: bool,
     },
@@ -183,21 +183,29 @@ fn local_connect_host(host: IpAddr) -> String {
     }
 }
 
+const LOCAL_ACCESS_TOKEN: &str = "bq-lite-mock-token";
+/// Throwaway RSA key, public by design: it only signs requests to bq-lite, which accepts any token.
+const LOCAL_SERVICE_ACCOUNT_KEY: &str = include_str!("../assets/local_service_account_key.pem");
+
 fn write_local_auth_env(
     cfg: &ResolvedConfig,
     credentials_json: bool,
+    token_file: Option<&Path>,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
     let host = local_connect_host(cfg.host);
     let authority = format!("{host}:{}", cfg.port);
     if credentials_json {
+        // A service_account file, because Google SDKs replace the token_uri of authorized_user
+        // files with Google's endpoint; service accounts keep it (or self-sign their token).
         let doc = serde_json::json!({
-            "type": "authorized_user",
-            "client_id": "bq-lite-local-client",
-            "client_secret": "bq-lite-local-secret",
-            "refresh_token": "bq-lite-local-refresh-token",
+            "type": "service_account",
+            "project_id": cfg.project,
+            "private_key_id": "bq-lite-local",
+            "private_key": LOCAL_SERVICE_ACCOUNT_KEY,
+            "client_email": format!("bq-lite@{}.iam.gserviceaccount.com", cfg.project),
+            "client_id": "0",
             "token_uri": format!("http://{authority}/token"),
-            "quota_project_id": cfg.project,
         });
         writeln!(
             out,
@@ -205,19 +213,43 @@ fn write_local_auth_env(
             serde_json::to_string_pretty(&doc).unwrap_or_default()
         )
     } else {
+        // google-auth (Python) probes GCE_METADATA_IP to detect a metadata server, then fetches
+        // tokens from GCE_METADATA_HOST; the Go metadata client only reads GCE_METADATA_HOST.
         writeln!(out, "export GCE_METADATA_HOST=\"{authority}\"")?;
+        writeln!(out, "export GCE_METADATA_IP=\"{authority}\"")?;
+        writeln!(out, "export BIGQUERY_EMULATOR_HOST=\"http://{authority}\"")?;
         writeln!(out, "export BIGQUERY_API_ENDPOINT=\"http://{authority}\"")?;
         writeln!(
             out,
             "export CLOUDSDK_API_ENDPOINT_OVERRIDES_BIGQUERY=\"http://{authority}/\""
         )?;
+        if let Some(path) = token_file {
+            writeln!(
+                out,
+                "export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=\"{}\"",
+                path.display()
+            )?;
+        }
+        writeln!(out, "export CLOUDSDK_CORE_PROJECT=\"{}\"", cfg.project)?;
         writeln!(out, "export GOOGLE_CLOUD_PROJECT=\"{}\"", cfg.project)
     }
 }
 
-fn print_local_auth_env(cfg: &ResolvedConfig, credentials_json: bool) {
+/// Writes the dummy access token that gcloud's `bq` reads through `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`.
+fn write_local_token_file() -> std::io::Result<PathBuf> {
+    let path = std::env::temp_dir().join("bq-lite-token");
+    std::fs::write(&path, LOCAL_ACCESS_TOKEN)?;
+    Ok(path)
+}
+
+fn print_local_auth_env(cfg: &ResolvedConfig, credentials_json: bool) -> std::io::Result<()> {
+    let token_file = if credentials_json {
+        None
+    } else {
+        Some(write_local_token_file()?)
+    };
     let mut out = std::io::stdout();
-    let _ = write_local_auth_env(cfg, credentials_json, &mut out);
+    write_local_auth_env(cfg, credentials_json, token_file.as_deref(), &mut out)
 }
 
 #[tokio::main]
@@ -240,7 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return run_exec(&cfg.project, dir_opt, &query, format, &mut out);
         }
         Some(Command::Env { credentials_json }) => {
-            print_local_auth_env(&cfg, credentials_json);
+            print_local_auth_env(&cfg, credentials_json)?;
             return Ok(());
         }
         Some(Command::Serve) | None => {}
@@ -322,9 +354,13 @@ mod tests {
         .unwrap();
         let cfg = resolve_config(&cli);
         let mut buf = Vec::new();
-        write_local_auth_env(&cfg, false, &mut buf).unwrap();
+        write_local_auth_env(&cfg, false, Some(Path::new("/tmp/bq-lite-token")), &mut buf).unwrap();
         let out = String::from_utf8(buf).unwrap();
         assert!(out.contains("export GCE_METADATA_HOST=\"127.0.0.1:9123\""));
+        assert!(out.contains("export GCE_METADATA_IP=\"127.0.0.1:9123\""));
+        assert!(out.contains("export BIGQUERY_EMULATOR_HOST=\"http://127.0.0.1:9123\""));
+        assert!(out.contains("export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=\"/tmp/bq-lite-token\""));
+        assert!(out.contains("export CLOUDSDK_CORE_PROJECT=\"demo-proj\""));
         assert!(out.contains("export BIGQUERY_API_ENDPOINT=\"http://127.0.0.1:9123\""));
         assert!(out.contains(
             "export CLOUDSDK_API_ENDPOINT_OVERRIDES_BIGQUERY=\"http://127.0.0.1:9123/\""
@@ -348,10 +384,14 @@ mod tests {
         .unwrap();
         let cfg = resolve_config(&cli);
         let mut buf = Vec::new();
-        write_local_auth_env(&cfg, true, &mut buf).unwrap();
+        write_local_auth_env(&cfg, true, None, &mut buf).unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&buf).unwrap();
-        assert_eq!(doc["type"], "authorized_user");
+        assert_eq!(doc["type"], "service_account");
         assert_eq!(doc["token_uri"], "http://127.0.0.1:9050/token");
-        assert_eq!(doc["quota_project_id"], "local-dev");
+        assert_eq!(doc["project_id"], "local-dev");
+        assert!(doc["private_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN PRIVATE KEY-----"));
     }
 }

@@ -163,20 +163,59 @@ let client = ClientBuilder::new()
     .await?;
 ```
 
-### Zero-Credential Local Auth (`dbt-bigquery`, `bq` CLI, ADC)
+### Zero-Credential Local Auth (Application Default Credentials)
 
-`bq-lite-server` implements a built-in mock GCE Metadata Server (`/computeMetadata/v1/...`) and OAuth2 token endpoint (`/token`, `/oauth2/v4/token`), so Google auth libraries (`google-auth`, `dbt-bigquery`, `bq` CLI, and official SDKs) work completely offline with zero GCP credentials:
+The snippets above pass anonymous credentials in code. Alternatively, keep the same client code as production and let the SDK find credentials on its own (Application Default Credentials). `bq-lite-server` serves a mock GCE Metadata Server (`/computeMetadata/v1/...`) and OAuth2 token endpoint (`/token`, `/oauth2/v4/token`); the token is never checked.
 
 ```bash
 eval "$(bq-lite-server env)"
 ```
 
-Or generate a dummy `authorized_user` credentials file for tools that prefer `GOOGLE_APPLICATION_CREDENTIALS`:
+This exports:
 
-```bash
-bq-lite-server env --credentials-json > /tmp/bq-lite-adc.json
-export GOOGLE_APPLICATION_CREDENTIALS=/tmp/bq-lite-adc.json
+| Variable | Read by |
+|---|---|
+| `GCE_METADATA_HOST`, `GCE_METADATA_IP` | `google-auth` (Python, dbt) and the Go metadata client: tokens come from bq-lite |
+| `BIGQUERY_EMULATOR_HOST` | Python `google-cloud-bigquery`: requests go to bq-lite |
+| `CLOUDSDK_API_ENDPOINT_OVERRIDES_BIGQUERY`, `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, `CLOUDSDK_CORE_PROJECT` | `bq` CLI |
+| `GOOGLE_CLOUD_PROJECT` | SDKs (default project) |
+| `BIGQUERY_API_ENDPOINT` | nothing; use it in your own code |
+
+What each client still needs:
+
+| Client | In code |
+|---|---|
+| Python `google-cloud-bigquery` | nothing: `bigquery.Client()` |
+| Go `cloud.google.com/go/bigquery` | the endpoint: `option.WithEndpoint(os.Getenv("BIGQUERY_API_ENDPOINT"))` |
+| `bq` CLI | nothing |
+| `dbt-bigquery` | `api_endpoint` in `profiles.yml` (below) |
+
+```python
+from google.cloud import bigquery
+
+client = bigquery.Client()  # credentials from the metadata server, endpoint from BIGQUERY_EMULATOR_HOST
+rows = client.query("SELECT 1 AS x").result()
 ```
+
+```go
+client, err := bigquery.NewClient(ctx, os.Getenv("GOOGLE_CLOUD_PROJECT"),
+	option.WithEndpoint(os.Getenv("BIGQUERY_API_ENDPOINT")),
+)
+```
+
+> [!IMPORTANT]
+> **Machines with a gcloud login.** The SDKs look for credentials in this order: `GOOGLE_APPLICATION_CREDENTIALS`, the gcloud ADC file (`gcloud auth application-default login`), then the metadata server. On a laptop with an ADC file the metadata server is never asked, and your real Google credentials are used. Point `GOOGLE_APPLICATION_CREDENTIALS` at a dummy service account whose `token_uri` is bq-lite:
+>
+> ```bash
+> bq-lite-server env --credentials-json > /tmp/bq-lite-adc.json
+> export GOOGLE_APPLICATION_CREDENTIALS=/tmp/bq-lite-adc.json
+> ```
+>
+> The file holds a throwaway private key shipped with bq-lite. Never use it against Google.
+
+Requests still need the endpoint to reach bq-lite: an SDK without it sends the dummy token to `bigquery.googleapis.com` and gets `401 Invalid Credentials`. bq-lite accepts any token, so missing IAM roles are not caught locally.
+
+Tested with `google-cloud-bigquery` 3.47.2 / `google-auth` 2.63.5, `cloud.google.com/go/bigquery` with `cloud.google.com/go/auth` 0.24.5, and BigQuery CLI 2.1.42, with and without a gcloud ADC file.
 
 ### `dbt-bigquery` (`profiles.yml`)
 
@@ -213,17 +252,12 @@ my_profile:
 
 ### `bq` CLI
 
-The `bq` CLI shipped with the Google Cloud SDK checks for an active gcloud account before it runs, and downloads the API discovery document from the endpoint. Give it a dummy access token and the SDK's bundled discovery file:
-
 ```bash
 eval "$(bq-lite-server env)"
-echo local-token > /tmp/bq-lite-token
-export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=/tmp/bq-lite-token
-BQ_DISCOVERY="$(gcloud info --format='value(installation.sdk_root)')/platform/bq/discovery_next/bigquery.json"
-bq --project_id=local --discovery_file="$BQ_DISCOVERY" query --use_legacy_sql=false "SELECT 1"
+bq query --use_legacy_sql=false "SELECT 1"
 ```
 
-This works with no `gcloud auth login` (tested with BigQuery CLI 2.1.42: `query`, `mk`, `ls`, `head`, `rm`).
+`env` writes a dummy access token to `$TMPDIR/bq-lite-token` and exports `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, so `bq` runs without `gcloud auth login`; bq-lite serves the API discovery document at `/$discovery/rest`. Tested with BigQuery CLI 2.1.42: `query`, `mk`, `ls`, `head`, `rm`.
 
 > [!TIP]
 > **Verifying the Storage Read API is actually used:** Official BigQuery clients silently fall back to REST paging (`jobs.getQueryResults` / `tabledata.list`) if the gRPC endpoint is unreachable (for example, if Docker only published `-p 9050:9050` without `-p 9060:9060`) or if TLS/auth fails.
@@ -342,7 +376,7 @@ bq-lite-server --memory repl
 bq-lite-server --memory exec "SELECT 1 + 1 AS sum" --format json
 bq-lite-server --data-dir ./bq_state.redb exec --file ./query.sql --format csv
 
-# 5. Print zero-credential shell exports (GCE_METADATA_HOST, endpoints) or dummy ADC JSON
+# 5. Print zero-credential shell exports (metadata server, endpoints, bq token) or a dummy service account JSON
 eval "$(bq-lite-server env)"
 bq-lite-server env --credentials-json > /tmp/bq-lite-adc.json
 ```

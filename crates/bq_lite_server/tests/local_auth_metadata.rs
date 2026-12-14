@@ -288,3 +288,31 @@ async fn dbt_bigquery_style_zero_credential_end_to_end_workflow() {
     assert_eq!(verify["rows"][0]["f"][0]["v"], "3");
     assert_eq!(verify["rows"][0]["f"][1]["v"], "650");
 }
+
+#[tokio::test]
+async fn discovery_document_points_bq_cli_at_this_server() {
+    let base = spawn_test_server("local").await.unwrap();
+    let client = reqwest::Client::new();
+    let authority = base.trim_start_matches("http://");
+
+    for path in [
+        "/$discovery/rest?version=v2",
+        "/discovery/v1/apis/bigquery/v2/rest",
+    ] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let doc: JsonValue = resp.json().await.unwrap();
+        assert_eq!(doc["name"], "bigquery", "{path}");
+        assert_eq!(doc["version"], "v2", "{path}");
+        assert_eq!(doc["rootUrl"], format!("http://{authority}/"), "{path}");
+        assert_eq!(
+            doc["baseUrl"],
+            format!("http://{authority}/bigquery/v2/"),
+            "{path}"
+        );
+        assert_eq!(
+            doc["resources"]["jobs"]["methods"]["query"]["path"], "projects/{+projectId}/queries",
+            "{path}"
+        );
+    }
+}
