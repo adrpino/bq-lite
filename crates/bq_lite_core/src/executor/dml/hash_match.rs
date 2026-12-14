@@ -6,7 +6,10 @@ use crate::ast::{Expr, JoinConstraint};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{ColSlot, EvalRow, ExecContext, RowRef, RowSchema};
 use crate::executor::evaluator::{eval_expr, eval_expr_ref};
-use crate::executor::query::{extract_equi_pairs, fast_values_equal, value_to_join_key, JoinKey};
+use crate::executor::query::{
+    extract_equi_plan, fast_values_match, value_to_join_key_for_op, EquiJoinPlan, EquiOp, JoinKey,
+    KeySlot,
+};
 use crate::types::BqValue;
 
 enum OwnedKeyAccessor {
@@ -83,6 +86,7 @@ enum MultiKeyEval<'r> {
 struct SingleHashPlan {
     target_acc: OwnedKeyAccessor,
     source_acc: OwnedKeyAccessor,
+    op: EquiOp,
     buckets: HashMap<JoinKey, Vec<usize>>,
     pure_equi: bool,
 }
@@ -90,6 +94,7 @@ struct SingleHashPlan {
 struct MultiHashPlan {
     target_accs: Vec<OwnedKeyAccessor>,
     source_accs: Vec<OwnedKeyAccessor>,
+    ops: Vec<EquiOp>,
     buckets: HashMap<Vec<JoinKey>, Vec<usize>>,
     pure_equi: bool,
 }
@@ -254,7 +259,7 @@ impl<'a> DmlJoinMatcher<'a> {
         ctx: &ExecContext<'_>,
         kind: MultiMatchKind,
     ) -> BqResult<Option<usize>> {
-        let (t_key, t_val) = match eval_single_key(&plan.target_acc, target, ctx)? {
+        let (t_key, t_val) = match eval_single_key(&plan.target_acc, plan.op, target, ctx)? {
             SingleKeyEval::Key(k, v) => (k, v),
             SingleKeyEval::HasNull => return Ok(None),
             SingleKeyEval::Unhashable => return self.find_single_nested(target, ctx, kind),
@@ -268,7 +273,7 @@ impl<'a> DmlJoinMatcher<'a> {
                 continue;
             };
             let s_val = plan.source_acc.eval_ref(srow, ctx)?;
-            if !fast_values_equal(&t_val, &s_val)? {
+            if !fast_values_match(&t_val, &s_val, plan.op)? {
                 continue;
             }
             if !plan.pure_equi && !self.eval_where(target, srow, ctx)? {
@@ -288,7 +293,7 @@ impl<'a> DmlJoinMatcher<'a> {
         plan: &SingleHashPlan,
         ctx: &ExecContext<'_>,
     ) -> BqResult<bool> {
-        let (t_key, t_val) = match eval_single_key(&plan.target_acc, target, ctx)? {
+        let (t_key, t_val) = match eval_single_key(&plan.target_acc, plan.op, target, ctx)? {
             SingleKeyEval::Key(k, v) => (k, v),
             SingleKeyEval::HasNull => return Ok(false),
             SingleKeyEval::Unhashable => return self.has_any_nested(target, ctx),
@@ -301,7 +306,7 @@ impl<'a> DmlJoinMatcher<'a> {
                 continue;
             };
             let s_val = plan.source_acc.eval_ref(srow, ctx)?;
-            if !fast_values_equal(&t_val, &s_val)? {
+            if !fast_values_match(&t_val, &s_val, plan.op)? {
                 continue;
             }
             if plan.pure_equi || self.eval_where(target, srow, ctx)? {
@@ -318,7 +323,7 @@ impl<'a> DmlJoinMatcher<'a> {
         ctx: &ExecContext<'_>,
         kind: MultiMatchKind,
     ) -> BqResult<Option<usize>> {
-        let (t_keys, t_vals) = match eval_multi_keys(&plan.target_accs, target, ctx)? {
+        let (t_keys, t_vals) = match eval_multi_keys(&plan.target_accs, &plan.ops, target, ctx)? {
             MultiKeyEval::Keys(ks, vs) => (ks, vs),
             MultiKeyEval::HasNull => return Ok(None),
             MultiKeyEval::Unhashable => return self.find_single_nested(target, ctx, kind),
@@ -331,7 +336,7 @@ impl<'a> DmlJoinMatcher<'a> {
             let Some(srow) = self.source_rows.get(s_idx) else {
                 continue;
             };
-            if !multi_keys_equal(&t_vals, &plan.source_accs, srow, ctx)? {
+            if !multi_keys_equal(&t_vals, &plan.source_accs, &plan.ops, srow, ctx)? {
                 continue;
             }
             if !plan.pure_equi && !self.eval_where(target, srow, ctx)? {
@@ -351,7 +356,7 @@ impl<'a> DmlJoinMatcher<'a> {
         plan: &MultiHashPlan,
         ctx: &ExecContext<'_>,
     ) -> BqResult<bool> {
-        let (t_keys, t_vals) = match eval_multi_keys(&plan.target_accs, target, ctx)? {
+        let (t_keys, t_vals) = match eval_multi_keys(&plan.target_accs, &plan.ops, target, ctx)? {
             MultiKeyEval::Keys(ks, vs) => (ks, vs),
             MultiKeyEval::HasNull => return Ok(false),
             MultiKeyEval::Unhashable => return self.has_any_nested(target, ctx),
@@ -363,7 +368,7 @@ impl<'a> DmlJoinMatcher<'a> {
             let Some(srow) = self.source_rows.get(s_idx) else {
                 continue;
             };
-            if !multi_keys_equal(&t_vals, &plan.source_accs, srow, ctx)? {
+            if !multi_keys_equal(&t_vals, &plan.source_accs, &plan.ops, srow, ctx)? {
                 continue;
             }
             if plan.pure_equi || self.eval_where(target, srow, ctx)? {
@@ -382,21 +387,24 @@ fn build_hash_plan(
     ctx: &ExecContext<'_>,
 ) -> BqResult<MatchPlan> {
     let constraint = JoinConstraint::On(Box::new(pred.clone()));
-    let (pairs, pure_equi) = extract_equi_pairs(&constraint, target_schema_row, source_sample);
-    if pairs.is_empty() {
+    let EquiJoinPlan::Conjunctive(branch) =
+        extract_equi_plan(&constraint, target_schema_row, source_sample)
+    else {
         return Ok(MatchPlan::NestedLoop);
-    }
+    };
+    let pairs = branch.pairs;
+    let pure_equi = branch.pure_equi;
 
     if pairs.len() == 1 {
         let mut iter = pairs.into_iter();
-        let Some((t_expr, s_expr)) = iter.next() else {
+        let Some(pair) = iter.next() else {
             return Ok(MatchPlan::NestedLoop);
         };
-        let target_acc = OwnedKeyAccessor::resolve(t_expr, &target_schema_row.schema);
-        let source_acc = OwnedKeyAccessor::resolve(s_expr, &source_sample.schema);
+        let target_acc = OwnedKeyAccessor::resolve(pair.left, &target_schema_row.schema);
+        let source_acc = OwnedKeyAccessor::resolve(pair.right, &source_sample.schema);
         let mut buckets: HashMap<JoinKey, Vec<usize>> = HashMap::with_capacity(source_rows.len());
         for (s_idx, srow) in source_rows.iter().enumerate() {
-            match eval_single_key(&source_acc, srow, ctx)? {
+            match eval_single_key(&source_acc, pair.op, srow, ctx)? {
                 SingleKeyEval::Key(k, _) => buckets.entry(k).or_default().push(s_idx),
                 SingleKeyEval::HasNull => {}
                 SingleKeyEval::Unhashable => return Ok(MatchPlan::NestedLoop),
@@ -405,6 +413,7 @@ fn build_hash_plan(
         return Ok(MatchPlan::SingleHash(SingleHashPlan {
             target_acc,
             source_acc,
+            op: pair.op,
             buckets,
             pure_equi,
         }));
@@ -412,13 +421,18 @@ fn build_hash_plan(
 
     let mut target_accs = Vec::with_capacity(pairs.len());
     let mut source_accs = Vec::with_capacity(pairs.len());
-    for (t_expr, s_expr) in pairs {
-        target_accs.push(OwnedKeyAccessor::resolve(t_expr, &target_schema_row.schema));
-        source_accs.push(OwnedKeyAccessor::resolve(s_expr, &source_sample.schema));
+    let mut ops = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        target_accs.push(OwnedKeyAccessor::resolve(
+            pair.left,
+            &target_schema_row.schema,
+        ));
+        source_accs.push(OwnedKeyAccessor::resolve(pair.right, &source_sample.schema));
+        ops.push(pair.op);
     }
     let mut buckets: HashMap<Vec<JoinKey>, Vec<usize>> = HashMap::with_capacity(source_rows.len());
     for (s_idx, srow) in source_rows.iter().enumerate() {
-        match eval_multi_keys(&source_accs, srow, ctx)? {
+        match eval_multi_keys(&source_accs, &ops, srow, ctx)? {
             MultiKeyEval::Keys(ks, _) => buckets.entry(ks).or_default().push(s_idx),
             MultiKeyEval::HasNull => {}
             MultiKeyEval::Unhashable => return Ok(MatchPlan::NestedLoop),
@@ -427,6 +441,7 @@ fn build_hash_plan(
     Ok(MatchPlan::MultiHash(MultiHashPlan {
         target_accs,
         source_accs,
+        ops,
         buckets,
         pure_equi,
     }))
@@ -434,33 +449,36 @@ fn build_hash_plan(
 
 fn eval_single_key<'r>(
     acc: &OwnedKeyAccessor,
+    op: EquiOp,
     row: &'r EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<SingleKeyEval<'r>> {
     let val = acc.eval_ref(row, ctx)?;
-    if matches!(*val, BqValue::Null) {
-        return Ok(SingleKeyEval::HasNull);
-    }
-    Ok(value_to_join_key(&val).map_or(SingleKeyEval::Unhashable, |k| SingleKeyEval::Key(k, val)))
+    Ok(match value_to_join_key_for_op(&val, op) {
+        KeySlot::Key(k) => SingleKeyEval::Key(k, val),
+        KeySlot::Skip => SingleKeyEval::HasNull,
+        KeySlot::Unhashable => SingleKeyEval::Unhashable,
+    })
 }
 
 fn eval_multi_keys<'r>(
     accs: &[OwnedKeyAccessor],
+    ops: &[EquiOp],
     row: &'r EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<MultiKeyEval<'r>> {
     let mut keys = Vec::with_capacity(accs.len());
     let mut vals = Vec::with_capacity(accs.len());
-    for acc in accs {
+    for (acc, &op) in accs.iter().zip(ops) {
         let val = acc.eval_ref(row, ctx)?;
-        if matches!(*val, BqValue::Null) {
-            return Ok(MultiKeyEval::HasNull);
+        match value_to_join_key_for_op(&val, op) {
+            KeySlot::Key(k) => {
+                keys.push(k);
+                vals.push(val);
+            }
+            KeySlot::Skip => return Ok(MultiKeyEval::HasNull),
+            KeySlot::Unhashable => return Ok(MultiKeyEval::Unhashable),
         }
-        let Some(k) = value_to_join_key(&val) else {
-            return Ok(MultiKeyEval::Unhashable);
-        };
-        keys.push(k);
-        vals.push(val);
     }
     Ok(MultiKeyEval::Keys(keys, vals))
 }
@@ -468,12 +486,13 @@ fn eval_multi_keys<'r>(
 fn multi_keys_equal(
     t_vals: &[Cow<'_, BqValue>],
     source_accs: &[OwnedKeyAccessor],
+    ops: &[EquiOp],
     srow: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<bool> {
-    for (t_val, s_acc) in t_vals.iter().zip(source_accs) {
+    for ((t_val, s_acc), &op) in t_vals.iter().zip(source_accs).zip(ops) {
         let s_val = s_acc.eval_ref(srow, ctx)?;
-        if !fast_values_equal(t_val, &s_val)? {
+        if !fast_values_match(t_val, &s_val, op)? {
             return Ok(false);
         }
     }

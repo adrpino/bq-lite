@@ -7,15 +7,20 @@ use chrono::{DateTime, NaiveDateTime, NaiveTime, Utc};
 use crate::ast::{Expr, Join, JoinConstraint, JoinKind};
 use crate::error::BqResult;
 use crate::executor::context::{ColSlot, EvalRow, ExecContext, RowRef, RowSchema};
-use crate::executor::evaluator::{eval_expr, eval_expr_ref, values_equal};
+use crate::executor::evaluator::{eval_expr, eval_expr_ref, values_distinct_eq, values_equal};
 use crate::types::BqValue;
 
-pub(in crate::executor) use super::joins_equi::extract_equi_pairs;
 pub(super) use super::joins_equi::on_has_equi_join;
+pub(in crate::executor) use super::joins_equi::{
+    extract_equi_plan, EquiBranch, EquiJoinPlan, EquiOp, EquiPair,
+};
+use super::joins_hash_or::run_disjunctive_hash_join;
 use super::joins_using::JoinOutputPlan;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::executor) enum JoinKey {
+    Null,
+    NaN,
     Bool(bool),
     Num(u64),
     String(String),
@@ -25,7 +30,13 @@ pub(in crate::executor) enum JoinKey {
     Timestamp(DateTime<Utc>),
 }
 
-enum KeyAccessor<'a> {
+pub(in crate::executor) enum KeySlot {
+    Key(JoinKey),
+    Skip,
+    Unhashable,
+}
+
+pub(super) enum KeyAccessor<'a> {
     ColSlot {
         schema: &'a Arc<RowSchema>,
         slot: usize,
@@ -39,7 +50,7 @@ impl<'a> KeyAccessor<'a> {
         clippy::wildcard_enum_match_arm,
         reason = "Only plain column idents and table.col paths resolve to direct column slots"
     )]
-    fn resolve(expr: &'a Expr, schema: &'a Arc<RowSchema>) -> Self {
+    pub(super) fn resolve(expr: &'a Expr, schema: &'a Arc<RowSchema>) -> Self {
         match expr {
             Expr::Ident(id) => {
                 if let Ok(Some(ColSlot::Col(slot))) = schema.lookup_ident_slot(&id.value) {
@@ -61,7 +72,11 @@ impl<'a> KeyAccessor<'a> {
     }
 
     #[inline]
-    fn eval_ref<'r>(&self, row: &'r EvalRow, ctx: &ExecContext<'_>) -> BqResult<Cow<'r, BqValue>> {
+    pub(super) fn eval_ref<'r>(
+        &self,
+        row: &'r EvalRow,
+        ctx: &ExecContext<'_>,
+    ) -> BqResult<Cow<'r, BqValue>> {
         match self {
             Self::ColSlot { schema, slot, expr } => {
                 if Arc::ptr_eq(&row.schema, schema) {
@@ -76,13 +91,13 @@ impl<'a> KeyAccessor<'a> {
     }
 }
 
-enum SingleKeyEval<'r> {
+pub(super) enum SingleKeyEval<'r> {
     Key(JoinKey, Cow<'r, BqValue>),
     HasNull,
     Unhashable,
 }
 
-enum MultiKeyEval<'r> {
+pub(super) enum MultiKeyEval<'r> {
     Keys(Vec<JoinKey>, Vec<Cow<'r, BqValue>>),
     HasNull,
     Unhashable,
@@ -108,50 +123,68 @@ pub(super) fn try_hash_join(
             }
         }
     }
-    let (pairs, pure_equi) = extract_equi_pairs(&join.constraint, left_schema, right_schema);
-    if pairs.is_empty() {
-        return Ok(None);
-    }
-    let left_accs: Vec<KeyAccessor<'_>> = pairs
-        .iter()
-        .map(|(le, _)| KeyAccessor::resolve(le, &left_schema.schema))
-        .collect();
-    let right_accs: Vec<KeyAccessor<'_>> = pairs
-        .iter()
-        .map(|(_, re)| KeyAccessor::resolve(re, &right_schema.schema))
-        .collect();
+    let equi_plan = extract_equi_plan(&join.constraint, left_schema, right_schema);
     let plan = JoinOutputPlan::new(&left_schema.schema, &right_schema.schema, &join.constraint);
-
-    if let ([left_acc], [right_acc]) = (left_accs.as_slice(), right_accs.as_slice()) {
-        run_single_key_hash_join(
+    match equi_plan {
+        EquiJoinPlan::None => Ok(None),
+        EquiJoinPlan::Conjunctive(branch) => {
+            let left_accs: Vec<KeyAccessor<'_>> = branch
+                .pairs
+                .iter()
+                .map(|p| KeyAccessor::resolve(&p.left, &left_schema.schema))
+                .collect();
+            let right_accs: Vec<KeyAccessor<'_>> = branch
+                .pairs
+                .iter()
+                .map(|p| KeyAccessor::resolve(&p.right, &right_schema.schema))
+                .collect();
+            let ops: Vec<EquiOp> = branch.pairs.iter().map(|p| p.op).collect();
+            if let ([left_acc], [right_acc], [op]) =
+                (left_accs.as_slice(), right_accs.as_slice(), ops.as_slice())
+            {
+                run_single_key_hash_join(
+                    left_rows,
+                    left_schema,
+                    right_rows,
+                    right_schema,
+                    join,
+                    branch.pure_equi,
+                    *op,
+                    (left_acc, right_acc),
+                    &plan,
+                    ctx,
+                )
+            } else {
+                run_multi_key_hash_join(
+                    left_rows,
+                    left_schema,
+                    right_rows,
+                    right_schema,
+                    join,
+                    branch.pure_equi,
+                    &ops,
+                    (&left_accs, &right_accs),
+                    &plan,
+                    ctx,
+                )
+            }
+        }
+        EquiJoinPlan::Disjunctive { branches, .. } => run_disjunctive_hash_join(
             left_rows,
             left_schema,
             right_rows,
             right_schema,
             join,
-            pure_equi,
-            (left_acc, right_acc),
+            &branches,
             &plan,
             ctx,
-        )
-    } else {
-        run_multi_key_hash_join(
-            left_rows,
-            left_schema,
-            right_rows,
-            right_schema,
-            join,
-            pure_equi,
-            (&left_accs, &right_accs),
-            &plan,
-            ctx,
-        )
+        ),
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Hash join probe needs left/right rows, schemas, join spec, accessors, output plan, and context"
+    reason = "Hash join probe needs left/right rows, schemas, join spec, op, accessors, output plan, and context"
 )]
 fn run_single_key_hash_join(
     left_rows: &[EvalRow],
@@ -160,6 +193,7 @@ fn run_single_key_hash_join(
     right_schema: &EvalRow,
     join: &Join,
     pure_equi: bool,
+    op: EquiOp,
     accs: (&KeyAccessor<'_>, &KeyAccessor<'_>),
     plan: &JoinOutputPlan,
     ctx: &ExecContext<'_>,
@@ -167,7 +201,7 @@ fn run_single_key_hash_join(
     let (left_acc, right_acc) = accs;
     let mut index: HashMap<JoinKey, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, rrow) in right_rows.iter().enumerate() {
-        match eval_single_key(right_acc, rrow, ctx)? {
+        match eval_single_key(right_acc, op, rrow, ctx)? {
             SingleKeyEval::Key(k, _) => index.entry(k).or_default().push(r_idx),
             SingleKeyEval::HasNull => {}
             SingleKeyEval::Unhashable => return Ok(None),
@@ -186,7 +220,7 @@ fn run_single_key_hash_join(
 
     for lrow in left_rows {
         let mut l_matched = false;
-        match eval_single_key(left_acc, lrow, ctx)? {
+        match eval_single_key(left_acc, op, lrow, ctx)? {
             SingleKeyEval::Key(key, lval) => {
                 if let Some(cands) = index.get(&key) {
                     for &r_idx in cands {
@@ -195,7 +229,7 @@ fn run_single_key_hash_join(
                         };
                         let matched = if pure_equi {
                             let rval = right_acc.eval_ref(rrow, ctx)?;
-                            fast_values_equal(lval.as_ref(), rval.as_ref())?
+                            fast_values_match(lval.as_ref(), rval.as_ref(), op)?
                         } else {
                             verify_on_predicate(&join.constraint, lrow, rrow, ctx)?
                         };
@@ -223,7 +257,7 @@ fn run_single_key_hash_join(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Multi-key hash join probe needs left/right rows, schemas, join spec, accessors, output plan, and context"
+    reason = "Multi-key hash join probe needs left/right rows, schemas, join spec, ops, accessors, output plan, and context"
 )]
 fn run_multi_key_hash_join(
     left_rows: &[EvalRow],
@@ -232,6 +266,7 @@ fn run_multi_key_hash_join(
     right_schema: &EvalRow,
     join: &Join,
     pure_equi: bool,
+    ops: &[EquiOp],
     accs: (&[KeyAccessor<'_>], &[KeyAccessor<'_>]),
     plan: &JoinOutputPlan,
     ctx: &ExecContext<'_>,
@@ -239,7 +274,7 @@ fn run_multi_key_hash_join(
     let (left_accs, right_accs) = accs;
     let mut index: HashMap<Vec<JoinKey>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, rrow) in right_rows.iter().enumerate() {
-        match eval_multi_key(right_accs, rrow, ctx)? {
+        match eval_multi_key(right_accs, ops, rrow, ctx)? {
             MultiKeyEval::Keys(keys, _) => index.entry(keys).or_default().push(r_idx),
             MultiKeyEval::HasNull => {}
             MultiKeyEval::Unhashable => return Ok(None),
@@ -257,7 +292,7 @@ fn run_multi_key_hash_join(
 
     for lrow in left_rows {
         let mut l_matched = false;
-        match eval_multi_key(left_accs, lrow, ctx)? {
+        match eval_multi_key(left_accs, ops, lrow, ctx)? {
             MultiKeyEval::Keys(keys, lvals) => {
                 if let Some(cands) = index.get(&keys) {
                     for &r_idx in cands {
@@ -265,7 +300,7 @@ fn run_multi_key_hash_join(
                             continue;
                         };
                         let matched = if pure_equi {
-                            verify_multi_equi(&lvals, right_accs, rrow, ctx)?
+                            verify_multi_equi(&lvals, right_accs, ops, rrow, ctx)?
                         } else {
                             verify_on_predicate(&join.constraint, lrow, rrow, ctx)?
                         };
@@ -291,7 +326,7 @@ fn run_multi_key_hash_join(
     Ok(Some(out))
 }
 
-fn append_unmatched_right(
+pub(super) fn append_unmatched_right(
     right_rows: &[EvalRow],
     right_matched: &[bool],
     left_null: &EvalRow,
@@ -308,15 +343,16 @@ fn append_unmatched_right(
     }
 }
 
-fn verify_multi_equi(
+pub(super) fn verify_multi_equi(
     lvals: &[Cow<'_, BqValue>],
     right_accs: &[KeyAccessor<'_>],
+    ops: &[EquiOp],
     rrow: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<bool> {
-    for (lv, racc) in lvals.iter().zip(right_accs) {
+    for ((lv, racc), &op) in lvals.iter().zip(right_accs).zip(ops) {
         let rv = racc.eval_ref(rrow, ctx)?;
-        if !fast_values_equal(lv.as_ref(), rv.as_ref())? {
+        if !fast_values_match(lv.as_ref(), rv.as_ref(), op)? {
             return Ok(false);
         }
     }
@@ -356,46 +392,88 @@ pub(in crate::executor) fn fast_values_equal(a: &BqValue, b: &BqValue) -> BqResu
 }
 
 #[inline]
-fn eval_single_key<'r>(
+pub(in crate::executor) fn fast_values_match(
+    a: &BqValue,
+    b: &BqValue,
+    op: EquiOp,
+) -> BqResult<bool> {
+    match op {
+        EquiOp::Eq => fast_values_equal(a, b),
+        EquiOp::NullSafeEq => {
+            if a.is_null() && b.is_null() {
+                Ok(true)
+            } else if a.is_null() || b.is_null() {
+                Ok(false)
+            } else {
+                fast_values_equal(a, b)
+            }
+        }
+        EquiOp::NotDistinct => match (a, b) {
+            (BqValue::Null, BqValue::Null) => Ok(true),
+            (BqValue::Null, _) | (_, BqValue::Null) => Ok(false),
+            (BqValue::Int64(x), BqValue::Int64(y)) => Ok(x == y),
+            (BqValue::String(x), BqValue::String(y)) => Ok(x == y),
+            (BqValue::Bool(x), BqValue::Bool(y)) => Ok(x == y),
+            (BqValue::Date(x), BqValue::Date(y)) => Ok(x == y),
+            (BqValue::Timestamp(x), BqValue::Timestamp(y)) => Ok(x == y),
+            (BqValue::Float64(x), BqValue::Float64(y)) if x.is_nan() && y.is_nan() => Ok(true),
+            _ => values_distinct_eq(a, b),
+        },
+    }
+}
+
+#[inline]
+pub(in crate::executor) fn value_to_join_key_for_op(val: &BqValue, op: EquiOp) -> KeySlot {
+    if val.is_null() {
+        return match op {
+            EquiOp::Eq => KeySlot::Skip,
+            EquiOp::NullSafeEq | EquiOp::NotDistinct => KeySlot::Key(JoinKey::Null),
+        };
+    }
+    if let BqValue::Float64(f) = val {
+        if f.is_nan() {
+            return match op {
+                EquiOp::NotDistinct => KeySlot::Key(JoinKey::NaN),
+                EquiOp::Eq | EquiOp::NullSafeEq => KeySlot::Skip,
+            };
+        }
+    }
+    value_to_join_key(val).map_or(KeySlot::Unhashable, KeySlot::Key)
+}
+
+#[inline]
+pub(super) fn eval_single_key<'r>(
     acc: &KeyAccessor<'_>,
+    op: EquiOp,
     row: &'r EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<SingleKeyEval<'r>> {
     let val = acc.eval_ref(row, ctx)?;
-    if val.is_null() {
-        return Ok(SingleKeyEval::HasNull);
-    }
-    if let BqValue::Float64(f) = val.as_ref() {
-        if f.is_nan() {
-            return Ok(SingleKeyEval::HasNull);
-        }
-    }
-    Ok(value_to_join_key(val.as_ref())
-        .map_or(SingleKeyEval::Unhashable, |k| SingleKeyEval::Key(k, val)))
+    Ok(match value_to_join_key_for_op(val.as_ref(), op) {
+        KeySlot::Key(k) => SingleKeyEval::Key(k, val),
+        KeySlot::Skip => SingleKeyEval::HasNull,
+        KeySlot::Unhashable => SingleKeyEval::Unhashable,
+    })
 }
 
-fn eval_multi_key<'r>(
+pub(super) fn eval_multi_key<'r>(
     accs: &[KeyAccessor<'_>],
+    ops: &[EquiOp],
     row: &'r EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqResult<MultiKeyEval<'r>> {
     let mut keys = Vec::with_capacity(accs.len());
     let mut vals = Vec::with_capacity(accs.len());
-    for acc in accs {
+    for (acc, &op) in accs.iter().zip(ops) {
         let val = acc.eval_ref(row, ctx)?;
-        if val.is_null() {
-            return Ok(MultiKeyEval::HasNull);
-        }
-        if let BqValue::Float64(f) = val.as_ref() {
-            if f.is_nan() {
-                return Ok(MultiKeyEval::HasNull);
+        match value_to_join_key_for_op(val.as_ref(), op) {
+            KeySlot::Key(k) => {
+                keys.push(k);
+                vals.push(val);
             }
+            KeySlot::Skip => return Ok(MultiKeyEval::HasNull),
+            KeySlot::Unhashable => return Ok(MultiKeyEval::Unhashable),
         }
-        let Some(k) = value_to_join_key(val.as_ref()) else {
-            return Ok(MultiKeyEval::Unhashable);
-        };
-        keys.push(k);
-        vals.push(val);
     }
     Ok(MultiKeyEval::Keys(keys, vals))
 }
