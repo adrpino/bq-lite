@@ -255,27 +255,110 @@ fn classify_compound_side(
     let Some(first) = parts.first() else {
         return ExprSide::Mixed;
     };
-    let in_l = parts.get(1).is_some_and(|p1| {
-        left_schema
+    // Match `resolve_compound_ident`: a qualified `alias.col` match takes precedence over an
+    // unqualified `struct_col.field` lookup on either side.
+    if let Some(p1) = parts.get(1) {
+        let qual_l = left_schema
             .resolve_qualified(&first.value, &p1.value)
-            .is_some()
-    }) || left_schema
+            .is_some();
+        let qual_r = right_schema
+            .resolve_qualified(&first.value, &p1.value)
+            .is_some();
+        match (qual_l, qual_r) {
+            (true, false) => return ExprSide::Left,
+            (false, true) => return ExprSide::Right,
+            (true, true) => return ExprSide::Mixed,
+            (false, false) => {}
+        }
+    }
+    let col_l = left_schema
         .resolve_ident(&first.value)
         .ok()
         .flatten()
         .is_some();
-    let in_r = parts.get(1).is_some_and(|p1| {
-        right_schema
-            .resolve_qualified(&first.value, &p1.value)
-            .is_some()
-    }) || right_schema
+    let col_r = right_schema
         .resolve_ident(&first.value)
         .ok()
         .flatten()
         .is_some();
-    match (in_l, in_r) {
+    match (col_l, col_r) {
         (true, false) => ExprSide::Left,
         (false, true) => ExprSide::Right,
         _ => ExprSide::Mixed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{BinaryOp, Expr};
+    use crate::executor::context::RowBinding;
+    use crate::types::{BqType, BqValue};
+
+    fn binding(qual: &str, name: &str, ty: BqType) -> RowBinding {
+        RowBinding {
+            qualifier: Some(qual.into()),
+            name: name.into(),
+            ty,
+            value: BqValue::Null,
+        }
+    }
+
+    fn compound(a: &str, b: &str) -> Expr {
+        Expr::CompoundIdent(vec![Ident::unquoted(a), Ident::unquoted(b)])
+    }
+
+    #[test]
+    fn alias_matching_other_side_column_extracts_equi_pair() {
+        let left = EvalRow::new(vec![
+            binding("s", "id", BqType::Int64),
+            binding("s", "s", BqType::String),
+        ]);
+        let right = EvalRow::new(vec![
+            binding("b", "r", BqType::Int64),
+            binding("b", "s", BqType::String),
+        ]);
+        let constraint = JoinConstraint::On(Box::new(Expr::Binary {
+            left: Box::new(compound("S", "id")),
+            op: BinaryOp::Eq,
+            right: Box::new(compound("b", "r")),
+        }));
+        let (pairs, pure_equi) = extract_equi_pairs(&constraint, &left, &right);
+        assert_eq!(pairs.len(), 1);
+        assert!(pure_equi);
+    }
+
+    #[test]
+    fn unqualified_struct_field_still_extracts_equi_pair() {
+        let left = EvalRow::new(vec![binding(
+            "a",
+            "meta",
+            BqType::Struct(vec![crate::types::StructField {
+                name: Some("id".to_owned()),
+                ty: BqType::Int64,
+            }]),
+        )]);
+        let right = EvalRow::new(vec![binding("b", "id", BqType::Int64)]);
+        let constraint = JoinConstraint::On(Box::new(Expr::Binary {
+            left: Box::new(compound("meta", "id")),
+            op: BinaryOp::Eq,
+            right: Box::new(compound("b", "id")),
+        }));
+        let (pairs, pure_equi) = extract_equi_pairs(&constraint, &left, &right);
+        assert_eq!(pairs.len(), 1);
+        assert!(pure_equi);
+    }
+
+    #[test]
+    fn duplicate_alias_on_both_sides_stays_mixed() {
+        let left = EvalRow::new(vec![binding("a", "id", BqType::Int64)]);
+        let right = EvalRow::new(vec![binding("a", "id", BqType::Int64)]);
+        let constraint = JoinConstraint::On(Box::new(Expr::Binary {
+            left: Box::new(compound("a", "id")),
+            op: BinaryOp::Eq,
+            right: Box::new(compound("a", "id")),
+        }));
+        let (pairs, _) = extract_equi_pairs(&constraint, &left, &right);
+        assert_eq!(pairs.len(), 0);
     }
 }
