@@ -137,6 +137,8 @@ pub struct DatasetMeta {
     pub access: Vec<serde_json::Value>,
     #[serde(default)]
     pub metadata_version: u64,
+    #[serde(skip)]
+    pub ephemeral: bool,
 }
 
 impl DatasetMeta {
@@ -157,6 +159,7 @@ impl DatasetMeta {
             default_table_expiration_ms: None,
             access: Vec::new(),
             metadata_version: 0,
+            ephemeral: false,
         }
     }
 

@@ -1,0 +1,16 @@
+bq-lite pre-bundled bqutil.fn community UDFs
+
+This directory contains a curated subset of community User-Defined Functions
+vendored from GoogleCloudPlatform/bigquery-utils:
+
+  Repository: https://github.com/GoogleCloudPlatform/bigquery-utils
+  Commit:     d5bde4fb0d2dbfa0477f1f2a6d87edda65bb7907
+  License:    Apache License, Version 2.0 (see LICENSE in this directory)
+
+Modifications from upstream .sqlx sources:
+  - Stripped Dataform `config { ... }` preamble.
+  - Mechanically expanded `${self()}` to `bqutil.fn.<name>` and
+    `${ref("<fn>")}` to `bqutil.fn.<fn>`.
+  - Ensured each statement ends with a trailing semicolon.
+
+Regenerate with: ./scripts/sync-bqutil.sh

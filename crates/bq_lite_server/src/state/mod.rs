@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bq_lite_core::catalog::{JobInfoProvider, JobMetadataEntry, TableRef};
+use bq_lite_core::catalog::TableRef;
 use bq_lite_core::storage::persist::PersistHandle;
 use bq_lite_core::storage::DEFAULT_DISK_CACHE_BYTES;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, QueryResult};
@@ -16,7 +16,7 @@ use parking_lot::{Mutex, RwLock};
 
 use jobs::{
     encode_single_job, evict_job_results_over_budget, load_persisted_jobs,
-    strip_duplicate_config_query,
+    strip_duplicate_config_query, ServerJobProvider,
 };
 pub use jobs::{ExtractJobStats, JobScriptMeta, JobStackFrame};
 pub use uploads::{ResumableUploadSession, DEFAULT_MAX_UPLOAD_BYTES};
@@ -118,40 +118,8 @@ pub struct ServerState {
     pub max_retained_result_bytes: usize,
     pub max_upload_bytes: usize,
     pub allow_local_file_uris: bool,
+    pub with_bqutil: bool,
     pub cors_origin: Option<String>,
-}
-
-#[derive(Debug)]
-struct ServerJobProvider {
-    jobs: Arc<RwLock<BTreeMap<String, JobRecord>>>,
-}
-
-impl JobInfoProvider for ServerJobProvider {
-    fn list_jobs(&self, project_id: &str) -> Vec<JobMetadataEntry> {
-        self.jobs
-            .read()
-            .values()
-            .filter(|j| j.project_id == project_id)
-            .map(|j| JobMetadataEntry {
-                project_id: j.project_id.clone(),
-                job_id: j.job_id.clone(),
-                job_type: if j.load_output_rows.is_some() {
-                    "LOAD".to_owned()
-                } else if j.query.is_some() {
-                    "QUERY".to_owned()
-                } else {
-                    "COPY".to_owned()
-                },
-                state: j.state.as_str().to_owned(),
-                query: j.query.clone(),
-                creation_time: j.created_at,
-                start_time: j.started_at,
-                end_time: j.ended_at,
-                total_bytes_processed: i64::try_from(j.total_bytes_processed).unwrap_or(i64::MAX),
-                error_message: j.error.as_ref().map(|e| e.message.clone()),
-            })
-            .collect()
-    }
 }
 
 impl ServerState {
@@ -234,6 +202,7 @@ impl ServerState {
             max_retained_result_bytes: DEFAULT_MAX_RETAINED_RESULT_BYTES,
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             allow_local_file_uris: false,
+            with_bqutil: false,
             cors_origin: None,
         }
     }
@@ -261,6 +230,14 @@ impl ServerState {
         self.allow_local_file_uris = allow;
         self.engine.write().set_allow_local_file_uris(allow);
         self
+    }
+
+    pub fn with_bqutil(mut self, enabled: bool) -> BqResult<Self> {
+        self.with_bqutil = enabled;
+        if enabled {
+            self.engine.write().load_bqutil()?;
+        }
+        Ok(self)
     }
 
     #[must_use]
@@ -544,6 +521,11 @@ impl ServerState {
         eng.set_job_provider(Arc::new(ServerJobProvider {
             jobs: Arc::clone(&self.jobs),
         }));
+        if self.with_bqutil {
+            if let Err(err) = eng.load_bqutil() {
+                tracing::error!(error = %err, "Failed to reload bqutil UDFs after reset");
+            }
+        }
         *self.engine.write() = eng;
         self.jobs.write().clear();
         self.job_order.write().clear();
