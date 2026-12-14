@@ -14,6 +14,7 @@ use crate::types::{BqStructFieldValue, BqValue};
 
 use super::exists_decorr::{try_build_correlated_exists, CorrelatedExistsPlan};
 use super::ops;
+use super::scalar_decorr::{try_build_correlated_scalar, CorrelatedScalarPlan, SubqueryKind};
 use super::subquery::eval_in_values;
 
 #[derive(Debug, Default)]
@@ -72,8 +73,16 @@ pub(super) enum CachedSubquery {
     Scalar {
         value: BqValue,
     },
+    ScalarCorrelated {
+        outer_schema: OuterSchemaKey,
+        plan: CorrelatedScalarPlan,
+    },
     Array {
         value: BqValue,
+    },
+    ArrayCorrelated {
+        outer_schema: OuterSchemaKey,
+        plan: CorrelatedScalarPlan,
     },
 }
 
@@ -250,6 +259,11 @@ pub(super) fn eval_scalar_subquery_cached(
             Some(CachedSubquery::Scalar { value }) => {
                 return Ok(value.clone());
             }
+            Some(CachedSubquery::ScalarCorrelated { outer_schema, plan })
+                if outer_schema.matches(row) =>
+            {
+                return plan.probe(row, ctx);
+            }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
         }
@@ -259,6 +273,19 @@ pub(super) fn eval_scalar_subquery_cached(
     if is_uncacheable {
         let res = execute_query(q, &ctx.with_outer(row_ref))?;
         return extract_scalar_result(res);
+    }
+    if let Some(plan) = try_build_correlated_scalar(q, SubqueryKind::Scalar, &row_ref.schema, ctx) {
+        let val = plan.probe(row, ctx)?;
+        if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
+            cache.entries.insert(
+                key,
+                CachedSubquery::ScalarCorrelated {
+                    outer_schema: OuterSchemaKey::from_row(row),
+                    plan,
+                },
+            );
+        }
+        return Ok(val);
     }
     let (res, cacheable) = execute_tracked(q, row_ref, ctx)?;
     let val = extract_scalar_result(res)?;
@@ -287,6 +314,11 @@ pub(super) fn eval_array_subquery_cached(
             Some(CachedSubquery::Array { value }) => {
                 return Ok(value.clone());
             }
+            Some(CachedSubquery::ArrayCorrelated { outer_schema, plan })
+                if outer_schema.matches(row) =>
+            {
+                return plan.probe(row, ctx);
+            }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
         }
@@ -296,6 +328,19 @@ pub(super) fn eval_array_subquery_cached(
     if is_uncacheable {
         let res = execute_query(q, &ctx.with_outer(row_ref))?;
         return extract_array_result(res);
+    }
+    if let Some(plan) = try_build_correlated_scalar(q, SubqueryKind::Array, &row_ref.schema, ctx) {
+        let val = plan.probe(row, ctx)?;
+        if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
+            cache.entries.insert(
+                key,
+                CachedSubquery::ArrayCorrelated {
+                    outer_schema: OuterSchemaKey::from_row(row),
+                    plan,
+                },
+            );
+        }
+        return Ok(val);
     }
     let (res, cacheable) = execute_tracked(q, row_ref, ctx)?;
     let val = extract_array_result(res)?;
