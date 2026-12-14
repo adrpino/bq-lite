@@ -107,8 +107,16 @@ pub(super) fn cross_product_filtered(
     if left_rows.is_empty() || right_rows.is_empty() {
         return Ok(Vec::new());
     }
+    let out_ncols = left_rows
+        .first()
+        .map_or(0, EvalRow::col_len)
+        .saturating_add(right_rows.first().map_or(0, EvalRow::col_len));
+    let product = left_rows.len().saturating_mul(right_rows.len());
+    if where_preds.is_empty() {
+        ctx.check_materialized_rows(product, out_ncols, "CROSS JOIN materialization")?;
+    }
     let init_cap = if where_preds.is_empty() {
-        left_rows.len().saturating_mul(right_rows.len())
+        product.min(65_536)
     } else {
         left_rows.len().min(4_096)
     };
@@ -150,6 +158,9 @@ pub(super) fn cross_product_filtered(
                 _ => RowSchema::concat(&lrow.schema, &rrow.schema),
             };
             out.push(EvalRow::combine_with_schema(lrow, rrow, schema));
+            if out.len() % 1_024 == 0 {
+                ctx.check_materialized_rows(out.len(), out_ncols, "CROSS JOIN materialization")?;
+            }
         }
     }
     Ok(out)
@@ -165,6 +176,7 @@ fn nested_loop_join(
 ) -> BqResult<Vec<EvalRow>> {
     let left_null = null_out_eval_row(left_schema);
     let right_null = null_out_eval_row(right_schema);
+    let out_ncols = left_schema.col_len().saturating_add(right_schema.col_len());
     let mut right_matched = vec![false; right_rows.len()];
     let mut out = Vec::new();
     let shared_on_schema = matches!(join.constraint, JoinConstraint::On(_))
@@ -198,6 +210,9 @@ fn nested_loop_join(
                         _ => RowSchema::concat(&lrow.schema, &rrow.schema),
                     };
                     out.push(EvalRow::combine_with_schema(lrow, rrow, schema));
+                    if out.len() % 1_024 == 0 {
+                        ctx.check_materialized_rows(out.len(), out_ncols, "JOIN materialization")?;
+                    }
                 }
             }
         } else {
@@ -208,6 +223,9 @@ fn nested_loop_join(
                         *slot = true;
                     }
                     out.push(joined);
+                    if out.len() % 1_024 == 0 {
+                        ctx.check_materialized_rows(out.len(), out_ncols, "JOIN materialization")?;
+                    }
                 }
             }
         }

@@ -283,6 +283,7 @@ fn collect_cross_from_source(
     let mut lrow = EvalRow::from_schema(Arc::clone(left_schema), Vec::new());
 
     source.for_each_row(ctx.storage, |raw_row| {
+        ctx.check_cancelled()?;
         if scan_limit.is_some_and(|lim| out.len() >= lim) {
             return Ok(false);
         }
@@ -298,7 +299,12 @@ fn collect_cross_from_source(
                     continue;
                 }
             }
-            out.push(projector.project_pair(&lrow, rrow, ctx)?);
+            let projected = projector.project_pair(&lrow, rrow, ctx)?;
+            let ncols = projected.col_len();
+            out.push(projected);
+            if out.len() % 1_024 == 0 {
+                ctx.check_materialized_rows(out.len(), ncols, "CROSS JOIN materialization")?;
+            }
             if scan_limit.is_some_and(|lim| out.len() >= lim) {
                 return Ok(false);
             }
@@ -325,6 +331,7 @@ fn collect_cross_from_slice(
     let mut out = Vec::with_capacity(scan_limit.unwrap_or(left_rows.len()).min(65_536));
 
     for lrow in left_rows {
+        ctx.check_cancelled()?;
         if scan_limit.is_some_and(|lim| out.len() >= lim) {
             break;
         }
@@ -339,7 +346,12 @@ fn collect_cross_from_slice(
                     continue;
                 }
             }
-            out.push(projector.project_pair(lrow, rrow, ctx)?);
+            let projected = projector.project_pair(lrow, rrow, ctx)?;
+            let ncols = projected.col_len();
+            out.push(projected);
+            if out.len() % 1_024 == 0 {
+                ctx.check_materialized_rows(out.len(), ncols, "CROSS JOIN materialization")?;
+            }
             if scan_limit.is_some_and(|lim| out.len() >= lim) {
                 break;
             }

@@ -108,8 +108,7 @@ impl Engine {
         self.governance.job_provider = Some(provider);
     }
 
-    /// Controls whether non-`gs://` local file URIs (`file://` or bare paths) are permitted in
-    /// `LOAD DATA`, `CREATE EXTERNAL TABLE`, and `EXPORT DATA`.
+    /// Controls whether non-`gs://` local file URIs are permitted in `LOAD`/`EXTERNAL`/`EXPORT`.
     pub const fn set_allow_local_file_uris(&mut self, allow: bool) {
         self.governance.allow_local_file_uris = allow;
     }
@@ -118,6 +117,11 @@ impl Engine {
     #[must_use]
     pub const fn allow_local_file_uris(&self) -> bool {
         self.governance.allow_local_file_uris
+    }
+
+    /// Sets the soft byte cap for materialized join/product buffers (`0` disables).
+    pub const fn set_max_materialized_bytes(&mut self, bytes: usize) {
+        self.governance.max_materialized_bytes = bytes;
     }
 
     /// Sets the session default time zone (`@@time_zone`, default `"UTC"`).

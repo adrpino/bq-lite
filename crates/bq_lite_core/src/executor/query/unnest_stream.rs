@@ -141,14 +141,33 @@ fn stream_unnest_rows(
     projector: &mut StreamProjector<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<EvalRow>> {
-    let mut out = Vec::with_capacity(scan_limit.unwrap_or(left_rows.len()));
+    let mut out = Vec::with_capacity(scan_limit.unwrap_or(left_rows.len()).min(65_536));
     let mut cached_null: Option<(Arc<RowSchema>, EvalRow)> = None;
+    let pre_eval_right = if let TableFactor::Unnest { expr, .. } = tail.unnest_factor {
+        if super::unnest_independence::unnest_is_independent_of_left(
+            expr,
+            projector.left_schema_ref,
+        ) {
+            Some(eval_table_factor(tail.unnest_factor, None, ctx)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     'outer: for lrow in left_rows {
+        ctx.check_cancelled()?;
         projector.doc_cache.fill(None);
-        let unnested = eval_table_factor(tail.unnest_factor, Some(lrow), ctx)?;
+        let owned_unnested;
+        let unnested: &[EvalRow] = if let Some(rows) = &pre_eval_right {
+            rows.as_slice()
+        } else {
+            owned_unnested = eval_table_factor(tail.unnest_factor, Some(lrow), ctx)?;
+            owned_unnested.as_slice()
+        };
         let mut matched_any = false;
-        for urow in &unnested {
+        for urow in unnested {
             let joined = RowRef::Joined {
                 left: lrow,
                 right: urow,
@@ -164,7 +183,12 @@ fn stream_unnest_rows(
                     continue;
                 }
             }
-            out.push(projector.project_pair(lrow, urow, ctx)?);
+            let projected = projector.project_pair(lrow, urow, ctx)?;
+            let ncols = projected.col_len();
+            out.push(projected);
+            if out.len() % 1_024 == 0 {
+                ctx.check_materialized_rows(out.len(), ncols, "UNNEST join materialization")?;
+            }
             if scan_limit.is_some_and(|cap| out.len() >= cap) {
                 break 'outer;
             }
@@ -180,7 +204,12 @@ fn stream_unnest_rows(
                     continue;
                 }
             }
-            out.push(projector.project_pair(lrow, null_unnest, ctx)?);
+            let projected = projector.project_pair(lrow, null_unnest, ctx)?;
+            let ncols = projected.col_len();
+            out.push(projected);
+            if out.len() % 1_024 == 0 {
+                ctx.check_materialized_rows(out.len(), ncols, "UNNEST join materialization")?;
+            }
             if scan_limit.is_some_and(|cap| out.len() >= cap) {
                 break 'outer;
             }
