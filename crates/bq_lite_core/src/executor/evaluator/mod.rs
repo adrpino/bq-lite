@@ -7,6 +7,8 @@ mod in_list_cache;
 mod lambda;
 mod literals;
 mod ops;
+mod scalar_decorr;
+mod scalar_decorr_index;
 mod subquery;
 mod subquery_cache;
 

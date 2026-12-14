@@ -9,6 +9,7 @@ mod agg_stream;
 mod agg_stream_eval;
 mod agg_stream_fuse;
 mod agg_stream_plan;
+mod bucket_eval;
 mod chunk_source;
 mod correlated_check;
 mod correlated_scope;
@@ -67,6 +68,10 @@ pub(in crate::executor) use self::schema::{
 };
 pub(in crate::executor) use self::stream_sink::try_stream_query_rows;
 pub(in crate::executor) use self::type_infer::infer_expr_type as infer_expr_type_public;
+pub(in crate::executor) use bucket_eval::{
+    eval_grouped_bucket_expr, eval_limit_offset_bounds_public, eval_non_agg_bucket,
+    expr_has_window_public, select_has_windows_public, select_uses_grouping_public,
+};
 pub(in crate::executor) use cte::eval_with_clause as eval_with_clause_public;
 pub(in crate::executor) use from::{
     eval_from_clause as eval_from_clause_public,

@@ -114,6 +114,45 @@ pub(super) fn split_where_predicates(
     Some(split)
 }
 
+pub(super) fn expr_is_inner_or_const(
+    expr: &Expr,
+    inner_schema: &RowSchema,
+    outer_schema: &RowSchema,
+    ctx: &ExecContext<'_>,
+    select_alias: Option<&str>,
+) -> bool {
+    if let Some(alias) = select_alias {
+        if let Expr::Ident(id) = unwrap_grouped(expr) {
+            if id.value.eq_ignore_ascii_case(alias) {
+                return true;
+            }
+        }
+    }
+    let env = ScopeEnv {
+        inner: inner_schema,
+        outer: outer_schema,
+        ctx,
+    };
+    matches!(
+        env.classify(expr),
+        ExprScope::Constant | ExprScope::InnerOnly
+    )
+}
+
+pub(super) fn expr_is_const(
+    expr: &Expr,
+    inner_schema: &RowSchema,
+    outer_schema: &RowSchema,
+    ctx: &ExecContext<'_>,
+) -> bool {
+    let env = ScopeEnv {
+        inner: inner_schema,
+        outer: outer_schema,
+        ctx,
+    };
+    matches!(env.classify(expr), ExprScope::Constant)
+}
+
 fn schema_matches_ident(schema: &RowSchema, name: &str) -> bool {
     if !matches!(schema.lookup_ident_slot(name), Ok(None)) {
         return true;
@@ -161,7 +200,6 @@ impl ScopeEnv<'_> {
                 .inner
                 .lookup_qualified_slot(&first.value, &second.value)
                 .is_some()
-                || schema_matches_ident(self.inner, &first.value)
             {
                 return ExprScope::InnerOnly;
             }
@@ -169,7 +207,6 @@ impl ScopeEnv<'_> {
                 .outer
                 .lookup_qualified_slot(&first.value, &second.value)
                 .is_some()
-                || schema_matches_ident(self.outer, &first.value)
             {
                 return ExprScope::OuterOnly;
             }
@@ -211,9 +248,24 @@ impl ScopeEnv<'_> {
         if fc.over.is_some() || is_impure_fn_name(fn_name) {
             return ExprScope::Unsupported;
         }
-        fc.args.iter().fold(ExprScope::Constant, |acc, a| {
-            acc.combine(self.classify(&a.expr))
-        })
+        let mut scope = fc.args.iter().fold(ExprScope::Constant, |acc, a| {
+            let arg_scope = if matches!(unwrap_grouped(&a.expr), Expr::Star) {
+                ExprScope::InnerOnly
+            } else {
+                self.classify(&a.expr)
+            };
+            acc.combine(arg_scope)
+        });
+        for ob in &fc.order_by {
+            scope = scope.combine(self.classify(&ob.expr));
+        }
+        if let Some(ref lim) = fc.limit {
+            scope = scope.combine(self.classify(lim));
+        }
+        if let Some((_, ref having_expr)) = fc.having {
+            scope = scope.combine(self.classify(having_expr));
+        }
+        scope
     }
 
     fn classify(self, expr: &Expr) -> ExprScope {
