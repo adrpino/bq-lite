@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header::IF_MATCH, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bq_lite_core::catalog::DatasetMeta;
@@ -207,23 +207,26 @@ pub(super) async fn insert_dataset(
 pub(super) async fn patch_dataset(
     State(state): State<ServerState>,
     Path((project_id, dataset_id)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(body): Json<JsonValue>,
 ) -> Response {
-    update_dataset_impl(&state, &project_id, &dataset_id, &body, false)
+    update_dataset_impl(&state, &project_id, &dataset_id, &headers, &body, false)
 }
 
 pub(super) async fn put_dataset(
     State(state): State<ServerState>,
     Path((project_id, dataset_id)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(body): Json<JsonValue>,
 ) -> Response {
-    update_dataset_impl(&state, &project_id, &dataset_id, &body, true)
+    update_dataset_impl(&state, &project_id, &dataset_id, &headers, &body, true)
 }
 
 fn update_dataset_impl(
     state: &ServerState,
     project_id: &str,
     dataset_id: &str,
+    headers: &HeaderMap,
     body: &JsonValue,
     is_put: bool,
 ) -> Response {
@@ -231,6 +234,10 @@ fn update_dataset_impl(
         let mut eng = state.engine.write();
         match eng.catalog_mut().get_dataset_mut(project_id, dataset_id) {
             Ok(ds) => {
+                let current_etag = dataset_etag(project_id, ds);
+                if !if_match_satisfied(headers, &current_etag) {
+                    return precondition_failed_response();
+                }
                 apply_dataset_updates(ds, body, is_put);
                 dataset_json(project_id, ds)
             }
@@ -239,6 +246,48 @@ fn update_dataset_impl(
     };
     state.persist_if_enabled();
     Json(resp_json).into_response()
+}
+
+fn dataset_etag(project_id: &str, ds: &DatasetMeta) -> String {
+    let ms = ds.created_at.timestamp_millis();
+    format!("\"{project_id}:{}:{ms}:{}\"", ds.name, ds.metadata_version)
+}
+
+fn if_match_satisfied(headers: &HeaderMap, current_etag: &str) -> bool {
+    let Some(raw) = headers.get(IF_MATCH) else {
+        return true;
+    };
+    let Ok(val) = raw.to_str() else {
+        return false;
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    let current_unquoted = current_etag.trim_matches('"');
+    trimmed.split(',').any(|cand| {
+        let c = cand
+            .trim()
+            .strip_prefix("W/")
+            .unwrap_or_else(|| cand.trim());
+        c == current_etag || c.trim_matches('"') == current_unquoted
+    })
+}
+
+fn precondition_failed_response() -> Response {
+    let body = json!({
+        "error": {
+            "code": 412,
+            "message": "Precondition Failed",
+            "errors": [{
+                "message": "Precondition Failed",
+                "domain": "global",
+                "reason": "conditionNotMet",
+            }],
+            "status": "FAILED_PRECONDITION",
+        }
+    });
+    (StatusCode::PRECONDITION_FAILED, Json(body)).into_response()
 }
 
 fn apply_dataset_updates(ds: &mut DatasetMeta, body: &JsonValue, is_put: bool) {
@@ -269,6 +318,7 @@ fn apply_dataset_updates(ds: &mut DatasetMeta, body: &JsonValue, is_put: bool) {
     } else if is_put {
         ds.access.clear();
     }
+    ds.metadata_version = ds.metadata_version.wrapping_add(1);
 }
 
 pub(super) fn apply_opt_str_field(
@@ -335,7 +385,7 @@ fn dataset_json(project_id: &str, ds: &DatasetMeta) -> JsonValue {
     };
     let mut out = json!({
         "kind": "bigquery#dataset",
-        "etag": format!("\"{project_id}:{}:{ms}\"", ds.name),
+        "etag": dataset_etag(project_id, ds),
         "id": format!("{project_id}:{}", ds.name),
         "selfLink": format!("/bigquery/v2/projects/{project_id}/datasets/{}", ds.name),
         "datasetReference": {

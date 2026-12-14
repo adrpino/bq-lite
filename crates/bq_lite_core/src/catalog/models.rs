@@ -135,6 +135,8 @@ pub struct DatasetMeta {
     pub default_table_expiration_ms: Option<i64>,
     #[serde(default)]
     pub access: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub metadata_version: u64,
 }
 
 impl DatasetMeta {
@@ -154,6 +156,7 @@ impl DatasetMeta {
             labels: BTreeMap::new(),
             default_table_expiration_ms: None,
             access: Vec::new(),
+            metadata_version: 0,
         }
     }
 
