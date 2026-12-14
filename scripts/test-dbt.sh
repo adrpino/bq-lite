@@ -7,16 +7,19 @@ cd "$ROOT_DIR"
 CACHE_DIR="${BQ_LITE_SDK_CACHE:-/tmp/bq-lite-sdk-cache}"
 mkdir -p "$CACHE_DIR"
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
+SERVER_BIN="$TARGET_DIR/debug/bq-lite-server"
+echo "==> Building bq-lite-server"
+cargo build -p bq-lite-server
+
 SERVER_PID=""
 if [ -n "${BQ_LITE_ENDPOINT:-}" ]; then
     ENDPOINT="$BQ_LITE_ENDPOINT"
 else
-    echo "==> Building bq-lite-server"
-    cargo build -p bq-lite-server
     PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
     GRPC_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
     LOG_FILE="$CACHE_DIR/dbt_server.log"
-    "$ROOT_DIR/target/debug/bq-lite-server" --port "$PORT" --grpc-port "$GRPC_PORT" --project test-proj --memory >"$LOG_FILE" 2>&1 &
+    "$SERVER_BIN" --port "$PORT" --grpc-port "$GRPC_PORT" --project test-proj --memory >"$LOG_FILE" 2>&1 &
     SERVER_PID=$!
     ENDPOINT="http://127.0.0.1:$PORT"
 
@@ -46,6 +49,17 @@ if [ ! -x "$DBT_VENV/bin/dbt" ]; then
     SSL_CERT_FILE="$CERT_PATH" "$DBT_VENV/bin/pip" install --quiet dbt-bigquery
 fi
 
+# Zero-credential auth (issue #82): dbt finds credentials through Application Default
+# Credentials, served by bq-lite's mock metadata server. Hide any gcloud login on this machine.
+ENDPOINT_AUTHORITY="${ENDPOINT#http://}"
+ENDPOINT_HOST="${ENDPOINT_AUTHORITY%:*}"
+ENDPOINT_PORT="${ENDPOINT_AUTHORITY##*:}"
+unset GOOGLE_APPLICATION_CREDENTIALS
+export CLOUDSDK_CONFIG="$CACHE_DIR/gcloud_config"
+rm -rf "$CLOUDSDK_CONFIG"
+mkdir -p "$CLOUDSDK_CONFIG"
+eval "$("$SERVER_BIN" --host "$ENDPOINT_HOST" --port "$ENDPOINT_PORT" --project test-proj env)"
+
 DBT_PROJ="$CACHE_DIR/dbt_advanced_proj"
 rm -rf "$DBT_PROJ"
 mkdir -p "$DBT_PROJ/models" "$DBT_PROJ/seeds" "$DBT_PROJ/snapshots" "$DBT_PROJ/macros" "$DBT_PROJ/tests"
@@ -72,11 +86,18 @@ bqlite_adv:
   outputs:
     dev:
       type: bigquery
+      method: oauth
+      project: test-proj
+      dataset: dbt_adv
+      threads: 4
+      api_endpoint: "$ENDPOINT"
+    static_token:
+      type: bigquery
       method: oauth-secrets
       token: "local-token"
       project: test-proj
       dataset: dbt_adv
-      threads: 4
+      threads: 1
       api_endpoint: "$ENDPOINT"
 YAML
 
@@ -251,8 +272,19 @@ SELECT * FROM {{ ref('stg_customers') }}
 SQL
 
 run_dbt() {
-    (cd "$DBT_PROJ" && GOOGLE_OAUTH_ACCESS_TOKEN="local-token" "$DBT_VENV/bin/dbt" "$@" --profiles-dir "$DBT_PROJ")
+    (cd "$DBT_PROJ" && "$DBT_VENV/bin/dbt" "$@" --profiles-dir "$DBT_PROJ")
 }
+
+echo "==> Phase 0: Credentials come from the bq-lite metadata server"
+"$DBT_VENV/bin/python" - <<'PY'
+import google.auth
+from google.auth.compute_engine import credentials as gce
+
+credentials, project = google.auth.default()
+assert isinstance(credentials, gce.Credentials), type(credentials)
+assert project == "test-proj", project
+PY
+run_dbt debug
 
 echo "==> Phase 1: Initial dbt build (seeds + models + snapshots + tests, threads=4)"
 run_dbt build
@@ -331,5 +363,28 @@ PY
 echo "==> Phase 4: Full refresh & idempotent dbt build"
 run_dbt run --full-refresh --vars '{"batch": 2}'
 run_dbt build --vars '{"batch": 2}'
+
+echo "==> Phase 5: Machine with a gcloud login: dummy service account via GOOGLE_APPLICATION_CREDENTIALS"
+# A gcloud ADC file takes precedence over the metadata server; its refresh token is never used here.
+cat >"$CLOUDSDK_CONFIG/application_default_credentials.json" <<'JSON'
+{"type": "authorized_user", "client_id": "unused", "client_secret": "unused", "refresh_token": "unused"}
+JSON
+"$SERVER_BIN" --host "$ENDPOINT_HOST" --port "$ENDPOINT_PORT" --project test-proj env --credentials-json >"$CACHE_DIR/bq-lite-adc.json"
+export GOOGLE_APPLICATION_CREDENTIALS="$CACHE_DIR/bq-lite-adc.json"
+"$DBT_VENV/bin/python" - <<'PY'
+import google.auth
+from google.oauth2 import service_account
+
+credentials, _ = google.auth.default()
+assert isinstance(credentials, service_account.Credentials), type(credentials)
+PY
+run_dbt debug
+run_dbt build --vars '{"batch": 2}'
+unset GOOGLE_APPLICATION_CREDENTIALS
+rm -f "$CLOUDSDK_CONFIG/application_default_credentials.json"
+
+echo "==> Phase 6: Static token profile (method: oauth-secrets)"
+run_dbt debug --target static_token
+run_dbt run --target static_token --vars '{"batch": 2}'
 
 echo "==> Advanced dbt-bigquery E2E suite PASSED"

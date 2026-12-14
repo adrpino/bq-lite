@@ -1,9 +1,11 @@
 mod datasets;
+mod discovery;
 mod gcs;
 mod job_json;
 mod jobs_copy;
 mod jobs_queries;
 mod load_arrow;
+mod metadata;
 mod params;
 mod resumable;
 mod routines;
@@ -42,10 +44,15 @@ pub fn build_router(state: ServerState) -> Router {
         )
         .route("/token", post(mock_oauth_token))
         .route("/oauth2/v4/token", post(mock_oauth_token))
-        .route("/discovery/v1/apis/bigquery/v2/rest", get(discovery_stub))
+        .route(
+            "/discovery/v1/apis/bigquery/v2/rest",
+            get(discovery::bigquery_v2_discovery),
+        )
+        .route("/$discovery/rest", get(discovery::bigquery_v2_discovery))
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/_bqlite/reset", post(reset_state))
+        .merge(metadata::metadata_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cors_middleware,
@@ -165,15 +172,6 @@ async fn mock_oauth_token() -> Response {
         "access_token": "bq-lite-mock-token",
         "token_type": "Bearer",
         "expires_in": 3600,
-    }))
-    .into_response()
-}
-
-async fn discovery_stub() -> Response {
-    Json(json!({
-        "kind": "discovery#restDescription",
-        "name": "bigquery",
-        "version": "v2",
     }))
     .into_response()
 }
