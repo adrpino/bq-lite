@@ -61,10 +61,12 @@ impl StreamBounds {
     }
 }
 
-/// Unified chunked scan source over either a concrete table or a (possibly spilled) CTE.
+/// Unified chunked scan source over a concrete table, a (possibly spilled) CTE, or an in-memory
+/// row list (such as a standalone `UNNEST(...)`).
 pub(super) enum ChunkSource {
     Table(TableRef),
     Cte(CteData),
+    Rows(Vec<Row>),
 }
 
 impl ChunkSource {
@@ -87,16 +89,47 @@ impl ChunkSource {
                 Ok(())
             }
             Self::Cte(cte) => cte.for_each_row_slice(f),
+            Self::Rows(rows) => {
+                for row in rows {
+                    if !f(row)? {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
 
+fn resolve_unnest_chunk_source(
+    factor: &TableFactor,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Option<(ChunkSource, Arc<RowSchema>)>> {
+    let rows = eval_table_factor(factor, None, ctx)?;
+    let schema = match rows.first() {
+        Some(first) => Arc::clone(&first.schema),
+        None => infer_table_factor_schema(factor, None, ctx)?.schema,
+    };
+    if rows
+        .iter()
+        .any(|r| !r.pseudo_values.is_empty() || !Arc::ptr_eq(&r.schema, &schema))
+    {
+        return Ok(None);
+    }
+    let raw_rows: Vec<Row> = rows.into_iter().map(|r| r.values).collect();
+    Ok(Some((ChunkSource::Rows(raw_rows), schema)))
+}
+
 /// Resolves a plain `TableFactor::Table` (either a CTE or a concrete table without policies,
-/// column masking, time-travel, tablesample, or wildcard suffix) into a streaming [`ChunkSource`].
+/// column masking, time-travel, tablesample, or wildcard suffix) or a standalone
+/// `TableFactor::Unnest` (without pseudo-columns) into a streaming [`ChunkSource`].
 pub(super) fn resolve_chunk_source(
     factor: &TableFactor,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Option<(ChunkSource, Arc<RowSchema>)>> {
+    if matches!(factor, TableFactor::Unnest { .. }) {
+        return resolve_unnest_chunk_source(factor, ctx);
+    }
     let TableFactor::Table {
         name,
         alias,
@@ -180,6 +213,7 @@ pub(super) enum StreamedFrom<'a, 'ctx> {
         source: ChunkSource,
         left_schema: Arc<RowSchema>,
         right_rows: Vec<EvalRow>,
+        on_expr: Option<&'a Expr>,
     },
     CorrelatedUnnest {
         source: ChunkSource,
@@ -352,6 +386,7 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                 source,
                 left_schema,
                 right_rows,
+                on_expr: None,
             },
             combined,
         )))
@@ -376,10 +411,18 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
         let TableFactor::Unnest { expr, .. } = tail.unnest_factor else {
             return Ok(None);
         };
-        if !tail.is_left_outer
-            && tail.on_expr.is_none()
-            && unnest_is_independent_of_left(expr, &left_schema)
-        {
+        let left_schema_row = EvalRow::from_schema(
+            Arc::clone(&left_schema),
+            vec![crate::types::BqValue::Null; left_schema.cols.len()],
+        );
+        if !tail.is_left_outer && unnest_is_independent_of_left(expr, &left_schema) {
+            if tail.on_expr.is_some() {
+                let right_schema =
+                    infer_table_factor_schema(tail.unnest_factor, Some(&left_schema_row), ctx)?;
+                if unnest_tail_prefers_hash_join(&tail, &left_schema_row, &right_schema) {
+                    return Ok(None);
+                }
+            }
             let right_rows = eval_table_factor(tail.unnest_factor, None, ctx)?;
             let right_schema = right_rows.first().map(null_out_eval_row).map_or_else(
                 || infer_table_factor_schema(tail.unnest_factor, None, ctx),
@@ -391,14 +434,11 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                     source,
                     left_schema,
                     right_rows,
+                    on_expr: tail.on_expr,
                 },
                 combined,
             )));
         }
-        let left_schema_row = EvalRow::from_schema(
-            Arc::clone(&left_schema),
-            vec![crate::types::BqValue::Null; left_schema.cols.len()],
-        );
         let right_schema =
             infer_table_factor_schema(tail.unnest_factor, Some(&left_schema_row), ctx)?;
         if unnest_tail_prefers_hash_join(&tail, &left_schema_row, &right_schema) {
@@ -470,18 +510,27 @@ impl<'a, 'ctx> StreamedFrom<'a, 'ctx> {
                 source,
                 left_schema,
                 right_rows,
+                on_expr,
             } => {
                 if right_rows.is_empty() {
                     return Ok(());
                 }
                 let mut lrow = EvalRow::from_schema(left_schema, Vec::new());
                 source.for_each_row(ctx.storage, |raw_row| {
+                    ctx.check_cancelled()?;
                     lrow.values.clone_from(raw_row);
                     for rrow in &right_rows {
-                        if !f(RowRef::Joined {
+                        let joined = RowRef::Joined {
                             left: &lrow,
                             right: rrow,
-                        })? {
+                        };
+                        if let Some(on_e) = on_expr {
+                            let val = crate::executor::evaluator::eval_expr_ref(on_e, joined, ctx)?;
+                            if !expect_bool_predicate(&val, "JOIN ON")? {
+                                continue;
+                            }
+                        }
+                        if !f(joined)? {
                             return Ok(false);
                         }
                     }

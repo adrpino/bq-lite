@@ -52,6 +52,10 @@ impl Default for ScriptBindings<'_> {
     }
 }
 
+/// Default soft cap (512 MiB) on materialized join / cross-product buffers before failing
+/// cleanly with a resource-exceeded error instead of letting the process be OOM-killed.
+const DEFAULT_MAX_MATERIALIZED_BYTES: usize = 512 * 1024 * 1024;
+
 /// Session governance and metadata provider configuration shared between [`crate::Engine`] and [`ExecContext`].
 #[derive(Debug, Clone)]
 pub(in crate::executor) struct GovernanceConfig {
@@ -63,6 +67,7 @@ pub(in crate::executor) struct GovernanceConfig {
     pub default_time_zone: String,
     pub default_tz: crate::types::BqTimezone,
     pub allow_local_file_uris: bool,
+    pub max_materialized_bytes: usize,
     pub progress: Option<Arc<super::query_plan::QueryProgress>>,
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -78,6 +83,7 @@ impl Default for GovernanceConfig {
             default_time_zone: "UTC".to_owned(),
             default_tz: crate::types::BqTimezone::Utc,
             allow_local_file_uris: true,
+            max_materialized_bytes: DEFAULT_MAX_MATERIALIZED_BYTES,
             progress: None,
             cancel: None,
         }
@@ -420,6 +426,32 @@ impl<'a> ExecContext<'a> {
         }
     }
 
+    /// Checks whether materializing `row_count` rows of `ncols` columns would exceed the
+    /// configured materialization memory cap, returning a resource-exceeded error instead of OOM.
+    pub(crate) fn check_materialized_rows(
+        &self,
+        row_count: usize,
+        ncols: usize,
+        op: &str,
+    ) -> crate::error::BqResult<()> {
+        let limit = self.governance.max_materialized_bytes;
+        if limit == 0 || row_count == 0 {
+            return Ok(());
+        }
+        let per_row =
+            size_of::<EvalRow>().saturating_add(ncols.saturating_mul(size_of::<BqValue>()));
+        let est_bytes = row_count.saturating_mul(per_row);
+        if est_bytes > limit {
+            return Err(crate::error::BqError::query(format!(
+                "Resources exceeded during query execution: {op} requires ~{} ({row_count} rows), \
+                 exceeding the {} materialization limit",
+                format_byte_budget(est_bytes),
+                format_byte_budget(limit),
+            )));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub(super) fn with_outer_tracked<'b>(
         &'b self,
@@ -447,6 +479,18 @@ impl<'a> ExecContext<'a> {
             subquery_cache: RefCell::new(SubqueryCache::default()),
             active_frames: RefCell::new(self.active_frames.borrow().clone()),
         }
+    }
+}
+
+fn format_byte_budget(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    const KIB: usize = 1024;
+    if bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
