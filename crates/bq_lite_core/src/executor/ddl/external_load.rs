@@ -298,6 +298,7 @@ pub(super) fn exec_alter_schema(
         ds.friendly_name = Some(fname.clone());
     }
     ds.options.extend(evaluated);
+    ds.metadata_version = ds.metadata_version.wrapping_add(1);
     Ok(QueryResult::empty())
 }
 
