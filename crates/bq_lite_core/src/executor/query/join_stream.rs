@@ -11,8 +11,13 @@ use crate::types::BqValue;
 use super::chunk_source::{resolve_chunk_source, ChunkSource};
 use super::cross_stream::is_correlated_array_for_schema;
 use super::from::eval_table_factor;
-use super::join_stream_probe::{probe_chain, probe_single_equi_ref, JoinRowScratch};
-use super::joins_hash::{extract_equi_pairs, value_to_join_key, JoinKey};
+use super::join_stream_probe::{
+    probe_chain, probe_single_equi_ref, JoinRowScratch, StreamSeenState,
+};
+use super::joins_hash::{
+    extract_equi_plan, value_to_join_key_for_op, EquiBranch, EquiJoinPlan, EquiOp, EquiPair,
+    JoinKey, KeySlot,
+};
 use super::joins_using::JoinOutputPlan;
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
 use super::unnest_independence::unnest_is_independent_of_left;
@@ -104,16 +109,38 @@ impl OwnedKeyAcc {
     }
 }
 
-pub(super) enum StreamHashIndex {
+pub(super) enum StreamBranchIndex {
     Single {
         left_acc: OwnedKeyAcc,
         right_acc: OwnedKeyAcc,
+        op: EquiOp,
+        pure_equi: bool,
         map: HashMap<JoinKey, Vec<usize>>,
     },
     Multi {
         left_accs: Vec<OwnedKeyAcc>,
         right_accs: Vec<OwnedKeyAcc>,
+        ops: Vec<EquiOp>,
+        pure_equi: bool,
         map: HashMap<Vec<JoinKey>, Vec<usize>>,
+    },
+}
+
+pub(super) enum StreamHashIndex {
+    Single {
+        left_acc: OwnedKeyAcc,
+        right_acc: OwnedKeyAcc,
+        op: EquiOp,
+        map: HashMap<JoinKey, Vec<usize>>,
+    },
+    Multi {
+        left_accs: Vec<OwnedKeyAcc>,
+        right_accs: Vec<OwnedKeyAcc>,
+        ops: Vec<EquiOp>,
+        map: HashMap<Vec<JoinKey>, Vec<usize>>,
+    },
+    Disjunctive {
+        branches: Vec<StreamBranchIndex>,
     },
 }
 
@@ -147,13 +174,23 @@ impl JoinStreamPlan<'_> {
         ctx: &ExecContext<'_>,
         mut f: impl FnMut(&EvalRow) -> BqResult<bool>,
     ) -> BqResult<()> {
+        let mut seen_states: Vec<StreamSeenState> = self
+            .steps
+            .iter()
+            .map(|step| match step.index {
+                StreamHashIndex::Disjunctive { .. } => StreamSeenState::new(step.right_rows.len()),
+                StreamHashIndex::Single { .. } | StreamHashIndex::Multi { .. } => {
+                    StreamSeenState::new(0)
+                }
+            })
+            .collect();
         let mut keep_going = true;
         self.source.for_each_row(ctx.storage, |raw_row| {
             if !keep_going {
                 return Ok(false);
             }
             let lrow = EvalRow::from_schema(Arc::clone(&self.left_schema), raw_row.clone());
-            keep_going = probe_chain(&self.steps, &lrow, ctx, &mut f)?;
+            keep_going = probe_chain(&self.steps, &mut seen_states, &lrow, ctx, &mut f)?;
             Ok(keep_going)
         })
     }
@@ -267,16 +304,36 @@ fn build_join_step<'a>(
         }
     }
 
-    let (pairs, pure_equi) = extract_equi_pairs(&join.constraint, &left_schema_row, &right_schema);
-    if pairs.is_empty() {
-        return Ok(None);
-    }
-
-    let Some(index) =
-        build_stream_index(pairs, left_schema, &right_schema.schema, &right_rows, ctx)?
-    else {
-        return Ok(None);
-    };
+    let (index, pure_equi) =
+        match extract_equi_plan(&join.constraint, &left_schema_row, &right_schema) {
+            EquiJoinPlan::None => return Ok(None),
+            EquiJoinPlan::Conjunctive(branch) => {
+                let Some(idx) = build_stream_index(
+                    branch.pairs,
+                    left_schema,
+                    &right_schema.schema,
+                    &right_rows,
+                    ctx,
+                )?
+                else {
+                    return Ok(None);
+                };
+                (idx, branch.pure_equi)
+            }
+            EquiJoinPlan::Disjunctive { branches, all_pure } => {
+                let Some(idx) = build_disjunctive_stream_index(
+                    branches,
+                    left_schema,
+                    &right_schema.schema,
+                    &right_rows,
+                    ctx,
+                )?
+                else {
+                    return Ok(None);
+                };
+                (idx, all_pure)
+            }
+        };
 
     let right_null = null_out_eval_row(&right_schema);
     let plan = JoinOutputPlan::new(left_schema, &right_schema.schema, &join.constraint);
@@ -291,7 +348,7 @@ fn build_join_step<'a>(
 }
 
 fn build_stream_index(
-    pairs: Vec<(Expr, Expr)>,
+    pairs: Vec<EquiPair>,
     left_schema: &Arc<RowSchema>,
     right_schema: &Arc<RowSchema>,
     right_rows: &[EvalRow],
@@ -299,49 +356,50 @@ fn build_stream_index(
 ) -> BqResult<Option<StreamHashIndex>> {
     if pairs.len() == 1 {
         let mut iter = pairs.into_iter();
-        let Some((le, re)) = iter.next() else {
+        let Some(pair) = iter.next() else {
             return Ok(None);
         };
-        let left_acc = OwnedKeyAcc::resolve(le, left_schema);
-        let right_acc = OwnedKeyAcc::resolve(re, right_schema);
+        let left_acc = OwnedKeyAcc::resolve(pair.left, left_schema);
+        let right_acc = OwnedKeyAcc::resolve(pair.right, right_schema);
         let mut map: HashMap<JoinKey, Vec<usize>> = HashMap::with_capacity(right_rows.len());
         for (r_idx, rrow) in right_rows.iter().enumerate() {
             let val = right_acc.eval_ref(rrow, ctx)?;
-            if is_null_or_nan(val.as_ref()) {
-                continue;
+            match value_to_join_key_for_op(val.as_ref(), pair.op) {
+                KeySlot::Key(k) => map.entry(k).or_default().push(r_idx),
+                KeySlot::Skip => {}
+                KeySlot::Unhashable => return Ok(None),
             }
-            let Some(k) = value_to_join_key(val.as_ref()) else {
-                return Ok(None);
-            };
-            map.entry(k).or_default().push(r_idx);
         }
         return Ok(Some(StreamHashIndex::Single {
             left_acc,
             right_acc,
+            op: pair.op,
             map,
         }));
     }
 
     let mut left_accs = Vec::with_capacity(pairs.len());
     let mut right_accs = Vec::with_capacity(pairs.len());
-    for (le, re) in pairs {
-        left_accs.push(OwnedKeyAcc::resolve(le, left_schema));
-        right_accs.push(OwnedKeyAcc::resolve(re, right_schema));
+    let mut ops = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        left_accs.push(OwnedKeyAcc::resolve(pair.left, left_schema));
+        right_accs.push(OwnedKeyAcc::resolve(pair.right, right_schema));
+        ops.push(pair.op);
     }
     let mut map: HashMap<Vec<JoinKey>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, rrow) in right_rows.iter().enumerate() {
         let mut keys = Vec::with_capacity(right_accs.len());
         let mut skip = false;
-        for racc in &right_accs {
+        for (racc, &op) in right_accs.iter().zip(&ops) {
             let val = racc.eval_ref(rrow, ctx)?;
-            if is_null_or_nan(val.as_ref()) {
-                skip = true;
-                break;
+            match value_to_join_key_for_op(val.as_ref(), op) {
+                KeySlot::Key(k) => keys.push(k),
+                KeySlot::Skip => {
+                    skip = true;
+                    break;
+                }
+                KeySlot::Unhashable => return Ok(None),
             }
-            let Some(k) = value_to_join_key(val.as_ref()) else {
-                return Ok(None);
-            };
-            keys.push(k);
         }
         if !skip {
             map.entry(keys).or_default().push(r_idx);
@@ -350,11 +408,53 @@ fn build_stream_index(
     Ok(Some(StreamHashIndex::Multi {
         left_accs,
         right_accs,
+        ops,
         map,
     }))
 }
 
-#[inline]
-pub(super) fn is_null_or_nan(val: &BqValue) -> bool {
-    val.is_null() || matches!(val, BqValue::Float64(f) if f.is_nan())
+fn build_disjunctive_stream_index(
+    branches: Vec<EquiBranch>,
+    left_schema: &Arc<RowSchema>,
+    right_schema: &Arc<RowSchema>,
+    right_rows: &[EvalRow],
+    ctx: &ExecContext<'_>,
+) -> BqResult<Option<StreamHashIndex>> {
+    let mut built = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let Some(idx) =
+            build_stream_index(branch.pairs, left_schema, right_schema, right_rows, ctx)?
+        else {
+            return Ok(None);
+        };
+        let b_idx = match idx {
+            StreamHashIndex::Single {
+                left_acc,
+                right_acc,
+                op,
+                map,
+            } => StreamBranchIndex::Single {
+                left_acc,
+                right_acc,
+                op,
+                pure_equi: branch.pure_equi,
+                map,
+            },
+            StreamHashIndex::Multi {
+                left_accs,
+                right_accs,
+                ops,
+                map,
+            } => StreamBranchIndex::Multi {
+                left_accs,
+                right_accs,
+                ops,
+                pure_equi: branch.pure_equi,
+                map,
+            },
+            StreamHashIndex::Disjunctive { .. } => return Ok(None),
+        };
+        built.push(b_idx);
+    }
+    Ok(Some(StreamHashIndex::Disjunctive { branches: built }))
 }

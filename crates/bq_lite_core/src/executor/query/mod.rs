@@ -27,7 +27,9 @@ mod join_stream_exec;
 mod join_stream_probe;
 mod joins;
 mod joins_equi;
+mod joins_equi_side;
 mod joins_hash;
+mod joins_hash_or;
 mod joins_using;
 mod pipe;
 mod pipe_ops;
@@ -79,7 +81,8 @@ pub(in crate::executor) use from::{
     eval_table_factor_standalone as eval_table_factor_public,
 };
 pub(in crate::executor) use joins_hash::{
-    extract_equi_pairs, fast_values_equal, value_to_join_key, JoinKey,
+    extract_equi_plan, fast_values_match, value_to_join_key_for_op, EquiJoinPlan, EquiOp, JoinKey,
+    KeySlot,
 };
 
 use agg::{execute_grouped_select_with_order, select_uses_grouping};
