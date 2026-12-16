@@ -499,6 +499,94 @@ async fn finalize_ws(
     Ok(())
 }
 
+#[tokio::test]
+async fn grpc_write_streams_release_staged_rows_capacity_after_commit_and_flush() {
+    let (http_base, grpc_base, state) = spawn_http_and_grpc().await.unwrap();
+    let http = reqwest::Client::new();
+    http.post(format!(
+        "{http_base}/bigquery/v2/projects/test-proj/datasets"
+    ))
+    .json(&json!({ "datasetReference": { "datasetId": "cap_ds" } }))
+    .send()
+    .await
+    .unwrap();
+    http.post(format!(
+        "{http_base}/bigquery/v2/projects/test-proj/datasets/cap_ds/tables"
+    ))
+    .json(&json!({
+        "tableReference": { "tableId": "t" },
+        "schema": { "fields": [{ "name": "id", "type": "INT64", "mode": "REQUIRED" }] }
+    }))
+    .send()
+    .await
+    .unwrap();
+
+    let channel = tonic::transport::Endpoint::from_shared(grpc_base)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let table_parent = "projects/test-proj/datasets/cap_ds/tables/t";
+    let ids: Vec<i64> = (0..10_000_i64).collect();
+    let (schema_bytes, batch) = make_id_batch(&ids).unwrap();
+
+    // 1. PENDING stream: append 10k rows, finalize, batch commit.
+    let ws_pending = create_ws(&channel, table_parent, 2).await.unwrap();
+    append_one_rpc(&channel, &ws_pending.name, &schema_bytes, &batch, Some(0))
+        .await
+        .unwrap();
+    finalize_ws(&channel, &ws_pending.name).await.unwrap();
+    let commit_resp: bq_lite_server::grpc::proto::BatchCommitWriteStreamsResponse = unary_rpc(
+        &channel,
+        "/google.cloud.bigquery.storage.v1.BigQueryWrite/BatchCommitWriteStreams",
+        BatchCommitWriteStreamsRequest {
+            parent: table_parent.to_owned(),
+            write_streams: vec![ws_pending.name.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(commit_resp.stream_errors.len(), 0);
+
+    let pending_cap = state
+        .write_streams
+        .read()
+        .get(&ws_pending.name)
+        .unwrap()
+        .staged_rows
+        .capacity();
+
+    // 2. BUFFERED stream: append 10k rows, flush all rows.
+    let ws_buf = create_ws(&channel, table_parent, 3).await.unwrap();
+    append_one_rpc(&channel, &ws_buf.name, &schema_bytes, &batch, Some(0))
+        .await
+        .unwrap();
+    let _: bq_lite_server::grpc::proto::FlushRowsResponse = unary_rpc(
+        &channel,
+        "/google.cloud.bigquery.storage.v1.BigQueryWrite/FlushRows",
+        FlushRowsRequest {
+            write_stream: ws_buf.name.clone(),
+            offset: Some(Int64Value { value: 9_999 }),
+        },
+    )
+    .await
+    .unwrap();
+
+    let buf_cap = state
+        .write_streams
+        .read()
+        .get(&ws_buf.name)
+        .unwrap()
+        .staged_rows
+        .capacity();
+
+    assert_eq!(
+        pending_cap, 0,
+        "PENDING stream retained staged_rows capacity"
+    );
+    assert_eq!(buf_cap, 0, "BUFFERED stream retained staged_rows capacity");
+}
+
 fn make_id_batch(ids: &[i64]) -> BqResult<(Vec<u8>, Vec<u8>)> {
     let rows = ids.iter().map(|&i| vec![BqValue::Int64(i)]).collect();
     let qr = QueryResult::new(vec![QueryColumn::new("id", BqType::Int64)], rows);

@@ -182,13 +182,11 @@ fn execute_mutating_optimistic(
         let merge_status = {
             let mut eng = state.engine.write();
             let status = eng.try_merge_fork(&base, &fork);
-            if matches!(status, ForkMergeStatus::Merged) {
-                eng.storage_mut().gc_orphaned_chunks();
-            }
+            drop(fork);
+            drop(base);
+            eng.storage_mut().gc_orphaned_chunks();
             status
         };
-        drop(fork);
-        drop(base);
         match merge_status {
             ForkMergeStatus::Unchanged => return Ok((qr, false)),
             ForkMergeStatus::Merged => return Ok((qr, true)),
@@ -378,8 +376,12 @@ pub(super) async fn dry_run_sql_async(
     pos: Vec<BqValue>,
 ) -> BqResult<QueryResult> {
     let mut fork = state.engine.read().fork_isolated();
+    let st = state.clone();
     tokio::task::spawn_blocking(move || {
-        run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos, None)
+        let res = run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos, None);
+        drop(fork);
+        st.engine.write().storage_mut().gc_orphaned_chunks();
+        res
     })
     .await
     .map_err(|e| BqError::internal(format!("Dry-run worker join error: {e}")))?
@@ -448,17 +450,20 @@ fn run_copy_on_snapshot(
     }
     {
         let mut eng = state.engine.write();
-        write_snapshot_with_dispositions(
+        let res = write_snapshot_with_dispositions(
             &mut eng,
             dest_ref,
             &first_meta.columns,
             combined,
             write_disp,
             create_disp,
-        )?;
+        );
+        drop(snapshot);
+        eng.storage_mut().gc_orphaned_chunks();
+        drop(eng);
+        res?;
     }
     drop(write_guard);
-    drop(snapshot);
     state.persist_if_enabled();
     Ok(())
 }
