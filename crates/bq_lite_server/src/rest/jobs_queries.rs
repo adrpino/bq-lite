@@ -10,9 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
 use crate::state::{JobRecord, JobScriptMeta, JobStatus, ServerState};
-use crate::wire_json::{
-    bq_error_response, encode_rows_with_options, encode_schema, WireFormatOptions,
-};
+use crate::wire_json::{bq_error_response, encode_schema, WireFormatOptions, WireRows};
 
 use super::datasets::PaginationParams;
 use super::gcs::{execute_extract_job, execute_uri_load_job};
@@ -174,6 +172,29 @@ fn register_running_query_job(
     (job_id, progress, cancel)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobRefPayload<'a> {
+    project_id: &'a str,
+    job_id: &'a str,
+    location: &'a str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryResultsPayload<'a> {
+    kind: &'static str,
+    job_reference: JobRefPayload<'a>,
+    schema: JsonValue,
+    rows: WireRows<'a>,
+    total_rows: String,
+    job_complete: bool,
+    total_bytes_processed: String,
+    num_dml_affected_rows: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
+}
+
 fn build_sync_query_response(
     state: &ServerState,
     project_id: &str,
@@ -182,34 +203,34 @@ fn build_sync_query_response(
     max_results: usize,
     fmt_opts: WireFormatOptions,
 ) -> Response {
+    let qr = std::sync::Arc::new(qr);
     let total_rows = qr.rows.len();
     let page_end = max_results.min(total_rows);
-    let encoded_rows = encode_rows_with_options(
-        &qr.columns,
-        qr.rows.get(..page_end).unwrap_or(&[]),
-        fmt_opts,
-    );
     let schema = encode_schema(&qr.columns);
     let dml_affected = qr.rows_affected;
 
-    state.finish_job(job_id, Some(std::sync::Arc::new(qr)), None, 0);
+    state.finish_job(job_id, Some(std::sync::Arc::clone(&qr)), None, 0);
 
-    let mut resp = json!({
-        "kind": "bigquery#queryResponse",
-        "jobReference": { "projectId": project_id, "jobId": job_id, "location": "US" },
-        "schema": schema,
-        "rows": encoded_rows,
-        "totalRows": total_rows.to_string(),
-        "jobComplete": true,
-        "totalBytesProcessed": "0",
-        "numDmlAffectedRows": dml_affected.to_string(),
-    });
-    if page_end < total_rows {
-        if let Some(obj) = resp.as_object_mut() {
-            obj.insert("pageToken".to_owned(), json!(page_end.to_string()));
-        }
-    }
-    Json(resp).into_response()
+    let payload = QueryResultsPayload {
+        kind: "bigquery#queryResponse",
+        job_reference: JobRefPayload {
+            project_id,
+            job_id,
+            location: "US",
+        },
+        schema,
+        rows: WireRows::new(
+            &qr.columns,
+            qr.rows.get(..page_end).unwrap_or(&[]),
+            fmt_opts,
+        ),
+        total_rows: total_rows.to_string(),
+        job_complete: true,
+        total_bytes_processed: "0".to_owned(),
+        num_dml_affected_rows: dml_affected.to_string(),
+        page_token: (page_end < total_rows).then(|| page_end.to_string()),
+    };
+    Json(payload).into_response()
 }
 
 pub(super) async fn list_jobs(
@@ -623,26 +644,24 @@ pub(super) async fn get_query_results(
     let fmt_opts = WireFormatOptions {
         use_int64_timestamp: pag.use_int64_timestamp.unwrap_or(false),
     };
-    let rows = encode_rows_with_options(
-        &qr.columns,
-        qr.rows.get(start..end).unwrap_or(&[]),
-        fmt_opts,
-    );
-
-    let mut resp = json!({
-        "kind": "bigquery#getQueryResultsResponse",
-        "jobReference": { "projectId": project_id, "jobId": job_id, "location": rec.location },
-        "schema": encode_schema(&qr.columns),
-        "rows": rows,
-        "totalRows": total.to_string(),
-        "jobComplete": true,
-        "totalBytesProcessed": rec.total_bytes_processed.to_string(),
-        "numDmlAffectedRows": qr.rows_affected.to_string(),
-    });
-    if end < total {
-        if let Some(obj) = resp.as_object_mut() {
-            obj.insert("pageToken".to_owned(), json!(end.to_string()));
-        }
-    }
-    Json(resp).into_response()
+    let payload = QueryResultsPayload {
+        kind: "bigquery#getQueryResultsResponse",
+        job_reference: JobRefPayload {
+            project_id: &project_id,
+            job_id: &job_id,
+            location: &rec.location,
+        },
+        schema: encode_schema(&qr.columns),
+        rows: WireRows::new(
+            &qr.columns,
+            qr.rows.get(start..end).unwrap_or(&[]),
+            fmt_opts,
+        ),
+        total_rows: total.to_string(),
+        job_complete: true,
+        total_bytes_processed: rec.total_bytes_processed.to_string(),
+        num_dml_affected_rows: qr.rows_affected.to_string(),
+        page_token: (end < total).then(|| end.to_string()),
+    };
+    Json(payload).into_response()
 }

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::task::{Context, Poll};
 
 use bq_lite_core::catalog::TableRef;
-use bq_lite_core::io::arrow_codec::query_result_to_arrow_storage_parts;
+use bq_lite_core::io::arrow_codec::{
+    query_columns_to_arrow_schema_bytes, query_slice_to_arrow_storage_parts,
+};
 use bq_lite_core::{BqError, QueryResult};
 use chrono::Utc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -13,7 +15,7 @@ use tonic::{Request, Response, Status};
 
 use crate::state::{JobStatus, ReadSessionRecord, ServerState};
 
-use super::avro::{query_result_to_avro_rows, query_result_to_avro_schema_json};
+use super::avro::{query_columns_to_avro_schema_json, query_slice_to_avro_rows};
 use super::proto::{
     ArrowRecordBatch, ArrowSchema, AvroRows, AvroSchema, CreateReadSessionRequest, ReadRowsRequest,
     ReadRowsResponse, ReadSession, ReadStream, SplitReadStreamRequest, SplitReadStreamResponse,
@@ -147,14 +149,14 @@ fn handle_create_read_session(
     let (avro_schema, arrow_schema, out_format) = if is_avro {
         (
             Some(AvroSchema {
-                schema: query_result_to_avro_schema_json(&qr),
+                schema: query_columns_to_avro_schema_json(&qr.columns),
             }),
             None,
             DATA_FORMAT_AVRO,
         )
     } else {
-        let (schema_bytes, _) =
-            query_result_to_arrow_storage_parts(&qr).map_err(|e| bq_err_to_status(&e))?;
+        let schema_bytes =
+            query_columns_to_arrow_schema_bytes(&qr.columns).map_err(|e| bq_err_to_status(&e))?;
         (
             None,
             Some(ArrowSchema {
@@ -348,18 +350,13 @@ async fn handle_read_rows(
     let (tx, rx) = tokio::sync::mpsc::channel(4);
 
     if slice_start < range_end {
-        let sliced_rows = rec
-            .result
-            .rows
-            .get(slice_start..range_end)
-            .unwrap_or(&[])
-            .to_vec();
+        let sliced_rows = rec.result.rows.get(slice_start..range_end).unwrap_or(&[]);
         let batch_count = i64::try_from(sliced_rows.len()).unwrap_or(i64::MAX);
-        let sliced_qr = QueryResult::new(rec.result.columns.clone(), sliced_rows);
+        let cols = &rec.result.columns;
         let resp = if rec.data_format == DATA_FORMAT_AVRO {
-            let schema_json = query_result_to_avro_schema_json(&sliced_qr);
+            let schema_json = query_columns_to_avro_schema_json(cols);
             let avro_bytes =
-                query_result_to_avro_rows(&sliced_qr).map_err(|e| bq_err_to_status(&e))?;
+                query_slice_to_avro_rows(cols, sliced_rows).map_err(|e| bq_err_to_status(&e))?;
             ReadRowsResponse {
                 avro_rows: Some(AvroRows {
                     serialized_binary_rows: avro_bytes,
@@ -374,7 +371,7 @@ async fn handle_read_rows(
                 total_estimated_row_count: total_est,
             }
         } else {
-            let (schema_bytes, batch_bytes) = query_result_to_arrow_storage_parts(&sliced_qr)
+            let (schema_bytes, batch_bytes) = query_slice_to_arrow_storage_parts(cols, sliced_rows)
                 .map_err(|e| bq_err_to_status(&e))?;
             ReadRowsResponse {
                 avro_rows: None,

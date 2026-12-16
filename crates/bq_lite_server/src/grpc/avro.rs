@@ -6,9 +6,14 @@ use serde_json::{json, Value as JsonValue};
 /// Generates an Apache Avro JSON record schema matching a [`QueryResult`].
 #[must_use]
 pub fn query_result_to_avro_schema_json(qr: &QueryResult) -> String {
+    query_columns_to_avro_schema_json(&qr.columns)
+}
+
+/// Generates an Apache Avro JSON record schema for `columns`.
+#[must_use]
+pub fn query_columns_to_avro_schema_json(columns: &[QueryColumn]) -> String {
     let mut rec_counter = 0_usize;
-    let fields: Vec<JsonValue> = qr
-        .columns
+    let fields: Vec<JsonValue> = columns
         .iter()
         .map(|c| {
             json!({
@@ -96,9 +101,17 @@ fn bq_type_to_avro_schema(ty: &BqType, rec_counter: &mut usize) -> JsonValue {
 
 /// Encodes all rows in `qr` into concatenated Avro binary rows matching [`query_result_to_avro_schema_json`].
 pub fn query_result_to_avro_rows(qr: &QueryResult) -> BqResult<Vec<u8>> {
+    query_slice_to_avro_rows(&qr.columns, &qr.rows)
+}
+
+/// Encodes a borrowed row slice into concatenated Avro binary rows.
+pub fn query_slice_to_avro_rows(
+    columns: &[QueryColumn],
+    rows: &[Vec<BqValue>],
+) -> BqResult<Vec<u8>> {
     let mut out = Vec::new();
-    for row in &qr.rows {
-        encode_avro_record(&qr.columns, row, &mut out);
+    for row in rows {
+        encode_avro_record(columns, row, &mut out);
     }
     Ok(out)
 }
