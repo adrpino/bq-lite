@@ -61,6 +61,9 @@ pub(super) fn handle_flush_rows(
         }
         let to_flush = target_end.saturating_sub(rec.flushed_count);
         let rows: Vec<Vec<BqValue>> = rec.staged_rows.drain(..to_flush).collect();
+        if rec.staged_rows.is_empty() {
+            rec.staged_rows = Vec::new();
+        }
         rec.flushed_count = target_end;
         let table = rec.table.clone();
         drop(streams);
@@ -197,7 +200,7 @@ pub(super) fn handle_batch_commit(
         for sname in &req.write_streams {
             if let Some(rec) = streams.get_mut(sname) {
                 rec.flushed_count = rec.flushed_count.saturating_add(rec.staged_rows.len());
-                rec.staged_rows.clear();
+                rec.staged_rows = Vec::new();
                 rec.commit_time = Some(now);
             }
         }

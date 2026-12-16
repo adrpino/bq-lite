@@ -624,3 +624,153 @@ async fn rest_parallel_cow_reads_and_concurrent_writes_stress() {
     assert_eq!(count_resp["rows"][0]["f"][0]["v"], "16");
     assert_eq!(count_resp["rows"][0]["f"][1]["v"], "16");
 }
+
+async fn post_rest_sql(
+    client: &reqwest::Client,
+    base: &str,
+    sql: &str,
+    dry_run: bool,
+) -> reqwest::Result<StatusCode> {
+    let resp = client
+        .post(format!("{base}/bigquery/v2/projects/test-proj/queries"))
+        .json(&json!({ "query": sql, "useLegacySql": false, "dryRun": dry_run }))
+        .send()
+        .await?;
+    Ok(resp.status())
+}
+
+#[tokio::test]
+async fn rest_sql_dry_run_dml_and_drop_reclaim_orphaned_chunks() {
+    let state = ServerState::new("test-proj");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_state = state.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(srv_state)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    assert_eq!(
+        post_rest_sql(&client, &base, "CREATE SCHEMA gc_ds", false)
+            .await
+            .unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_rest_sql(
+            &client,
+            &base,
+            "CREATE TABLE gc_ds.dry_tmp AS SELECT n, REPEAT('x', 128) AS pad FROM UNNEST(GENERATE_ARRAY(1, 5000)) AS n",
+            true,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        state
+            .engine
+            .read()
+            .storage()
+            .chunk_store_stats()
+            .chunk_count,
+        0
+    );
+
+    assert_eq!(
+        post_rest_sql(
+            &client,
+            &base,
+            "CREATE TABLE gc_ds.t (id INT64, pad STRING); INSERT INTO gc_ds.t SELECT n, REPEAT('a', 128) FROM UNNEST(GENERATE_ARRAY(1, 10000)) AS n",
+            false,
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    for iter in 0..3_i32 {
+        let sql = format!("UPDATE gc_ds.t SET pad = REPEAT('b', 128) WHERE id > {iter}");
+        assert_eq!(
+            post_rest_sql(&client, &base, &sql, false).await.unwrap(),
+            StatusCode::OK
+        );
+    }
+    assert!(
+        state
+            .engine
+            .read()
+            .storage()
+            .chunk_store_stats()
+            .chunk_count
+            > 0
+    );
+    assert_eq!(
+        post_rest_sql(&client, &base, "DROP TABLE gc_ds.t", false)
+            .await
+            .unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        state
+            .engine
+            .read()
+            .storage()
+            .chunk_store_stats()
+            .chunk_count,
+        0
+    );
+}
+
+#[tokio::test]
+async fn rest_copy_write_truncate_reclaims_orphaned_chunks() {
+    let state = ServerState::new("test-proj");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_state = state.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(srv_state)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    for sql in [
+        "CREATE SCHEMA gc_ds",
+        "CREATE TABLE gc_ds.src AS SELECT n, REPEAT('s', 64) AS pad FROM UNNEST(GENERATE_ARRAY(1, 1000)) AS n",
+        "CREATE TABLE gc_ds.dst AS SELECT n, REPEAT('d', 128) AS pad FROM UNNEST(GENERATE_ARRAY(1, 30000)) AS n",
+    ] {
+        assert_eq!(
+            post_rest_sql(&client, &base, sql, false).await.unwrap(),
+            StatusCode::OK
+        );
+    }
+    let before_copy = state
+        .engine
+        .read()
+        .storage()
+        .chunk_store_stats()
+        .chunk_count;
+    let copy_resp = client
+        .post(format!("{base}/bigquery/v2/projects/test-proj/jobs"))
+        .json(&json!({
+            "configuration": {
+                "copy": {
+                    "sourceTable": { "projectId": "test-proj", "datasetId": "gc_ds", "tableId": "src" },
+                    "destinationTable": { "projectId": "test-proj", "datasetId": "gc_ds", "tableId": "dst" },
+                    "writeDisposition": "WRITE_TRUNCATE"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy_resp.status(), StatusCode::OK);
+    let after_copy = state
+        .engine
+        .read()
+        .storage()
+        .chunk_store_stats()
+        .chunk_count;
+    assert!(before_copy > after_copy);
+    assert_eq!(after_copy, 1);
+}
