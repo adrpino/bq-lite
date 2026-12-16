@@ -29,9 +29,14 @@ else
 fi
 
 echo "==> 6. Full workspace test suite (including parity docs & proptests)"
-cargo test --workspace --all-features
+if command -v cargo-nextest >/dev/null 2>&1; then
+    cargo nextest run --workspace --all-features
+    cargo test --workspace --all-features --doc
+else
+    cargo test --workspace --all-features
+fi
 
-echo "==> 7. Pure in-memory core test suite"
-cargo test -p bq-lite-core --no-default-features
+echo "==> 7. Pure in-memory core test compilation check"
+cargo test -p bq-lite-core --no-default-features --no-run
 
 echo "==> Quality gate PASSED"

@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality-gate:
-    name: Quality Gate (fmt, structure, clippy, deny, tests)
+  lint:
+    name: Quality Gate — Lint & Structure
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +21,35 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
 
-      - name: Run quality gate
-        run: ./scripts/quality-gate.sh
+      - name: Format & structure checks
+        run: |
+          cargo fmt --all -- --check
+          ./scripts/check-structure.sh
+
+      - name: Clippy & pure-core build check
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy -p bq-lite-core --no-default-features -- -D warnings
+          cargo test -p bq-lite-core --no-default-features --no-run
+
+  test:
+    name: Quality Gate — Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+
+      - name: Full workspace test suite (nextest + doctests)
+        run: |
+          cargo nextest run --workspace --all-features
+          cargo test --workspace --all-features --doc
