@@ -33,7 +33,8 @@ const TAG_ARRAY: u8 = 16;
 const TAG_STRUCT: u8 = 17;
 
 pub(super) fn encode_row_chunk_bin(chunk: &RowChunk) -> BqResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(64);
+    let est_cap = chunk.rows.len().saturating_mul(64).clamp(64, 512 * 1024);
+    let mut buf = Vec::with_capacity(est_cap);
     buf.extend_from_slice(BIN_MAGIC);
     write_timestamp(&mut buf, chunk.ingested_at);
     write_len(&mut buf, chunk.rows.len())?;

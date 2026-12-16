@@ -1,4 +1,5 @@
 mod decode;
+mod serialize;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -12,6 +13,7 @@ use serde_json::{json, Map, Value as JsonValue};
 pub use decode::{
     decode_insert_all_value, decode_range_str, decode_schema_fields, decode_wire_fv_value,
 };
+pub use serialize::WireRows;
 
 /// Serializes `BqError` using Google Cloud's standard `BigQuery` JSON error envelope.
 pub fn bq_error_response(err: &BqError) -> Response {

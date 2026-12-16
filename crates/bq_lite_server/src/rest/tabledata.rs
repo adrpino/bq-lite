@@ -7,9 +7,7 @@ use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::{json, Value as JsonValue};
 
 use crate::state::ServerState;
-use crate::wire_json::{
-    bq_error_response, decode_insert_all_value, encode_rows_with_options, WireFormatOptions,
-};
+use crate::wire_json::{bq_error_response, decode_insert_all_value, WireFormatOptions, WireRows};
 
 use super::datasets::PaginationParams;
 
@@ -107,6 +105,16 @@ fn paginate_tabledata(
     )
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TableDataListPayload<'a> {
+    kind: &'static str,
+    total_rows: String,
+    rows: WireRows<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
+}
+
 fn build_tabledata_response(
     cols: &[QueryColumn],
     total: usize,
@@ -117,18 +125,13 @@ fn build_tabledata_response(
     let fmt_opts = WireFormatOptions {
         use_int64_timestamp: pag.use_int64_timestamp.unwrap_or(false),
     };
-    let page_rows = encode_rows_with_options(cols, page_slice, fmt_opts);
-    let mut out = json!({
-        "kind": "bigquery#tableDataList",
-        "totalRows": total.to_string(),
-        "rows": page_rows,
-    });
-    if end < total {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("pageToken".to_owned(), json!(end.to_string()));
-        }
-    }
-    Json(out).into_response()
+    let payload = TableDataListPayload {
+        kind: "bigquery#tableDataList",
+        total_rows: total.to_string(),
+        rows: WireRows::new(cols, page_slice, fmt_opts),
+        page_token: (end < total).then(|| end.to_string()),
+    };
+    Json(payload).into_response()
 }
 
 pub(super) async fn insert_all(
@@ -147,8 +150,7 @@ pub(super) async fn insert_all(
     let rows_json = body
         .get("rows")
         .and_then(JsonValue::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[][..], Vec::as_slice);
 
     let (base_table, part_ts) = split_partition_decorator(&table_id);
     let tref = TableRef::new(&project_id, &dataset_id, base_table);
@@ -165,7 +167,7 @@ pub(super) async fn insert_all(
             &state,
             &meta,
             &dedup_prefix,
-            &rows_json,
+            rows_json,
             skip_invalid,
             ignore_unknown,
         );
