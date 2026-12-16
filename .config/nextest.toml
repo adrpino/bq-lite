@@ -10,5 +10,5 @@ filter = "binary(github_issue_46)"
 threads-required = "num-cpus"
 
 [[profile.default.overrides]]
-filter = "binary(github_issue_48) | binary(github_issue_52) | binary(github_issue_54) | binary(github_issue_56) | binary(github_issue_58) | binary(github_issue_130) | binary(perf_regression)"
+filter = "binary(github_issue_44) | binary(github_issue_48) | binary(github_issue_52) | binary(github_issue_54) | binary(github_issue_56) | binary(github_issue_58) | binary(github_issue_130) | binary(perf_regression)"
 test-group = "perf-guards"
