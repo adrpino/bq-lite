@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.97"
+version = "0.2.98"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"
@@ -60,6 +60,9 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
+
+[profile.dev.package."*"]
+debug = 0
 
 [profile.release]
 lto = "thin"
