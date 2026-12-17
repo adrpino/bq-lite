@@ -1,4 +1,6 @@
+pub mod cli;
 pub mod grpc;
+pub mod logging;
 pub mod repl;
 pub mod rest;
 pub mod state;

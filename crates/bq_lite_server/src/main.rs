@@ -1,125 +1,19 @@
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
+use bq_lite_server::cli::{parse_args, Cli, Command, ParseOutcome};
 use bq_lite_server::grpc::serve_grpc_with_listener;
-use bq_lite_server::repl::{
-    run_exec_with_options, run_repl_with_options, ExecOptions, OutputFormat,
-};
+use bq_lite_server::logging::init_logging;
+use bq_lite_server::repl::{run_exec_with_options, run_repl_with_options, ExecOptions};
 use bq_lite_server::{build_router, ServerState};
-use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
 use tokio::net::TcpListener;
 use tracing::info;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "bq-lite-server",
-    version,
-    disable_version_flag = true,
-    about = "Local BigQuery REST v2, gRPC Storage API emulator, one-shot SQL runner & REPL"
-)]
-struct Cli {
-    /// Print version information
-    #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
-    version: (),
-
-    #[command(subcommand)]
-    command: Option<Command>,
-
-    /// Bind host address for HTTP REST and gRPC listeners (env: `BQ_LITE_HOST`)
-    #[arg(long, global = true)]
-    host: Option<IpAddr>,
-
-    /// Port for the HTTP REST v2 API (env: `BQ_LITE_PORT`, default: 9050)
-    #[arg(long, global = true)]
-    port: Option<u16>,
-
-    /// Port for the gRPC Storage Read/Write API (env: `BQ_LITE_GRPC_PORT`, default: 9060)
-    #[arg(long, global = true)]
-    grpc_port: Option<u16>,
-
-    /// Default GCP project ID (env: `BQ_LITE_PROJECT`, default: local)
-    #[arg(long, global = true)]
-    project: Option<String>,
-
-    /// Directory for redb persistence across restarts (env: `BQ_LITE_DATA_DIR`)
-    #[arg(long, global = true)]
-    data_dir: Option<PathBuf>,
-
-    /// Run completely in memory without disk persistence
-    #[arg(long, global = true)]
-    memory: bool,
-
-    /// Execute a SQL seed file on server startup before serving requests
-    #[arg(long, global = true)]
-    seed: Option<PathBuf>,
-
-    /// Suppress startup logs (useful for CI and agent harnesses)
-    #[arg(short = 'q', long, global = true)]
-    quiet: bool,
-
-    /// Maximum retained jobs in memory (env: `BQ_LITE_MAX_JOBS`, default: 500)
-    #[arg(long, global = true)]
-    max_jobs: Option<usize>,
-
-    /// Maximum retained cached query/read result bytes (env: `BQ_LITE_MAX_RESULT_BYTES`, default: 33554432)
-    #[arg(long, global = true)]
-    max_result_bytes: Option<usize>,
-
-    /// Optional Access-Control-Allow-Origin header value for browser clients (env: `BQ_LITE_CORS_ORIGIN`)
-    #[arg(long, global = true)]
-    cors_origin: Option<String>,
-
-    /// Decoded chunk LRU cache budget in MiB for compressed RAM and redb disk storage (env: `BQ_LITE_CHUNK_CACHE_MB`, default: 64)
-    #[arg(long, global = true)]
-    chunk_cache_mb: Option<usize>,
-
-    /// Maximum media upload body size in MiB for multipart and resumable load jobs (env: `BQ_LITE_MAX_UPLOAD_MB`, default: 512)
-    #[arg(long, global = true)]
-    max_upload_mb: Option<usize>,
-
-    #[command(flatten)]
-    features: FeatureFlags,
-}
-
-#[derive(Debug, clap::Args)]
-struct FeatureFlags {
-    /// Allow non-gs:// local file URIs in LOAD DATA, external tables, and extract jobs (env: `BQ_LITE_ALLOW_LOCAL_FILES`)
-    #[arg(long, global = true)]
-    allow_local_files: bool,
-
-    /// Pre-load curated Apache-2.0 `bqutil.fn.*` community UDFs on startup (env: `BQ_LITE_WITH_BQUTIL`)
-    #[arg(long, global = true)]
-    with_bqutil: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Start the HTTP REST v2 + gRPC Storage API server (default)
-    Serve,
-    /// Launch an interactive `GoogleSQL` CLI REPL
-    Repl,
-    /// Execute a one-shot `GoogleSQL` query or script and exit
-    Exec {
-        /// Inline SQL query or script to execute
-        sql: Option<String>,
-        /// Path to a `.sql` file to execute
-        #[arg(short = 'f', long)]
-        file: Option<PathBuf>,
-        /// Output format (table, json, csv)
-        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
-        format: OutputFormat,
-    },
-    /// Print zero-credential environment exports (or dummy ADC JSON) for `bq` CLI, `dbt-bigquery`, and SDKs
-    Env {
-        /// Print a dummy `service_account` credentials JSON pointing `token_uri` at this server
-        #[arg(long)]
-        credentials_json: bool,
-    },
-}
 
 struct ResolvedConfig {
     host: IpAddr,
@@ -208,7 +102,7 @@ fn write_local_auth_env(
     cfg: &ResolvedConfig,
     credentials_json: bool,
     token_file: Option<&Path>,
-    out: &mut impl std::io::Write,
+    out: &mut impl Write,
 ) -> std::io::Result<()> {
     let host = local_connect_host(cfg.host);
     let authority = format!("{host}:{}", cfg.port);
@@ -270,8 +164,34 @@ fn print_local_auth_env(cfg: &ResolvedConfig, credentials_json: bool) -> std::io
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+async fn main() -> ExitCode {
+    let cli = match parse_args(std::env::args()) {
+        Ok(ParseOutcome::Run(cli)) => *cli,
+        Ok(ParseOutcome::Help(text) | ParseOutcome::Version(text)) => {
+            let _ = write!(std::io::stdout(), "{text}");
+            if !text.ends_with('\n') {
+                let _ = writeln!(std::io::stdout());
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "error: {err}\n\nFor more information, try '--help'."
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match run_cli(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "Error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = resolve_config(&cli);
     let dir_opt = cfg.data_dir.as_deref();
 
@@ -302,9 +222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run_serve(cli: &Cli, cfg: ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
     let dir_opt = cfg.data_dir.as_deref();
     if !cli.quiet {
-        tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .init();
+        init_logging();
     }
 
     let mut state = match dir_opt {
