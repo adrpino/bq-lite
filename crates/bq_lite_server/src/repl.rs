@@ -8,11 +8,26 @@ use bq_lite_core::{BqValue, Engine, QueryResult};
 use serde_json::{json, Value as JsonValue};
 
 /// Output format for one-shot `exec` queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Table,
     Json,
     Csv,
+}
+
+impl std::str::FromStr for OutputFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "table" => Ok(Self::Table),
+            "json" => Ok(Self::Json),
+            "csv" => Ok(Self::Csv),
+            _ => Err(format!(
+                "expected one of 'table', 'json', 'csv' (got '{s}')"
+            )),
+        }
+    }
 }
 
 /// Options for one-shot `exec` and interactive `repl` sessions.
