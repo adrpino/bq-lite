@@ -17,23 +17,15 @@ RUN cargo chef cook --release --recipe-path recipe.json
 # Build the main binary
 COPY . .
 RUN cargo build --release --bin bq-lite-server
+RUN mkdir -p /app/data-empty
 
 # Stage 4: Minimal runtime container
-FROM debian:bookworm-slim AS runtime
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY --from=builder /app/target/release/bq-lite-server /usr/local/bin/bq-lite-server
-
-# Add secure non-root user
-RUN groupadd -g 10001 bqlite && \
-    useradd -u 10001 -g bqlite -m -s /bin/sh bqlite
-RUN mkdir -p /app/data && chown -R bqlite:bqlite /app/data
+COPY --from=builder --chown=nonroot:nonroot /app/data-empty /app/data
 VOLUME /app/data
-USER bqlite
 
 EXPOSE 9050 9060
 
