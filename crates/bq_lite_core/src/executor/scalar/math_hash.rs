@@ -1,9 +1,8 @@
 use std::cmp::Ordering;
 
-use digest::Digest;
 use md5::Md5;
 use sha1::Sha1;
-use sha2::{Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{BqError, BqResult};
 use crate::executor::evaluator::{compare_values, eval_binary};
