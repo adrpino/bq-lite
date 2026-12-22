@@ -355,7 +355,7 @@ fn eval_bounds_sum_or_avg(
             if !is_monotonic_bounds(bounds, vals.len()) {
                 return Ok(false);
             }
-            eval_bounds_float_queue(vals, indices, bounds, out, is_avg);
+            eval_bounds_float_queue(vals, indices, bounds, out, is_avg)?;
             Ok(true)
         }
         NumericKind::IntOnly => {

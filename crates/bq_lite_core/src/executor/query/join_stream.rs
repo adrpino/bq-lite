@@ -19,6 +19,7 @@ use super::joins_hash::{
     JoinKey, KeySlot,
 };
 use super::joins_using::JoinOutputPlan;
+use super::joins_using_types::validate_using_column_types;
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
 use super::unnest_independence::unnest_is_independent_of_left;
 
@@ -290,6 +291,7 @@ fn build_join_step<'a>(
         .first()
         .map(null_out_eval_row)
         .map_or_else(|| infer_table_factor_schema(&join.relation, None, ctx), Ok)?;
+    validate_using_column_types(&join.constraint, left_schema, &right_schema.schema)?;
     let left_schema_row = EvalRow::from_schema(
         Arc::clone(left_schema),
         vec![BqValue::Null; left_schema.cols.len()],

@@ -11,6 +11,7 @@ use super::from::{
     eval_correlated_cross_or_factor, eval_table_factor, is_correlated_table_array_path,
 };
 use super::joins_hash::try_hash_join;
+use super::joins_using_types::validate_using_column_types;
 use super::schema::{infer_table_factor_schema, null_out_eval_row};
 
 pub(super) fn eval_join_with_schema(
@@ -48,8 +49,13 @@ pub(super) fn eval_join_with_filter(
                     &left_schema.schema,
                 );
             if needs_correlated {
-                let rows = eval_correlated_unnest_join(left_rows, join, ctx)?;
                 let r_schema = infer_table_factor_schema(&join.relation, Some(left_schema), ctx)?;
+                validate_using_column_types(
+                    &join.constraint,
+                    &left_schema.schema,
+                    &r_schema.schema,
+                )?;
+                let rows = eval_correlated_unnest_join(left_rows, join, ctx)?;
                 let schema = merged_join_schema(left_schema, &r_schema, &join.constraint);
                 return Ok((rows, schema, false));
             }
@@ -70,6 +76,7 @@ pub(super) fn eval_join_with_filter(
         .first()
         .map(null_out_eval_row)
         .map_or_else(|| infer_table_factor_schema(&join.relation, None, ctx), Ok)?;
+    validate_using_column_types(&join.constraint, &left_schema.schema, &right_schema.schema)?;
     let out_schema = merged_join_schema(left_schema, &right_schema, &join.constraint);
 
     if join.kind == JoinKind::Cross {
