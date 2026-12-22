@@ -2,8 +2,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use bq_lite_core::catalog::ColumnSchema;
 use bq_lite_core::{
-    BqBigNumeric, BqError, BqNumeric, BqRange, BqResult, BqStructFieldValue, BqType, BqValue,
-    RangeElementType, StructField,
+    parse_interval, BqBigNumeric, BqError, BqNumeric, BqRange, BqResult, BqStructFieldValue,
+    BqType, BqValue, RangeElementType, StructField,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde_json::Value as JsonValue;
@@ -68,9 +68,12 @@ pub fn decode_wire_fv_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
         BqType::Array(inner) => decode_fv_array(val, inner),
         BqType::Struct(fields) => decode_fv_struct(val, fields),
         BqType::Range(elem) => decode_range_value(val, *elem),
-        BqType::Interval => Err(BqError::unimplemented(
-            "Wire decode for INTERVAL is not implemented",
-        )),
+        BqType::Interval => {
+            let s = decode_str(val, "INTERVAL")?;
+            parse_interval(&s)
+                .map(BqValue::Interval)
+                .map_err(|e| BqError::invalid_argument(e.message))
+        }
     }
 }
 
@@ -210,6 +213,7 @@ fn decode_single_field_schema(val: &JsonValue) -> BqResult<ColumnSchema> {
         "DATETIME" => BqType::Datetime,
         "TIME" => BqType::Time,
         "TIMESTAMP" => BqType::Timestamp,
+        "INTERVAL" => BqType::Interval,
         "JSON" => BqType::Json,
         "GEOGRAPHY" => BqType::Geography,
         "RANGE" => BqType::Range(parse_range_element_type(obj)?),

@@ -123,6 +123,11 @@ pub(crate) fn parse_compound_interval(
     validate_interval(months, days, micros)
 }
 
+/// Parses a `GoogleSQL` `INTERVAL` string supporting canonical SQL and ISO 8601 duration formats.
+pub fn parse_interval(raw: &str) -> BqResult<BqInterval> {
+    parse_interval_cast(raw)
+}
+
 /// Parses `CAST(STRING AS INTERVAL)` supporting canonical SQL and ISO 8601 duration formats.
 pub(super) fn parse_interval_cast(raw: &str) -> BqResult<BqInterval> {
     let trimmed = raw.trim();
