@@ -47,6 +47,7 @@ fn parse_param_type(ty_json: &JsonValue) -> BqResult<BqType> {
         "DATETIME" => Ok(BqType::Datetime),
         "TIME" => Ok(BqType::Time),
         "TIMESTAMP" => Ok(BqType::Timestamp),
+        "INTERVAL" => Ok(BqType::Interval),
         "JSON" => Ok(BqType::Json),
         "GEOGRAPHY" => Ok(BqType::Geography),
         "RANGE" => {
