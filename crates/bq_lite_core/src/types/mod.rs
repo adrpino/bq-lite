@@ -8,6 +8,7 @@ mod numeric;
 
 pub use bq_type::{BqType, RangeElementType, StructField};
 pub use bq_value::{BqInterval, BqRange, BqStructFieldValue, BqValue};
+pub use interval_parse::parse_interval;
 pub use numeric::{BqBigNumeric, BqNumeric, BIGNUMERIC_SCALE, NUMERIC_SCALE};
 
 pub(crate) use datetime_parse::{

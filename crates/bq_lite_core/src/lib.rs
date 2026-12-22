@@ -12,6 +12,6 @@ pub use catalog::ForkMergeStatus;
 pub use error::{BqError, BqErrorKind, BqResult, SourceSpan};
 pub use executor::{Engine, PreparedCtas, QueryColumn, QueryResult};
 pub use types::{
-    coercion, BqBigNumeric, BqInterval, BqNumeric, BqRange, BqStructFieldValue, BqType, BqValue,
-    RangeElementType, StructField, BIGNUMERIC_SCALE, NUMERIC_SCALE,
+    coercion, parse_interval, BqBigNumeric, BqInterval, BqNumeric, BqRange, BqStructFieldValue,
+    BqType, BqValue, RangeElementType, StructField, BIGNUMERIC_SCALE, NUMERIC_SCALE,
 };
