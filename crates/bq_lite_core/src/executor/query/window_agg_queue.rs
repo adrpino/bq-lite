@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
-use crate::error::BqResult;
+use crate::error::{BqError, BqResult};
 use crate::executor::evaluator::compare_values;
 use crate::types::BqValue;
 
@@ -23,14 +23,29 @@ pub(super) fn is_monotonic_bounds(bounds: &[(usize, usize)], n: usize) -> bool {
     true
 }
 
+/// Partial SUM/AVG state. `non_finite` counts `inf`/`NaN` inputs so an infinite sum of
+/// finite inputs (an overflow) can be told apart from a propagated infinite input.
 #[derive(Clone, Copy)]
 struct FloatAgg {
     sum: f64,
     cnt: u64,
+    non_finite: u64,
 }
 
 impl FloatAgg {
-    const EMPTY: Self = Self { sum: 0.0, cnt: 0 };
+    const EMPTY: Self = Self {
+        sum: 0.0,
+        cnt: 0,
+        non_finite: 0,
+    };
+
+    fn input(value: f64) -> Self {
+        Self {
+            sum: value,
+            cnt: 1,
+            non_finite: u64::from(!value.is_finite()),
+        }
+    }
 
     fn combine(self, other: Self) -> Self {
         match (self.cnt, other.cnt) {
@@ -39,6 +54,7 @@ impl FloatAgg {
             (a, b) => Self {
                 sum: self.sum + other.sum,
                 cnt: a + b,
+                non_finite: self.non_finite + other.non_finite,
             },
         }
     }
@@ -100,7 +116,7 @@ pub(super) fn eval_bounds_float_queue(
     bounds: &[(usize, usize)],
     out: &mut [BqValue],
     is_avg: bool,
-) {
+) -> BqResult<()> {
     let n = vals.len();
     let mut queue = FloatWindowQueue::new();
     let mut cur_s = 0_usize;
@@ -117,11 +133,8 @@ pub(super) fn eval_bounds_float_queue(
         }
         while cur_e <= e {
             let item = match vals.get(cur_e) {
-                Some(BqValue::Int64(x)) => FloatAgg {
-                    sum: *x as f64,
-                    cnt: 1,
-                },
-                Some(BqValue::Float64(f)) => FloatAgg { sum: *f, cnt: 1 },
+                Some(BqValue::Int64(x)) => FloatAgg::input(*x as f64),
+                Some(BqValue::Float64(f)) => FloatAgg::input(*f),
                 _ => FloatAgg::EMPTY,
             };
             queue.push(item);
@@ -136,11 +149,14 @@ pub(super) fn eval_bounds_float_queue(
             BqValue::Null
         } else if is_avg {
             BqValue::Float64(a.sum / (a.cnt as f64))
+        } else if a.sum.is_infinite() && a.non_finite == 0 {
+            return Err(BqError::semantic("FLOAT64 overflow in SUM"));
         } else {
             BqValue::Float64(a.sum)
         };
         set_out(out, row_idx, val);
     }
+    Ok(())
 }
 
 fn push_min_max_deque(
@@ -224,4 +240,61 @@ pub(super) fn eval_bounds_min_max(
         set_out(out, row_idx, val);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod float_queue_tests {
+    use super::eval_bounds_float_queue;
+    use crate::error::BqErrorKind;
+    use crate::types::BqValue;
+
+    fn run(vals: &[BqValue], bounds: &[(usize, usize)], is_avg: bool) -> Vec<BqValue> {
+        let indices: Vec<usize> = (0..bounds.len()).collect();
+        let mut out = vec![BqValue::Null; bounds.len()];
+        eval_bounds_float_queue(vals, &indices, bounds, &mut out, is_avg).unwrap();
+        out
+    }
+
+    #[test]
+    fn sliding_sum_and_avg_happy_path_with_nulls() {
+        let vals = [BqValue::Float64(1.5), BqValue::Null, BqValue::Int64(2)];
+        let bounds = [(0, 0), (0, 1), (1, 2)];
+        assert_eq!(
+            run(&vals, &bounds, false),
+            vec![
+                BqValue::Float64(1.5),
+                BqValue::Float64(1.5),
+                BqValue::Float64(2.0)
+            ]
+        );
+        assert_eq!(run(&vals, &bounds, true)[1], BqValue::Float64(1.5));
+        assert_eq!(run(&[BqValue::Null], &[(0, 0)], false), vec![BqValue::Null]);
+    }
+
+    #[test]
+    fn sliding_sum_overflow_of_finite_inputs_errors() {
+        let vals = [BqValue::Float64(1.1e308), BqValue::Float64(1.2e308)];
+        let mut out = vec![BqValue::Null; 2];
+        let err = eval_bounds_float_queue(&vals, &[0, 1], &[(0, 0), (0, 1)], &mut out, false)
+            .unwrap_err();
+        assert_eq!(err.kind, BqErrorKind::Semantic);
+        assert_eq!(err.message, "FLOAT64 overflow in SUM");
+    }
+
+    #[test]
+    fn sliding_sum_propagates_infinite_input_and_frames_after_it() {
+        let vals = [
+            BqValue::Float64(f64::INFINITY),
+            BqValue::Float64(1.0e308),
+            BqValue::Float64(1.0),
+        ];
+        let out = run(&vals, &[(0, 1), (1, 2)], false);
+        assert_eq!(
+            out,
+            vec![
+                BqValue::Float64(f64::INFINITY),
+                BqValue::Float64(1.0e308 + 1.0)
+            ]
+        );
+    }
 }

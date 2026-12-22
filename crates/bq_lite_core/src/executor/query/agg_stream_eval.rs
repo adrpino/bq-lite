@@ -120,7 +120,7 @@ impl StreamAggState {
             (Self::SumFloat { sum, any }, StreamAggKind::SumFloat(e)) => {
                 let val = eval_expr_ref(e, row, ctx)?;
                 if let Some(f) = as_f64(&val) {
-                    *sum += f;
+                    *sum = checked_float_sum(*sum, f)?;
                     *any = true;
                 }
                 Ok(())
@@ -250,6 +250,16 @@ fn update_min_max(
         }
     };
     Ok(())
+}
+
+/// Adds `value` to a `SUM(FLOAT64)` accumulator. Like `BigQuery`, a finite sum that overflows
+/// to infinity is an error, while infinite inputs propagate as `inf`/`NaN`.
+fn checked_float_sum(sum: f64, value: f64) -> BqResult<f64> {
+    let next = sum + value;
+    if next.is_infinite() && sum.is_finite() && value.is_finite() {
+        return Err(BqError::semantic("FLOAT64 overflow in SUM"));
+    }
+    Ok(next)
 }
 
 #[expect(
@@ -463,5 +473,48 @@ fn eval_stream_short_circuit(
             }
             Ok(BqValue::Null)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_float_sum;
+    use crate::error::BqErrorKind;
+
+    #[test]
+    fn finite_sum_is_exact() {
+        assert_eq!(
+            checked_float_sum(1.5, 2.25).unwrap().to_bits(),
+            3.75_f64.to_bits()
+        );
+        assert_eq!(
+            checked_float_sum(0.0, -0.0).unwrap().to_bits(),
+            0.0_f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn finite_overflow_is_semantic_error() {
+        for (sum, value) in [
+            (1.1e308, 1.2e308),
+            (-1.1e308, -1.2e308),
+            (f64::MAX, f64::MAX),
+        ] {
+            let err = checked_float_sum(sum, value).unwrap_err();
+            assert_eq!(err.kind, BqErrorKind::Semantic);
+            assert_eq!(err.message, "FLOAT64 overflow in SUM");
+        }
+    }
+
+    #[test]
+    fn infinite_and_nan_inputs_propagate() {
+        assert!(checked_float_sum(1.0, f64::INFINITY).unwrap().is_infinite());
+        assert!(checked_float_sum(f64::INFINITY, 1.0e308)
+            .unwrap()
+            .is_infinite());
+        assert!(checked_float_sum(f64::INFINITY, f64::NEG_INFINITY)
+            .unwrap()
+            .is_nan());
+        assert!(checked_float_sum(f64::NAN, 1.0).unwrap().is_nan());
     }
 }

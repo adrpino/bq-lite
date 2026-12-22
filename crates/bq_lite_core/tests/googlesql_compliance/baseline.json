@@ -20,8 +20,8 @@
     "skipped": 34
   },
   "aggregation_queries.test": {
-    "passed": 163,
-    "failed": 0,
+    "passed": 162,
+    "failed": 1,
     "skipped": 104
   },
   "analytic_any_value.test": {

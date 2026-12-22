@@ -10,7 +10,7 @@ use crate::storage::Row;
 use crate::types::{BqType, BqValue};
 
 use super::agg::expr_has_aggregate;
-use super::agg_grouping::unwrap_grouped;
+use super::agg_grouping::{negated_int_literal, unwrap_grouped};
 use super::agg_stream_eval::{eval_stream_expr, StreamAggState, StreamEvalCtx};
 use super::agg_stream_plan::{plan_stream_projection, StreamAggKind, StreamPlan};
 use super::chunk_source::StreamedFrom;
@@ -316,6 +316,11 @@ fn resolve_single_stream_gb_expr<'a>(
         let proj = idx.proj_exprs.as_ref()?;
         let pos_idx = usize::try_from(*pos - 1).ok()?;
         return proj.get(pos_idx).map(|e| unwrap_grouped(e));
+    }
+    if negated_int_literal(inner).is_some() {
+        // `GROUP BY -1` is an out-of-range ordinal in BigQuery, not a constant key: the
+        // materialized path raises the analysis error.
+        return None;
     }
     if let Expr::Ident(id) = inner {
         let lower = id.value.to_ascii_lowercase();

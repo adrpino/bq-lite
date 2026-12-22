@@ -31,6 +31,7 @@ mod joins_equi_side;
 mod joins_hash;
 mod joins_hash_or;
 mod joins_using;
+mod joins_using_types;
 mod pipe;
 mod pipe_ops;
 mod pivot;

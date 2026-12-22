@@ -260,6 +260,22 @@ fn resolve_group_tuples(
         .collect()
 }
 
+/// Returns `n` for a `-n` integer literal, which `BigQuery` treats as an out-of-range
+/// `GROUP BY` ordinal rather than a constant grouping key.
+pub(super) fn negated_int_literal(expr: &Expr) -> Option<i64> {
+    let Expr::Unary {
+        op: UnaryOp::Minus,
+        expr: lit,
+    } = expr
+    else {
+        return None;
+    };
+    let Expr::Literal(Literal::Int(pos)) = lit.as_ref() else {
+        return None;
+    };
+    Some(*pos)
+}
+
 fn resolve_gb_expr(
     expr: &Expr,
     gctx: &GroupByResolveCtx<'_>,
@@ -280,16 +296,10 @@ fn resolve_gb_expr(
         }
         return Ok(resolved);
     }
-    if let Expr::Unary {
-        op: UnaryOp::Minus,
-        expr: lit,
-    } = inner
-    {
-        if let Expr::Literal(Literal::Int(pos)) = lit.as_ref() {
-            return Err(BqError::query(format!(
-                "GROUP BY is out of SELECT column number range: -{pos}"
-            )));
-        }
+    if let Some(pos) = negated_int_literal(inner) {
+        return Err(BqError::query(format!(
+            "GROUP BY is out of SELECT column number range: -{pos}"
+        )));
     }
     if let Expr::Ident(id) = inner {
         let lower = id.value.to_ascii_lowercase();

@@ -255,7 +255,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `STDDEV_POP` | `implemented` | Population standard deviation |
 | `STDDEV_SAMP` | `implemented` | Sample standard deviation |
 | `STRING_AGG` | `implemented` | Supports `DISTINCT` and `ORDER BY` |
-| `SUM` | `implemented` | Numeric sum with supertype promotion |
+| `SUM` | `implemented` | Numeric sum with supertype promotion; `INT64`/`FLOAT64` overflow of finite inputs errors on aggregate, streaming, `GROUP BY` and window paths, infinite inputs propagate |
 | `VAR_POP` | `implemented` | Population variance |
 | `VAR_SAMP` | `implemented` | Sample variance |
 | `VARIANCE` | `implemented` | Sample variance |
