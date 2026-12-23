@@ -11,18 +11,20 @@ use crate::wire_json::{bq_error_response, decode_insert_all_value, WireFormatOpt
 
 use super::datasets::PaginationParams;
 
-pub(super) fn split_partition_decorator(table_id: &str) -> (&str, Option<DateTime<Utc>>) {
+pub(super) fn split_partition_decorator(table_id: &str) -> BqResult<(&str, Option<DateTime<Utc>>)> {
     let Some((base, suffix)) = table_id.split_once('$') else {
-        return (table_id, None);
+        return Ok((table_id, None));
     };
     if suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(d) = NaiveDate::parse_from_str(suffix, "%Y%m%d") {
             if let Some(ndt) = d.and_hms_opt(0, 0, 0) {
-                return (base, Some(Utc.from_utc_datetime(&ndt)));
+                return Ok((base, Some(Utc.from_utc_datetime(&ndt))));
             }
         }
     }
-    (base, None)
+    Err(BqError::invalid_argument(format!(
+        "Invalid partition decorator '${suffix}' in table ID '{table_id}'"
+    )))
 }
 
 pub(super) async fn list_tabledata(
@@ -30,7 +32,10 @@ pub(super) async fn list_tabledata(
     Path((project_id, dataset_id, table_id)): Path<(String, String, String)>,
     Query(pag): Query<PaginationParams>,
 ) -> Response {
-    let (base_table, part_ts) = split_partition_decorator(&table_id);
+    let (base_table, part_ts) = match split_partition_decorator(&table_id) {
+        Ok(pair) => pair,
+        Err(err) => return bq_error_response(&err),
+    };
     if let Some(anon_res) =
         super::tables::resolve_anon_job_result(&state, &project_id, &dataset_id, base_table)
     {
@@ -152,17 +157,23 @@ pub(super) async fn insert_all(
         .and_then(JsonValue::as_array)
         .map_or(&[][..], Vec::as_slice);
 
-    let (base_table, part_ts) = split_partition_decorator(&table_id);
+    let (base_table, part_ts) = match split_partition_decorator(&table_id) {
+        Ok(pair) => pair,
+        Err(err) => return bq_error_response(&err),
+    };
     let tref = TableRef::new(&project_id, &dataset_id, base_table);
     let mut inserted_any = false;
     let insert_errors = {
         let mut eng = state.engine.write();
         let canonical = eng.catalog().canonical_table_ref(&tref);
-        let meta = match eng.catalog().get_table(&canonical) {
+        let meta = match eng.catalog().get_writable_table(&canonical) {
             Ok(m) => m.clone(),
             Err(err) => return bq_error_response(&err),
         };
-        let dedup_prefix = format!("{project_id}.{dataset_id}.{base_table}");
+        let dedup_prefix = format!(
+            "{}.{}.{}",
+            canonical.project, canonical.dataset, canonical.table
+        );
         let collected = collect_insert_all_rows(
             &state,
             &meta,

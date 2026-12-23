@@ -126,9 +126,7 @@ pub(in crate::executor) fn execute_script_stmts_with_governance(
         .sys_vars
         .insert("row_count".to_owned(), BqValue::Int64(0));
     let res = exec_block(stmts, catalog, storage, &mut state);
-    if res.is_err() {
-        rollback_open_txn(&mut state, catalog, storage);
-    }
+    rollback_open_txn(&mut state, catalog, storage);
     let _ = res?;
     Ok(state.last_result)
 }
@@ -152,9 +150,7 @@ pub(in crate::executor) fn execute_spanned_script_with_observer(
         .sys_vars
         .insert("row_count".to_owned(), BqValue::Int64(0));
     let res = exec_block_spanned(stmts, catalog, storage, &mut state);
-    if res.is_err() {
-        rollback_open_txn(&mut state, catalog, storage);
-    }
+    rollback_open_txn(&mut state, catalog, storage);
     let _ = res?;
     Ok(state.last_result)
 }

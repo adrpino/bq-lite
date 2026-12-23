@@ -236,11 +236,15 @@ fn exec_drop(
             catalog.drop_dataset(&proj, &ds, stmt.if_exists, stmt.cascade)?;
             storage.drop_dataset(&proj, &ds);
         }
-        DropObjectKind::Table
-        | DropObjectKind::ExternalTable
-        | DropObjectKind::SnapshotTable
-        | DropObjectKind::View
-        | DropObjectKind::MaterializedView => {
+        DropObjectKind::Table | DropObjectKind::ExternalTable | DropObjectKind::SnapshotTable => {
+            let tref = catalog.resolve_table_name_with_temp(&stmt.name)?;
+            if let Ok(existing) = catalog.get_table(&tref) {
+                check_drop_table_kind(stmt.kind, &tref, existing.kind)?;
+            }
+            catalog.drop_table(&tref, stmt.if_exists)?;
+            storage.drop_table(&tref);
+        }
+        DropObjectKind::View | DropObjectKind::MaterializedView => {
             let tref = catalog.resolve_table_name(&stmt.name)?;
             if let Ok(existing) = catalog.get_table(&tref) {
                 check_drop_table_kind(stmt.kind, &tref, existing.kind)?;
@@ -249,7 +253,11 @@ fn exec_drop(
             storage.drop_table(&tref);
         }
         DropObjectKind::Function | DropObjectKind::TableFunction | DropObjectKind::Procedure => {
-            let tref = catalog.resolve_table_name(&stmt.name)?;
+            let tref = if stmt.kind == DropObjectKind::Procedure {
+                catalog.resolve_table_name(&stmt.name)?
+            } else {
+                catalog.resolve_routine_name_with_temp(&stmt.name)?
+            };
             let ds = catalog.get_dataset_mut(&tref.project, &tref.dataset);
             if let Ok(ds_meta) = ds {
                 if let Some(existing) = ds_meta.routines.get(&tref.table) {

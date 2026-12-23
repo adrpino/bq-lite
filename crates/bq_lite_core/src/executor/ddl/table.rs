@@ -322,7 +322,7 @@ fn exec_clone_or_like(
         .source_table
         .as_ref()
         .ok_or_else(|| BqError::invalid_argument("Missing source table"))?;
-    let src_ref = catalog.resolve_table_name(src_name)?;
+    let src_ref = catalog.resolve_table_name_with_temp(src_name)?;
     let mut meta = catalog.get_table(&src_ref)?.clone();
     meta.name.clone_from(&tref.table);
     meta.kind = if stmt.kind == CreateTableKind::Snapshot {
@@ -344,6 +344,11 @@ fn exec_clone_or_like(
     } else {
         None
     };
+    if stmt.kind != CreateTableKind::Like {
+        if let Some(ts) = as_of {
+            storage.ensure_snapshot_at(&src_ref, ts)?;
+        }
+    }
     let created = catalog.put_table(tref, meta, stmt.or_replace, stmt.if_not_exists)?;
     if created {
         if stmt.kind == CreateTableKind::Like {
@@ -360,7 +365,7 @@ pub(super) fn exec_alter_table(
     catalog: &mut crate::catalog::Catalog,
     storage: &mut StorageEngine,
 ) -> BqResult<QueryResult> {
-    let tref = catalog.resolve_table_name(&stmt.name)?;
+    let tref = catalog.resolve_table_name_with_temp(&stmt.name)?;
     let Ok(existing) = catalog.get_table(&tref) else {
         if stmt.if_exists {
             return Ok(QueryResult::empty());
@@ -370,23 +375,62 @@ pub(super) fn exec_alter_table(
             tref.project, tref.dataset, tref.table
         )));
     };
+    if matches!(existing.kind, TableKind::View | TableKind::MaterializedView) {
+        return Err(BqError::query(format!(
+            "ALTER TABLE cannot modify view {}:{}.{}",
+            tref.project, tref.dataset, tref.table
+        )));
+    }
     let mut meta = existing.clone();
-    let mut rows = storage.read_rows(&tref);
-    let mut current_ref = tref.clone();
+    if let Some(AlterTableAction::RenameTo(new_name)) = stmt
+        .actions
+        .iter()
+        .find(|a| matches!(a, AlterTableAction::RenameTo(_)))
+    {
+        if stmt.actions.len() > 1 {
+            return Err(BqError::query(
+                "ALTER TABLE RENAME TO cannot be combined with other actions",
+            ));
+        }
+        return exec_rename_table(&tref, new_name, meta, catalog, storage);
+    }
 
+    let mut rows = storage.read_rows(&tref);
     for action in &stmt.actions {
-        apply_alter_action(
-            action,
-            &mut meta,
-            &mut rows,
-            &mut current_ref,
-            catalog,
-            storage,
-        )?;
+        apply_alter_action(action, &mut meta, &mut rows, catalog, storage)?;
     }
     meta.updated_at = Utc::now();
-    storage.replace_rows(&current_ref, rows);
-    catalog.put_table(&current_ref, meta, true, false)?;
+    storage.replace_rows(&tref, rows);
+    catalog.put_table(&tref, meta, true, false)?;
+    Ok(QueryResult::empty())
+}
+
+fn exec_rename_table(
+    tref: &TableRef,
+    new_name: &crate::ast::ObjectName,
+    mut meta: TableMeta,
+    catalog: &mut crate::catalog::Catalog,
+    storage: &mut StorageEngine,
+) -> BqResult<QueryResult> {
+    let parts = new_name.normalized_parts();
+    if parts.len() != 1 {
+        return Err(BqError::invalid_argument(
+            "ALTER TABLE RENAME TO target must be an unqualified table name",
+        ));
+    }
+    let new_tbl = parts
+        .first()
+        .ok_or_else(|| BqError::invalid_argument("Invalid RENAME TO name"))?;
+    let new_ref = TableRef::new(&tref.project, &tref.dataset, new_tbl);
+    meta.name.clone_from(new_tbl);
+    meta.updated_at = Utc::now();
+    // Register target first with or_replace = false so existing tables are never overwritten
+    // and source table is never dropped on failure.
+    let _ = catalog.put_table(&new_ref, meta, false, false)?;
+    let rows = storage.read_rows(tref);
+    storage.replace_rows(&new_ref, rows);
+    storage.drop_table(tref);
+    catalog.drop_table(tref, false)?;
     Ok(QueryResult::empty())
 }
 
@@ -394,9 +438,8 @@ fn apply_alter_action(
     action: &AlterTableAction,
     meta: &mut TableMeta,
     rows: &mut [Vec<BqValue>],
-    current_ref: &mut TableRef,
-    catalog: &mut crate::catalog::Catalog,
-    storage: &mut StorageEngine,
+    catalog: &crate::catalog::Catalog,
+    storage: &StorageEngine,
 ) -> BqResult<()> {
     match action {
         AlterTableAction::AddColumn {
@@ -414,16 +457,10 @@ fn apply_alter_action(
                 col.name.clone_from(&to.value);
             }
         }
-        AlterTableAction::RenameTo(new_name) => {
-            let parts = new_name.normalized_parts();
-            let new_tbl = parts
-                .last()
-                .ok_or_else(|| BqError::invalid_argument("Invalid RENAME TO name"))?;
-            let new_ref = TableRef::new(&current_ref.project, &current_ref.dataset, new_tbl);
-            storage.drop_table(current_ref);
-            catalog.drop_table(current_ref, false)?;
-            meta.name.clone_from(new_tbl);
-            *current_ref = new_ref;
+        AlterTableAction::RenameTo(_) => {
+            return Err(BqError::query(
+                "ALTER TABLE RENAME TO cannot be combined with other actions",
+            ));
         }
         AlterTableAction::SetOptions(opts) => {
             let evaluated = eval_options(opts, catalog, storage, ScriptBindings::default())?;

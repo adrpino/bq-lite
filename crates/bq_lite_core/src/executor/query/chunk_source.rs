@@ -155,21 +155,14 @@ pub(super) fn resolve_chunk_source(
     if is_meta || (parts.len() >= 2 && !ctx.outer_rows.is_empty()) {
         return Ok(None);
     }
-    let tref = if let [single] = parts.as_slice() {
+    if let [single] = parts.as_slice() {
         if let Some(cte_data) = ctx.ctes.get(&single.to_ascii_lowercase()) {
             let qual = alias.as_ref().map_or(single.as_str(), |a| a.value.as_str());
             let schema = cte_data.build_schema(Some(qual));
             return Ok(Some((ChunkSource::Cte(cte_data.clone()), schema)));
         }
-        let temp_ref = TableRef::new(ctx.catalog.default_project(), "__temp", single);
-        if ctx.catalog.get_table(&temp_ref).is_ok() {
-            temp_ref
-        } else {
-            ctx.catalog.resolve_table_name(name)?
-        }
-    } else {
-        ctx.catalog.resolve_table_name(name)?
-    };
+    }
+    let tref = ctx.catalog.resolve_table_name_with_temp(name)?;
     if tref.table.ends_with('*') {
         return Ok(None);
     }

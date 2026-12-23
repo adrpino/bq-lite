@@ -368,6 +368,8 @@ pub(super) async fn execute_uri_load_job(
         let (cols, rows) = decode_load_payload(&eng, &tref, load_cfg, format, bytes)?;
         if final_cols.is_empty() {
             final_cols = cols;
+        } else {
+            super::jobs_dest::validate_matching_schema(&final_cols, &cols, "Load source")?;
         }
         all_rows.extend(rows);
     }
@@ -429,6 +431,123 @@ fn parse_extract_uris(extract_cfg: &JsonValue) -> BqResult<Vec<String>> {
     Err(BqError::invalid_argument(
         "Extract job requires destinationUris",
     ))
+}
+
+pub(super) async fn dry_run_uri_load_job(
+    state: &ServerState,
+    project_id: &str,
+    job_id: String,
+    location: String,
+    load_cfg: &JsonValue,
+) -> BqResult<JobRecord> {
+    let uris = load_cfg
+        .get("sourceUris")
+        .and_then(JsonValue::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| BqError::invalid_argument("Load job requires non-empty sourceUris"))?;
+    let dest = load_cfg
+        .get("destinationTable")
+        .ok_or_else(|| BqError::invalid_argument("Missing destinationTable"))?;
+    let tref = parse_table_ref(dest, project_id)?;
+    let format = load_cfg
+        .get("sourceFormat")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("CSV");
+    let create_disp = load_cfg
+        .get("createDisposition")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("CREATE_IF_NEEDED");
+    let mut payloads = Vec::with_capacity(uris.len());
+    for u in uris {
+        let uri_str = u
+            .as_str()
+            .ok_or_else(|| BqError::invalid_argument("sourceUris entries must be strings"))?;
+        payloads.push(read_uri_bytes(state, uri_str).await?);
+    }
+    let eng = state.engine.read();
+    let _ = eng.catalog().get_dataset(&tref.project, &tref.dataset)?;
+    if create_disp.eq_ignore_ascii_case("CREATE_NEVER") {
+        let _ = eng.catalog().get_writable_table(&tref)?;
+    }
+    let mut final_cols = Vec::new();
+    for bytes in &payloads {
+        let (cols, _) = decode_load_payload(&eng, &tref, load_cfg, format, bytes)?;
+        if final_cols.is_empty() {
+            final_cols = cols;
+        } else {
+            super::jobs_dest::validate_matching_schema(&final_cols, &cols, "Load source")?;
+        }
+    }
+    drop(eng);
+    let now = Utc::now();
+    Ok(JobRecord {
+        job_id,
+        project_id: project_id.to_owned(),
+        location,
+        state: JobStatus::Done,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
+        result: Some(std::sync::Arc::new(QueryResult::empty())),
+        error: None,
+        total_bytes_processed: 0,
+        query: None,
+        configuration: Some(serde_json::json!({ "load": load_cfg, "dryRun": true })),
+        load_output_rows: None,
+        script_meta: crate::state::JobScriptMeta::default(),
+        query_progress: None,
+        extract_stats: None,
+    })
+}
+
+pub(super) fn dry_run_extract_job(
+    state: &ServerState,
+    project_id: &str,
+    job_id: String,
+    location: String,
+    extract_cfg: &JsonValue,
+) -> BqResult<JobRecord> {
+    let src = extract_cfg
+        .get("sourceTable")
+        .ok_or_else(|| BqError::invalid_argument("Extract job missing sourceTable"))?;
+    let tref = parse_table_ref(src, project_id)?;
+    let _ = parse_extract_uris(extract_cfg)?;
+    let format_raw = extract_cfg
+        .get("destinationFormat")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("CSV");
+    let _ = ExportFormat::parse(format_raw, "Extract destinationFormat")?;
+    if let Some(raw) = extract_cfg
+        .get("fieldDelimiter")
+        .and_then(JsonValue::as_str)
+    {
+        let _ = parse_field_delimiter(raw)?;
+    }
+    if let Some(raw) = extract_cfg.get("compression").and_then(JsonValue::as_str) {
+        let _ = ExportCompression::parse(raw)?;
+    }
+    let eng = state.engine.read();
+    let _ = eng.catalog().get_table(&tref)?;
+    drop(eng);
+    let now = Utc::now();
+    Ok(JobRecord {
+        job_id,
+        project_id: project_id.to_owned(),
+        location,
+        state: JobStatus::Done,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
+        result: Some(std::sync::Arc::new(QueryResult::empty())),
+        error: None,
+        total_bytes_processed: 0,
+        query: None,
+        configuration: Some(serde_json::json!({ "extract": extract_cfg, "dryRun": true })),
+        load_output_rows: None,
+        script_meta: crate::state::JobScriptMeta::default(),
+        query_progress: None,
+        extract_stats: None,
+    })
 }
 
 pub(super) async fn execute_extract_job(
@@ -533,9 +652,12 @@ pub(super) async fn execute_export_data_async(
     default_ds: Option<String>,
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> BqResult<(QueryResult, bool)> {
     let mut fork = state.engine.read().fork_isolated();
+    let cancel_bg = cancel.clone();
     let prepared = tokio::task::spawn_blocking(move || {
+        fork.set_cancel_flag(cancel_bg);
         if default_ds.is_some() {
             fork.catalog_mut().set_default_dataset(default_ds);
         }
@@ -544,8 +666,24 @@ pub(super) async fn execute_export_data_async(
     .await
     .map_err(|e| BqError::internal(format!("EXPORT DATA worker join error: {e}")))??;
 
+    if cancel
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Err(BqError::stopped(
+            "Job execution was cancelled: User requested cancellation",
+        ));
+    }
     check_export_overwrite(state, &prepared.uri, prepared.overwrite).await?;
     let expanded = prepared.uri.replace('*', "000000000000");
+    if cancel
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Err(BqError::stopped(
+            "Job execution was cancelled: User requested cancellation",
+        ));
+    }
     write_uri_bytes(state, &expanded, &prepared.payload).await?;
     Ok((
         QueryResult::exported(prepared.file_count, prepared.row_count),

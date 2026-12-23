@@ -218,12 +218,14 @@ fn serialize_timestamp<S: Serializer>(
     if opts.use_int64_timestamp {
         return serializer.collect_str(&micros);
     }
-    let secs = micros.div_euclid(1_000_000);
-    let rem = micros.rem_euclid(1_000_000);
+    let sign = if micros < 0 { "-" } else { "" };
+    let abs = micros.unsigned_abs();
+    let secs = abs / 1_000_000;
+    let rem = abs % 1_000_000;
     if rem == 0 {
-        serializer.collect_str(&secs)
+        serializer.serialize_str(&format!("{sign}{secs}"))
     } else {
-        let s = format!("{secs}.{rem:06}");
+        let s = format!("{sign}{secs}.{rem:06}");
         serializer.serialize_str(s.trim_end_matches('0'))
     }
 }

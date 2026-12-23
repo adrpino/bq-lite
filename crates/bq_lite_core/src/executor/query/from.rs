@@ -109,20 +109,12 @@ fn try_scan_single_concrete_table(
     if is_meta || (parts.len() >= 2 && !ctx.outer_rows.is_empty()) {
         return Ok(None);
     }
-    let tref = if let [single] = parts.as_slice() {
+    if let [single] = parts.as_slice() {
         if ctx.ctes.contains_key(&single.to_ascii_lowercase()) {
             return Ok(None);
         }
-        let temp_ref =
-            crate::catalog::TableRef::new(ctx.catalog.default_project(), "__temp", single);
-        if ctx.catalog.get_table(&temp_ref).is_ok() {
-            temp_ref
-        } else {
-            ctx.catalog.resolve_table_name(name)?
-        }
-    } else {
-        ctx.catalog.resolve_table_name(name)?
-    };
+    }
+    let tref = ctx.catalog.resolve_table_name_with_temp(name)?;
     if tref.table.ends_with('*') {
         return Ok(None);
     }
@@ -513,16 +505,11 @@ fn eval_table_ref(
         if let Some(cte_res) = ctx.ctes.get(&single.to_ascii_lowercase()) {
             return Ok(cte_res.to_eval_rows(Some(alias.unwrap_or(single))));
         }
-        let temp_ref =
-            crate::catalog::TableRef::new(ctx.catalog.default_project(), "__temp", single);
-        if ctx.catalog.get_table(&temp_ref).is_ok() {
-            return eval_concrete_table(&temp_ref, alias, system_time, ctx);
-        }
     }
     if let Some(rows) = super::joins::try_eval_correlated_array_ref(name, alias, ctx)? {
         return Ok(rows);
     }
-    let tref = ctx.catalog.resolve_table_name(name)?;
+    let tref = ctx.catalog.resolve_table_name_with_temp(name)?;
     if let Some(prefix) = tref.table.strip_suffix('*') {
         return eval_wildcard_tables(&tref, prefix, alias, ctx);
     }

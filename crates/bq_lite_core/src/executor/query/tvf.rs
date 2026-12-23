@@ -110,7 +110,7 @@ fn resolve_tvf<'a>(
     name: &ObjectName,
     ctx: &'a ExecContext<'_>,
 ) -> BqResult<(crate::catalog::TableRef, &'a CreateFunctionStmt, &'a Query)> {
-    let tref = ctx.catalog.resolve_table_name(name)?;
+    let tref = ctx.catalog.resolve_routine_name_with_temp(name)?;
     let ds = ctx.catalog.get_dataset(&tref.project, &tref.dataset)?;
     let Some(routine) = ds.routines.get(&tref.table) else {
         return Err(BqError::unimplemented(format!(

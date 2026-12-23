@@ -97,6 +97,12 @@ pub struct JobScriptMeta {
 }
 
 impl ServerState {
+    /// Returns `true` if a job with `job_id` is currently tracked.
+    #[must_use]
+    pub fn has_job(&self, job_id: &str) -> bool {
+        self.jobs.read().contains_key(job_id)
+    }
+
     /// Registers a `RUNNING` job and returns its cooperative cancellation flag.
     pub fn start_running_job(&self, rec: JobRecord) -> Arc<AtomicBool> {
         let id = rec.job_id.clone();
@@ -117,6 +123,9 @@ impl ServerState {
         let mut cancelled_now = false;
         let mut notify_to_wake: Option<Arc<Notify>> = None;
         let rec = {
+            // Acquire write_lock first so cancellation serializes with any worker committing to
+            // the engine (preventing a job from reporting stopped while still committing writes).
+            let _w = self.write_lock.lock();
             let mut jobs = self.jobs.write();
             let Some(rec) = jobs.get_mut(job_id) else {
                 drop(jobs);

@@ -37,9 +37,10 @@ pub(super) fn handle_flush_rows(
     state: &ServerState,
     req: &FlushRowsRequest,
 ) -> Result<Response<FlushRowsResponse>, Box<Status>> {
+    let write_guard = state.write_lock.lock();
     let (tref, to_insert, flushed_end) = {
-        let mut streams = state.write_streams.write();
-        let rec = streams.get_mut(&req.write_stream).ok_or_else(|| {
+        let streams = state.write_streams.read();
+        let rec = streams.get(&req.write_stream).ok_or_else(|| {
             Box::new(Status::not_found(format!(
                 "WriteStream '{}' not found",
                 req.write_stream
@@ -60,22 +61,31 @@ pub(super) fn handle_flush_rows(
             return Ok(Response::new(FlushRowsResponse { offset: last_off }));
         }
         let to_flush = target_end.saturating_sub(rec.flushed_count);
-        let rows: Vec<Vec<BqValue>> = rec.staged_rows.drain(..to_flush).collect();
-        if rec.staged_rows.is_empty() {
-            rec.staged_rows = Vec::new();
-        }
-        rec.flushed_count = target_end;
+        let rows: Vec<Vec<BqValue>> = rec.staged_rows.iter().take(to_flush).cloned().collect();
         let table = rec.table.clone();
         drop(streams);
         (table, rows, target_end)
     };
 
     if !to_insert.is_empty() {
+        let flush_len = to_insert.len();
         {
             let mut eng = state.engine.write();
             eng.insert_rows(&tref, to_insert)
                 .map_err(|e| bq_err_to_status(&e))?;
         }
+        {
+            let mut streams = state.write_streams.write();
+            if let Some(rec) = streams.get_mut(&req.write_stream) {
+                let drain_n = flush_len.min(rec.staged_rows.len());
+                let _ = rec.staged_rows.drain(..drain_n);
+                if rec.staged_rows.is_empty() {
+                    rec.staged_rows = Vec::new();
+                }
+                rec.flushed_count = flushed_end;
+            }
+        }
+        drop(write_guard);
         state.persist_if_enabled();
     }
     let out_off = i64::try_from(flushed_end.saturating_sub(1)).unwrap_or(0);

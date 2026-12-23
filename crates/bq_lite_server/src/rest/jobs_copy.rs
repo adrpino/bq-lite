@@ -158,6 +158,7 @@ pub(super) async fn execute_query_parallel(
                     req.default_ds,
                     req.named,
                     req.pos,
+                    req.cancel,
                 )
                 .await;
                 return QueryExecOutcome::from_pair(res);
