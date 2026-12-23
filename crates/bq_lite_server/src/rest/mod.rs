@@ -5,9 +5,12 @@ mod job_json;
 mod jobs_copy;
 mod jobs_dest;
 mod jobs_queries;
+
+pub(crate) use jobs_dest::align_columns_and_rows;
 mod load_arrow;
 mod metadata;
 mod params;
+mod partition;
 mod resumable;
 mod routines;
 mod tabledata;

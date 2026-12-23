@@ -128,11 +128,18 @@ pub(super) async fn upload_load_job(
         Ok(pair) => pair,
         Err(err) => return bq_error_response(&err),
     };
+    let is_dry_run = meta_json
+        .get("configuration")
+        .and_then(|c| c.get("dryRun"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     match execute_load_job(&state, &project_id, &meta_json, &payload) {
         Ok(rec) => {
             let resp = job_json(&rec);
-            state.record_job(rec);
-            state.persist_if_enabled();
+            if !is_dry_run {
+                state.record_job(rec);
+                state.persist_if_enabled();
+            }
             Json(resp).into_response()
         }
         Err(err) => bq_error_response(&err),
@@ -166,11 +173,18 @@ fn finish_resumable_upload(
         ResumableOutcome::Complete(meta, data) => (meta, data),
         ResumableOutcome::Respond(resp) => return resp,
     };
+    let is_dry_run = meta_json
+        .get("configuration")
+        .and_then(|c| c.get("dryRun"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     match execute_load_job(state, project_id, &meta_json, &payload) {
         Ok(rec) => {
             let resp = job_json(&rec);
-            state.record_job(rec);
-            state.persist_if_enabled();
+            if !is_dry_run {
+                state.record_job(rec);
+                state.persist_if_enabled();
+            }
             Json(resp).into_response()
         }
         Err(err) => bq_error_response(&err),
@@ -251,19 +265,7 @@ fn execute_load_job(
     let dest = load_cfg
         .get("destinationTable")
         .ok_or_else(|| BqError::invalid_argument("Missing destinationTable"))?;
-    let ds_id = dest
-        .get("datasetId")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| BqError::invalid_argument("Missing destinationTable.datasetId"))?;
-    let tbl_id = dest
-        .get("tableId")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| BqError::invalid_argument("Missing destinationTable.tableId"))?;
-    let dest_proj = dest
-        .get("projectId")
-        .and_then(JsonValue::as_str)
-        .unwrap_or(project_id);
-
+    let dest_ref = super::jobs_dest::parse_table_ref(dest, project_id)?;
     let format = load_cfg
         .get("sourceFormat")
         .and_then(JsonValue::as_str)
@@ -276,20 +278,27 @@ fn execute_load_job(
         .get("createDisposition")
         .and_then(JsonValue::as_str)
         .unwrap_or("CREATE_IF_NEEDED");
-
-    let (base_tbl, _) = super::tabledata::split_partition_decorator(tbl_id);
-    let tref = TableRef::new(dest_proj, ds_id, base_tbl);
+    let job_id = resolve_load_job_id(state, project_id, meta_json)?;
+    let dry_run = meta_json
+        .get("configuration")
+        .and_then(|c| c.get("dryRun"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let mut eng = state.engine.write();
-    let (columns, rows) = decode_load_payload(&eng, &tref, load_cfg, format, payload)?;
+    let (columns, rows) = decode_load_payload(&eng, &dest_ref, load_cfg, format, payload)?;
     let loaded_count = rows.len();
-    write_rows_with_dispositions(&mut eng, &tref, &columns, rows, write_disp, create_disp)?;
+    if dry_run {
+        let _ = eng
+            .catalog()
+            .get_dataset(&dest_ref.project, &dest_ref.dataset)?;
+        if create_disp.eq_ignore_ascii_case("CREATE_NEVER") {
+            let _ = eng.catalog().get_writable_table(&dest_ref)?;
+        }
+    } else {
+        write_rows_with_dispositions(&mut eng, &dest_ref, &columns, rows, write_disp, create_disp)?;
+    }
     drop(eng);
 
-    let job_id = meta_json
-        .get("jobReference")
-        .and_then(|r| r.get("jobId"))
-        .and_then(JsonValue::as_str)
-        .map_or_else(|| format!("job_{}", uuid::Uuid::new_v4()), str::to_owned);
     let location = meta_json
         .get("jobReference")
         .and_then(|r| r.get("location"))
@@ -315,6 +324,24 @@ fn execute_load_job(
         query_progress: None,
         extract_stats: None,
     })
+}
+
+fn resolve_load_job_id(
+    state: &ServerState,
+    project_id: &str,
+    meta_json: &JsonValue,
+) -> BqResult<String> {
+    let supplied = meta_json
+        .get("jobReference")
+        .and_then(|r| r.get("jobId"))
+        .and_then(JsonValue::as_str);
+    let job_id = supplied.map_or_else(|| format!("job_{}", uuid::Uuid::new_v4()), str::to_owned);
+    if supplied.is_some() && state.has_job(&job_id) {
+        return Err(BqError::already_exists(format!(
+            "Already Exists: Job {project_id}:{job_id}"
+        )));
+    }
+    Ok(job_id)
 }
 
 pub(super) type DecodedLoadPayload = (Vec<ColumnSchema>, Vec<Vec<bq_lite_core::BqValue>>);
@@ -367,9 +394,12 @@ pub(super) fn decode_load_payload(
         "PARQUET" => {
             let (pq_cols, pq_rows) = load_parquet(payload)?;
             if columns.is_empty() {
-                columns = pq_cols;
+                Ok((pq_cols, pq_rows))
+            } else {
+                let aligned =
+                    super::jobs_dest::align_columns_and_rows(&columns, &pq_cols, pq_rows)?;
+                Ok((columns, aligned))
             }
-            Ok((columns, pq_rows))
         }
         other => Err(BqError::unimplemented(format!(
             "Load sourceFormat '{other}' is not implemented"

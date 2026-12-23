@@ -252,6 +252,62 @@ impl Catalog {
         Ok(self.canonical_table_ref(&raw))
     }
 
+    pub fn get_writable_table(&self, tref: &TableRef) -> BqResult<&TableMeta> {
+        let meta = self.get_table(tref)?;
+        if meta.kind != super::models::TableKind::Table {
+            return Err(BqError::query(format!(
+                "DML/INSERT cannot modify non-table object {}:{}.{}",
+                tref.project, tref.dataset, tref.table
+            )));
+        }
+        Ok(meta)
+    }
+
+    pub fn resolve_table_name_with_temp(&self, name: &ObjectName) -> BqResult<TableRef> {
+        let parts = name.normalized_parts();
+        match parts.as_slice() {
+            [tbl] => {
+                let temp_raw = TableRef::new(&self.default_project, "__temp", tbl);
+                let temp_canon = self.canonical_table_ref(&temp_raw);
+                if self.get_table(&temp_canon).is_ok() {
+                    return Ok(temp_canon);
+                }
+                self.resolve_table_name(name)
+            }
+            [ds, tbl] if ds.eq_ignore_ascii_case("_SESSION") => {
+                let temp_raw = TableRef::new(&self.default_project, "__temp", tbl);
+                let temp_canon = self.canonical_table_ref(&temp_raw);
+                if self.get_table(&temp_canon).is_ok() {
+                    return Ok(temp_canon);
+                }
+                if self.get_dataset(&self.default_project, "__temp").is_err() {
+                    return Err(BqError::not_found(format!(
+                        "Not found: Dataset {}:{ds}",
+                        self.default_project
+                    )));
+                }
+                Err(BqError::not_found(format!(
+                    "Not found: Table {}:{ds}.{tbl}",
+                    self.default_project
+                )))
+            }
+            _ => self.resolve_table_name(name),
+        }
+    }
+
+    pub fn resolve_routine_name_with_temp(&self, name: &ObjectName) -> BqResult<TableRef> {
+        let parts = name.normalized_parts();
+        if let [routine] = parts.as_slice() {
+            if self
+                .get_dataset(&self.default_project, "__temp")
+                .is_ok_and(|ds| ds.routines.contains_key(routine))
+            {
+                return Ok(TableRef::new(&self.default_project, "__temp", routine));
+            }
+        }
+        self.resolve_table_name(name)
+    }
+
     #[must_use]
     pub fn canonical_table_ref(&self, tref: &TableRef) -> TableRef {
         if let Ok(ds) = self.get_dataset(&tref.project, &tref.dataset) {

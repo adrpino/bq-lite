@@ -3,34 +3,23 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bq_lite_core::catalog::{TableMeta, TableRef};
 use bq_lite_core::{BqError, BqResult, BqValue, QueryColumn};
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::{json, Value as JsonValue};
 
 use crate::state::ServerState;
 use crate::wire_json::{bq_error_response, decode_insert_all_value, WireFormatOptions, WireRows};
 
 use super::datasets::PaginationParams;
-
-pub(super) fn split_partition_decorator(table_id: &str) -> (&str, Option<DateTime<Utc>>) {
-    let Some((base, suffix)) = table_id.split_once('$') else {
-        return (table_id, None);
-    };
-    if suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(d) = NaiveDate::parse_from_str(suffix, "%Y%m%d") {
-            if let Some(ndt) = d.and_hms_opt(0, 0, 0) {
-                return (base, Some(Utc.from_utc_datetime(&ndt)));
-            }
-        }
-    }
-    (base, None)
-}
+use super::partition::{read_partition_page, split_partition_decorator, PartitionDecorator};
 
 pub(super) async fn list_tabledata(
     State(state): State<ServerState>,
     Path((project_id, dataset_id, table_id)): Path<(String, String, String)>,
     Query(pag): Query<PaginationParams>,
 ) -> Response {
-    let (base_table, part_ts) = split_partition_decorator(&table_id);
+    let (base_table, decorator) = match split_partition_decorator(&table_id) {
+        Ok(pair) => pair,
+        Err(err) => return bq_error_response(&err),
+    };
     if let Some(anon_res) =
         super::tables::resolve_anon_job_result(&state, &project_id, &dataset_id, base_table)
     {
@@ -59,22 +48,19 @@ pub(super) async fn list_tabledata(
             .iter()
             .map(|c| QueryColumn::new(&c.name, c.ty.clone()))
             .collect();
-        let (total, rows) = part_ts.map_or_else(
+        let page = decorator.map_or_else(
             || {
-                eng.storage()
-                    .read_row_range(&canonical, requested_start, max_res)
+                Ok(eng
+                    .storage()
+                    .read_row_range(&canonical, requested_start, max_res))
             },
-            |pts| {
-                eng.storage().read_row_range_for_date(
-                    &canonical,
-                    pts.date_naive(),
-                    requested_start,
-                    max_res,
-                )
-            },
+            |dec| read_partition_page(&eng, &canonical, meta, dec, requested_start, max_res),
         );
         drop(eng);
-        (cols, total, rows)
+        match page {
+            Ok((total, rows)) => (cols, total, rows),
+            Err(err) => return bq_error_response(&err),
+        }
     };
     let start = requested_start.min(total);
     let end = start.saturating_add(page_rows.len()).min(total);
@@ -152,17 +138,23 @@ pub(super) async fn insert_all(
         .and_then(JsonValue::as_array)
         .map_or(&[][..], Vec::as_slice);
 
-    let (base_table, part_ts) = split_partition_decorator(&table_id);
+    let (base_table, decorator) = match split_partition_decorator(&table_id) {
+        Ok(pair) => pair,
+        Err(err) => return bq_error_response(&err),
+    };
     let tref = TableRef::new(&project_id, &dataset_id, base_table);
     let mut inserted_any = false;
     let insert_errors = {
         let mut eng = state.engine.write();
         let canonical = eng.catalog().canonical_table_ref(&tref);
-        let meta = match eng.catalog().get_table(&canonical) {
+        let meta = match eng.catalog().get_writable_table(&canonical) {
             Ok(m) => m.clone(),
             Err(err) => return bq_error_response(&err),
         };
-        let dedup_prefix = format!("{project_id}.{dataset_id}.{base_table}");
+        let dedup_prefix = format!(
+            "{}.{}.{}",
+            canonical.project, canonical.dataset, canonical.table
+        );
         let collected = collect_insert_all_rows(
             &state,
             &meta,
@@ -179,7 +171,7 @@ pub(super) async fn insert_all(
             .into_response();
         }
         if !collected.prepared.is_empty() {
-            let res = match part_ts {
+            let res = match decorator.and_then(PartitionDecorator::ingestion_time) {
                 Some(ts) => eng.insert_rows_at(&canonical, collected.prepared, ts),
                 None => eng.insert_rows(&canonical, collected.prepared),
             };

@@ -88,8 +88,8 @@ pub(super) fn exec_merge(
     storage: &mut StorageEngine,
     bindings: ScriptBindings<'_>,
 ) -> BqResult<QueryResult> {
-    let tref = catalog.resolve_table_name(&stmt.target)?;
-    let meta = catalog.get_table(&tref)?.clone();
+    let tref = catalog.resolve_table_name_with_temp(&stmt.target)?;
+    let meta = catalog.get_writable_table(&tref)?.clone();
     let target_qual = stmt
         .target_alias
         .as_ref()

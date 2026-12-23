@@ -325,9 +325,7 @@ pub(super) fn exec_call(
     }
 
     let body_res = exec_block(&proc_def.body, catalog, storage, &mut proc_state);
-    if body_res.is_err() {
-        super::rollback_open_txn(&mut proc_state, catalog, storage);
-    }
+    super::rollback_open_txn(&mut proc_state, catalog, storage);
     state.observer = proc_state.observer;
     let _ = body_res?;
     for (param, arg_expr) in proc_def.params.iter().zip(&stmt.args) {

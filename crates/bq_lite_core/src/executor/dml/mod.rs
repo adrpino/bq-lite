@@ -54,8 +54,8 @@ fn exec_insert(
     storage: &mut StorageEngine,
     bindings: ScriptBindings<'_>,
 ) -> BqResult<QueryResult> {
-    let tref = catalog.resolve_table_name(&stmt.table)?;
-    let meta = catalog.get_table(&tref)?.clone();
+    let tref = catalog.resolve_table_name_with_temp(&stmt.table)?;
+    let meta = catalog.get_writable_table(&tref)?.clone();
     if let Some(res) = try_exec_streaming_insert(stmt, &tref, &meta, catalog, storage, bindings)? {
         return Ok(res);
     }
@@ -349,8 +349,8 @@ fn exec_update(
     storage: &mut StorageEngine,
     bindings: ScriptBindings<'_>,
 ) -> BqResult<QueryResult> {
-    let tref = catalog.resolve_table_name(&stmt.table)?;
-    let meta = catalog.get_table(&tref)?.clone();
+    let tref = catalog.resolve_table_name_with_temp(&stmt.table)?;
+    let meta = catalog.get_writable_table(&tref)?.clone();
     let qual = stmt
         .alias
         .as_ref()
@@ -470,8 +470,8 @@ fn exec_delete(
     storage: &mut StorageEngine,
     bindings: ScriptBindings<'_>,
 ) -> BqResult<QueryResult> {
-    let tref = catalog.resolve_table_name(&stmt.table)?;
-    let meta = catalog.get_table(&tref)?.clone();
+    let tref = catalog.resolve_table_name_with_temp(&stmt.table)?;
+    let meta = catalog.get_writable_table(&tref)?.clone();
     let qual = stmt
         .alias
         .as_ref()
@@ -541,8 +541,8 @@ fn exec_truncate(
     catalog: &Catalog,
     storage: &mut StorageEngine,
 ) -> BqResult<QueryResult> {
-    let tref = catalog.resolve_table_name(&stmt.table)?;
-    let _ = catalog.get_table(&tref)?;
+    let tref = catalog.resolve_table_name_with_temp(&stmt.table)?;
+    let _ = catalog.get_writable_table(&tref)?;
     let count = u64::try_from(storage.row_count(&tref)).unwrap_or(u64::MAX);
     storage.replace_rows(&tref, Vec::new());
     Ok(QueryResult::affected(count))

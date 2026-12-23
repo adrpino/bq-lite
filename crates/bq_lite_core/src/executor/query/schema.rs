@@ -382,13 +382,8 @@ fn infer_table_ref_schema(
                 cte_res.columns(),
             ));
         }
-        let temp_ref =
-            crate::catalog::TableRef::new(ctx.catalog.default_project(), "__temp", single);
-        if let Ok(meta) = ctx.catalog.get_table(&temp_ref) {
-            return infer_concrete_table_schema(&temp_ref, meta, alias, ctx);
-        }
     }
-    let tref = ctx.catalog.resolve_table_name(name)?;
+    let tref = ctx.catalog.resolve_table_name_with_temp(name)?;
     if let Some(prefix) = tref.table.strip_suffix('*') {
         let ds = ctx.catalog.get_dataset(&tref.project, &tref.dataset)?;
         if let Some((tbl_name, meta)) = ds.tables.iter().find(|(k, _)| k.starts_with(prefix)) {

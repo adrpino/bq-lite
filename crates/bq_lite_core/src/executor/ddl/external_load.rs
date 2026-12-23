@@ -318,6 +318,22 @@ pub(super) fn exec_alter_view(
             tref.project, tref.dataset, tref.table
         )));
     };
+    let expected_kind = if stmt.materialized {
+        TableKind::MaterializedView
+    } else {
+        TableKind::View
+    };
+    if existing.kind != expected_kind {
+        let label = if stmt.materialized {
+            "MATERIALIZED VIEW"
+        } else {
+            "VIEW"
+        };
+        return Err(BqError::query(format!(
+            "ALTER {label} target {}:{}.{} has wrong object type",
+            tref.project, tref.dataset, tref.table
+        )));
+    }
     let mut updated = existing.clone();
     if !stmt.options.is_empty() {
         let evaluated = eval_options(&stmt.options, catalog, storage, bindings)?;

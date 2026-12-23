@@ -301,39 +301,27 @@ fn update_table_impl(
             return bq_error_response(&err);
         }
         updated.updated_at = Utc::now();
+        let realigned_opt = if updated.columns == old_cols {
+            None
+        } else {
+            let old_rows = eng.storage().read_rows(&canonical);
+            if old_rows.is_empty() {
+                None
+            } else {
+                match realign_and_coerce_rows(&old_cols, &updated.columns, old_rows) {
+                    Ok(rows) => Some(rows),
+                    Err(err) => return bq_error_response(&err),
+                }
+            }
+        };
         if let Err(err) = eng
             .catalog_mut()
             .put_table(&canonical, updated.clone(), true, false)
         {
             return bq_error_response(&err);
         }
-        if updated.columns != old_cols {
-            let mapping: Vec<Option<usize>> = updated
-                .columns
-                .iter()
-                .map(|nc| {
-                    old_cols
-                        .iter()
-                        .position(|oc| oc.name.eq_ignore_ascii_case(&nc.name))
-                })
-                .collect();
-            let old_rows = eng.storage().read_rows(&canonical);
-            if !old_rows.is_empty() {
-                let realigned: Vec<Vec<bq_lite_core::BqValue>> = old_rows
-                    .into_iter()
-                    .map(|row| {
-                        mapping
-                            .iter()
-                            .map(|opt_idx| {
-                                opt_idx
-                                    .and_then(|i| row.get(i).cloned())
-                                    .unwrap_or(bq_lite_core::BqValue::Null)
-                            })
-                            .collect()
-                    })
-                    .collect();
-                eng.storage_mut().replace_rows(&canonical, realigned);
-            }
+        if let Some(realigned) = realigned_opt {
+            eng.storage_mut().replace_rows(&canonical, realigned);
         }
         let cnt = eng.storage().row_count(&canonical);
         drop(eng);
@@ -341,6 +329,34 @@ fn update_table_impl(
     };
     state.persist_if_enabled();
     Json(resp_json).into_response()
+}
+
+fn realign_and_coerce_rows(
+    old_cols: &[ColumnSchema],
+    new_cols: &[ColumnSchema],
+    old_rows: Vec<Vec<bq_lite_core::BqValue>>,
+) -> BqResult<Vec<Vec<bq_lite_core::BqValue>>> {
+    let mapping: Vec<Option<usize>> = new_cols
+        .iter()
+        .map(|nc| {
+            old_cols
+                .iter()
+                .position(|oc| oc.name.eq_ignore_ascii_case(&nc.name))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(old_rows.len());
+    for row in old_rows {
+        let mut new_row = Vec::with_capacity(new_cols.len());
+        for (opt_idx, nc) in mapping.iter().zip(new_cols) {
+            let val = opt_idx
+                .and_then(|i| row.get(i).cloned())
+                .unwrap_or(bq_lite_core::BqValue::Null);
+            let coerced = bq_lite_core::types::coercion::coerce_value(val, &nc.ty)?;
+            new_row.push(coerced);
+        }
+        out.push(new_row);
+    }
+    Ok(out)
 }
 
 fn apply_table_updates(updated: &mut TableMeta, body: &JsonValue, is_put: bool) -> BqResult<()> {

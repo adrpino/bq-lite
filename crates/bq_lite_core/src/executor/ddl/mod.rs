@@ -236,11 +236,21 @@ fn exec_drop(
             catalog.drop_dataset(&proj, &ds, stmt.if_exists, stmt.cascade)?;
             storage.drop_dataset(&proj, &ds);
         }
-        DropObjectKind::Table
-        | DropObjectKind::ExternalTable
-        | DropObjectKind::SnapshotTable
-        | DropObjectKind::View
-        | DropObjectKind::MaterializedView => {
+        DropObjectKind::Table | DropObjectKind::ExternalTable | DropObjectKind::SnapshotTable => {
+            let tref = match catalog.resolve_table_name_with_temp(&stmt.name) {
+                Ok(t) => t,
+                Err(err) if stmt.if_exists && err.kind == crate::error::BqErrorKind::NotFound => {
+                    return Ok(QueryResult::empty());
+                }
+                Err(err) => return Err(err),
+            };
+            if let Ok(existing) = catalog.get_table(&tref) {
+                check_drop_table_kind(stmt.kind, &tref, existing.kind)?;
+            }
+            catalog.drop_table(&tref, stmt.if_exists)?;
+            storage.drop_table(&tref);
+        }
+        DropObjectKind::View | DropObjectKind::MaterializedView => {
             let tref = catalog.resolve_table_name(&stmt.name)?;
             if let Ok(existing) = catalog.get_table(&tref) {
                 check_drop_table_kind(stmt.kind, &tref, existing.kind)?;
@@ -249,6 +259,13 @@ fn exec_drop(
             storage.drop_table(&tref);
         }
         DropObjectKind::Function | DropObjectKind::TableFunction | DropObjectKind::Procedure => {
+            let parts = stmt.name.normalized_parts();
+            if parts.len() == 1 && catalog.default_dataset().is_none() {
+                let name = parts.first().map_or("", String::as_str);
+                return Err(BqError::invalid_argument(format!(
+                    "Routine \"{name}\" must be qualified with a dataset (e.g. dataset.routine)."
+                )));
+            }
             let tref = catalog.resolve_table_name(&stmt.name)?;
             let ds = catalog.get_dataset_mut(&tref.project, &tref.dataset);
             if let Ok(ds_meta) = ds {

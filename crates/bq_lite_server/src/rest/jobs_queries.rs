@@ -13,12 +13,14 @@ use crate::state::{JobRecord, JobScriptMeta, JobStatus, ServerState};
 use crate::wire_json::{bq_error_response, encode_schema, WireFormatOptions, WireRows};
 
 use super::datasets::PaginationParams;
-use super::gcs::{execute_extract_job, execute_uri_load_job};
+use super::gcs::{
+    dry_run_extract_job, dry_run_uri_load_job, execute_extract_job, execute_uri_load_job,
+};
 use super::job_json::job_json;
 use super::jobs_copy::{
     dry_run_sql_async, execute_query_parallel, ParallelQueryReq, ScriptParentCtx,
 };
-use super::jobs_dest::execute_copy_job;
+use super::jobs_dest::{dry_run_copy_job, execute_copy_job};
 use super::params::parse_query_params;
 
 #[derive(Debug, Deserialize)]
@@ -285,11 +287,22 @@ pub(super) async fn insert_job(
     Path(project_id): Path<String>,
     Json(body): Json<JsonValue>,
 ) -> Response {
-    let job_id = body
+    let supplied_job_id = body
         .get("jobReference")
         .and_then(|r| r.get("jobId"))
-        .and_then(JsonValue::as_str)
-        .map_or_else(|| format!("job_{}", uuid::Uuid::new_v4()), str::to_owned);
+        .and_then(JsonValue::as_str);
+    let job_id =
+        supplied_job_id.map_or_else(|| format!("job_{}", uuid::Uuid::new_v4()), str::to_owned);
+    let dry_run = body
+        .get("configuration")
+        .and_then(|c| c.get("dryRun"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if !dry_run && supplied_job_id.is_some() && state.has_job(&job_id) {
+        return bq_error_response(&BqError::already_exists(format!(
+            "Already Exists: Job {project_id}:{job_id}"
+        )));
+    }
     let location = body
         .get("jobReference")
         .and_then(|r| r.get("location"))
@@ -298,34 +311,28 @@ pub(super) async fn insert_job(
         .to_owned();
 
     if let Some(copy_cfg) = body.get("configuration").and_then(|c| c.get("copy")) {
-        return match execute_copy_job(&state, &project_id, job_id, location, copy_cfg).await {
-            Ok(rec) => {
-                let resp = job_json(&rec);
-                state.record_job(rec);
-                Json(resp).into_response()
-            }
-            Err(err) => bq_error_response(&err),
+        let res = if dry_run {
+            dry_run_copy_job(&state, &project_id, job_id, location, copy_cfg)
+        } else {
+            execute_copy_job(&state, &project_id, job_id, location, copy_cfg).await
         };
+        return finish_sync_job_resp(&state, res, dry_run);
     }
     if let Some(load_cfg) = body.get("configuration").and_then(|c| c.get("load")) {
-        return match execute_uri_load_job(&state, &project_id, job_id, location, load_cfg).await {
-            Ok(rec) => {
-                let resp = job_json(&rec);
-                state.record_job(rec);
-                Json(resp).into_response()
-            }
-            Err(err) => bq_error_response(&err),
+        let res = if dry_run {
+            dry_run_uri_load_job(&state, &project_id, job_id, location, load_cfg).await
+        } else {
+            execute_uri_load_job(&state, &project_id, job_id, location, load_cfg).await
         };
+        return finish_sync_job_resp(&state, res, dry_run);
     }
     if let Some(extract_cfg) = body.get("configuration").and_then(|c| c.get("extract")) {
-        return match execute_extract_job(&state, &project_id, job_id, location, extract_cfg).await {
-            Ok(rec) => {
-                let resp = job_json(&rec);
-                state.record_job(rec);
-                Json(resp).into_response()
-            }
-            Err(err) => bq_error_response(&err),
+        let res = if dry_run {
+            dry_run_extract_job(&state, &project_id, job_id, location, extract_cfg)
+        } else {
+            execute_extract_job(&state, &project_id, job_id, location, extract_cfg).await
         };
+        return finish_sync_job_resp(&state, res, dry_run);
     }
 
     let Some(query_cfg) = body.get("configuration").and_then(|c| c.get("query")) else {
@@ -354,6 +361,23 @@ pub(super) async fn insert_job(
     };
 
     run_insert_query_job(&state, project_id, job_id, location, &body, query_cfg).await
+}
+
+fn finish_sync_job_resp(
+    state: &ServerState,
+    res: bq_lite_core::BqResult<JobRecord>,
+    dry_run: bool,
+) -> Response {
+    match res {
+        Ok(rec) => {
+            let resp = job_json(&rec);
+            if !dry_run {
+                state.record_job(rec);
+            }
+            Json(resp).into_response()
+        }
+        Err(err) => bq_error_response(&err),
+    }
 }
 
 const INSERT_JOB_GRACE_WAIT: Duration = Duration::from_millis(50);

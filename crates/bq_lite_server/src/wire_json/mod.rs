@@ -214,12 +214,14 @@ fn encode_timestamp_wire(micros: i64, opts: WireFormatOptions) -> JsonValue {
     if opts.use_int64_timestamp {
         return json!(micros.to_string());
     }
-    let secs = micros.div_euclid(1_000_000);
-    let rem = micros.rem_euclid(1_000_000);
+    let sign = if micros < 0 { "-" } else { "" };
+    let abs = micros.unsigned_abs();
+    let secs = abs / 1_000_000;
+    let rem = abs % 1_000_000;
     if rem == 0 {
-        json!(format!("{secs}"))
+        json!(format!("{sign}{secs}"))
     } else {
-        let s = format!("{secs}.{rem:06}");
+        let s = format!("{sign}{secs}.{rem:06}");
         json!(s.trim_end_matches('0'))
     }
 }

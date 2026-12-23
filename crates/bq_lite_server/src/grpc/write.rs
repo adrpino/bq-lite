@@ -321,7 +321,24 @@ fn decode_append_rows_payload(
             .map_or(&[] as &[u8], |b| b.serialized_record_batch.as_slice());
         let decoded_qr = arrow_storage_parts_to_query_result(schema_bytes, batch_bytes)
             .map_err(|e| bq_err_to_status(&e))?;
-        return Ok(decoded_qr.rows);
+        let target_cols = {
+            let eng = state.engine.read();
+            let canonical = eng.catalog().canonical_table_ref(tref);
+            let meta = eng
+                .catalog()
+                .get_writable_table(&canonical)
+                .map_err(|e| bq_err_to_status(&e))?
+                .clone();
+            drop(eng);
+            meta.columns
+        };
+        let actual_cols: Vec<bq_lite_core::catalog::ColumnSchema> = decoded_qr
+            .columns
+            .into_iter()
+            .map(|c| bq_lite_core::catalog::ColumnSchema::new(c.name, c.ty))
+            .collect();
+        return crate::rest::align_columns_and_rows(&target_cols, &actual_cols, decoded_qr.rows)
+            .map_err(|e| bq_err_to_status(&e));
     }
 
     if let Some(ref proto_data) = req.proto_rows {
@@ -413,13 +430,19 @@ fn process_single_append(
 
     let rows = decode_append_rows_payload(state, &tref, cached, &req)?;
     let rows_len = rows.len();
-    let (stype, base_offset, commit_rows) = {
+    let write_guard = state.write_lock.lock();
+    let base_offset = {
         let mut streams = state.write_streams.write();
         let rec = streams.get_mut(stream_name).ok_or_else(|| {
             Box::new(Status::not_found(format!(
                 "WriteStream '{stream_name}' not found"
             )))
         })?;
+        if rec.finalized || rec.commit_time.is_some() {
+            return Err(Box::new(Status::failed_precondition(
+                "Stream is already finalized or committed",
+            )));
+        }
         let cur_len = rec.flushed_count.saturating_add(rec.staged_rows.len());
         if let Some(off) = req.offset {
             let expected = i64::try_from(cur_len).unwrap_or(i64::MAX);
@@ -430,30 +453,24 @@ fn process_single_append(
                 ))));
             }
         }
-        let stype = rec.stream_type;
-        let to_commit = if stype == WriteStreamType::Committed {
-            Some(rows)
+        if rec.stream_type == WriteStreamType::Committed {
+            if !rows.is_empty() {
+                let mut eng = state.engine.write();
+                eng.insert_rows(&tref, rows)
+                    .map_err(|e| bq_err_to_status(&e))?;
+                drop(eng);
+            }
+            rec.flushed_count = rec.flushed_count.saturating_add(rows_len);
+            drop(streams);
+            drop(write_guard);
+            if rows_len > 0 {
+                state.persist_if_enabled();
+            }
         } else {
             rec.staged_rows.extend(rows);
-            None
-        };
-        drop(streams);
-        (stype, cur_len, to_commit)
+        }
+        cur_len
     };
-
-    if stype == WriteStreamType::Committed {
-        if let Some(rows_to_write) = commit_rows {
-            if !rows_to_write.is_empty() {
-                let mut eng = state.engine.write();
-                eng.insert_rows(&tref, rows_to_write)
-                    .map_err(|e| bq_err_to_status(&e))?;
-            }
-        }
-        state.persist_if_enabled();
-        if let Some(rec) = state.write_streams.write().get_mut(stream_name) {
-            rec.flushed_count = rec.flushed_count.saturating_add(rows_len);
-        }
-    }
 
     let off_i64 = i64::try_from(base_offset).unwrap_or(i64::MAX);
     Ok(AppendRowsResponse {

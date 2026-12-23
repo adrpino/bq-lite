@@ -271,7 +271,7 @@ impl Engine {
 
     pub fn insert_rows(&mut self, tref: &TableRef, rows: Vec<Row>) -> BqResult<()> {
         let canonical = self.catalog.canonical_table_ref(tref);
-        let _ = self.catalog.get_table(&canonical)?;
+        let _ = self.catalog.get_writable_table(&canonical)?;
         self.storage.insert_rows(&canonical, rows)
     }
 
@@ -282,7 +282,7 @@ impl Engine {
         at: chrono::DateTime<chrono::Utc>,
     ) -> BqResult<()> {
         let canonical = self.catalog.canonical_table_ref(tref);
-        let _ = self.catalog.get_table(&canonical)?;
+        let _ = self.catalog.get_writable_table(&canonical)?;
         self.storage.insert_rows_at(&canonical, rows, at)
     }
 

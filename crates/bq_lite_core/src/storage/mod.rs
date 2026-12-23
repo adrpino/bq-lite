@@ -359,6 +359,22 @@ impl StorageEngine {
         out
     }
 
+    pub fn ensure_snapshot_at(&self, tref: &TableRef, ts: DateTime<Utc>) -> BqResult<()> {
+        let storage = self.tables.get(&tref.storage_key()).ok_or_else(|| {
+            BqError::not_found(format!(
+                "Not found: Table {}:{}.{}",
+                tref.project, tref.dataset, tref.table
+            ))
+        })?;
+        if storage.snapshot_at(ts).is_none() {
+            return Err(BqError::invalid_argument(format!(
+                "No snapshot available for {}:{}.{} at {ts}",
+                tref.project, tref.dataset, tref.table
+            )));
+        }
+        Ok(())
+    }
+
     pub fn read_rows_as_of(&self, tref: &TableRef, ts: DateTime<Utc>) -> BqResult<Vec<Row>> {
         let storage = self.tables.get(&tref.storage_key()).ok_or_else(|| {
             BqError::not_found(format!(

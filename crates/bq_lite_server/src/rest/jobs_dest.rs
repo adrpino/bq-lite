@@ -9,7 +9,7 @@ use serde_json::Value as JsonValue;
 
 use crate::state::{JobRecord, JobScriptMeta, JobStatus, ServerState};
 
-use super::tabledata::split_partition_decorator;
+use super::partition::split_partition_decorator;
 
 fn run_copy_on_snapshot(
     state: &ServerState,
@@ -29,7 +29,8 @@ fn run_copy_on_snapshot(
     let first_meta = snapshot.catalog().get_table(first_ref)?.clone();
     let mut combined = TableSnapshot::default();
     for sref in sources {
-        let _ = snapshot.catalog().get_table(sref)?;
+        let smeta = snapshot.catalog().get_table(sref)?;
+        validate_matching_schema(&first_meta.columns, &smeta.columns, "Copy source")?;
         let canonical_src = snapshot.catalog().canonical_table_ref(sref);
         combined.extend_snapshot(snapshot.storage().current_snapshot(&canonical_src));
     }
@@ -207,6 +208,18 @@ fn ensure_destination_table(
     Ok(eng.catalog().canonical_table_ref(dest_ref))
 }
 
+fn replace_table_schema(
+    eng: &mut Engine,
+    canonical: &TableRef,
+    columns: &[ColumnSchema],
+) -> BqResult<()> {
+    let mut meta = eng.catalog().get_writable_table(canonical)?.clone();
+    meta.columns = columns.to_vec();
+    meta.updated_at = Utc::now();
+    let _ = eng.catalog_mut().put_table(canonical, meta, true, false)?;
+    Ok(())
+}
+
 fn write_snapshot_with_dispositions(
     eng: &mut Engine,
     dest_ref: &TableRef,
@@ -216,8 +229,10 @@ fn write_snapshot_with_dispositions(
     create_disp: &str,
 ) -> BqResult<()> {
     let canonical = ensure_destination_table(eng, dest_ref, columns, create_disp)?;
+    let _ = eng.catalog().get_writable_table(&canonical)?;
     match write_disp.to_ascii_uppercase().as_str() {
         "WRITE_TRUNCATE" => {
+            replace_table_schema(eng, &canonical, columns)?;
             eng.storage_mut()
                 .replace_table_snapshot(&canonical, snapshot);
         }
@@ -245,8 +260,10 @@ pub(super) fn write_rows_with_dispositions(
     create_disp: &str,
 ) -> BqResult<()> {
     let canonical = ensure_destination_table(eng, dest_ref, columns, create_disp)?;
+    let _ = eng.catalog().get_writable_table(&canonical)?;
     match write_disp.to_ascii_uppercase().as_str() {
         "WRITE_TRUNCATE" => {
+            replace_table_schema(eng, &canonical, columns)?;
             eng.storage_mut().replace_rows(&canonical, rows);
             Ok(())
         }
@@ -262,6 +279,127 @@ pub(super) fn write_rows_with_dispositions(
     }
 }
 
+pub(super) fn validate_matching_schema(
+    expected: &[ColumnSchema],
+    actual: &[ColumnSchema],
+    label: &str,
+) -> BqResult<()> {
+    if expected.len() != actual.len() {
+        return Err(BqError::invalid_argument(format!(
+            "{label} schema mismatch: expected {} columns, got {}",
+            expected.len(),
+            actual.len()
+        )));
+    }
+    for (exp, act) in expected.iter().zip(actual) {
+        if !exp.name.eq_ignore_ascii_case(&act.name) || exp.ty != act.ty {
+            return Err(BqError::invalid_argument(format!(
+                "{label} schema mismatch: expected '{} {}', got '{} {}'",
+                exp.name, exp.ty, act.name, act.ty
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) from private rest module for gRPC Write schema alignment"
+)]
+pub(crate) fn align_columns_and_rows(
+    expected: &[ColumnSchema],
+    actual: &[ColumnSchema],
+    rows: Vec<Vec<BqValue>>,
+) -> BqResult<Vec<Vec<BqValue>>> {
+    let mut mapping = Vec::with_capacity(expected.len());
+    for exp in expected {
+        let Some(pos) = actual
+            .iter()
+            .position(|a| a.name.eq_ignore_ascii_case(&exp.name))
+        else {
+            return Err(BqError::invalid_argument(format!(
+                "Schema mismatch: missing column '{}'",
+                exp.name
+            )));
+        };
+        mapping.push(pos);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut aligned = Vec::with_capacity(expected.len());
+        for (&src_idx, exp) in mapping.iter().zip(expected) {
+            let val = row.get(src_idx).cloned().unwrap_or(BqValue::Null);
+            let coerced = bq_lite_core::types::coercion::coerce_value(val, &exp.ty)?;
+            aligned.push(coerced);
+        }
+        out.push(aligned);
+    }
+    Ok(out)
+}
+
+pub(super) fn dry_run_copy_job(
+    state: &ServerState,
+    project_id: &str,
+    job_id: String,
+    location: String,
+    copy_cfg: &JsonValue,
+) -> BqResult<JobRecord> {
+    let dest_ref = parse_table_ref(
+        copy_cfg
+            .get("destinationTable")
+            .ok_or_else(|| BqError::invalid_argument("Copy job missing destinationTable"))?,
+        project_id,
+    )?;
+    let mut sources = Vec::new();
+    if let Some(src) = copy_cfg.get("sourceTable") {
+        sources.push(parse_table_ref(src, project_id)?);
+    }
+    if let Some(arr) = copy_cfg.get("sourceTables").and_then(JsonValue::as_array) {
+        for item in arr {
+            sources.push(parse_table_ref(item, project_id)?);
+        }
+    }
+    let first_ref = sources.first().ok_or_else(|| {
+        BqError::invalid_argument("Copy job requires sourceTable or sourceTables")
+    })?;
+    let create_disp = copy_cfg
+        .get("createDisposition")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("CREATE_IF_NEEDED");
+    let eng = state.engine.read();
+    let first_meta = eng.catalog().get_table(first_ref)?;
+    for sref in &sources {
+        let smeta = eng.catalog().get_table(sref)?;
+        validate_matching_schema(&first_meta.columns, &smeta.columns, "Copy source")?;
+    }
+    let _ = eng
+        .catalog()
+        .get_dataset(&dest_ref.project, &dest_ref.dataset)?;
+    if create_disp.eq_ignore_ascii_case("CREATE_NEVER") {
+        let _ = eng.catalog().get_writable_table(&dest_ref)?;
+    }
+    drop(eng);
+    let now = Utc::now();
+    Ok(JobRecord {
+        job_id,
+        project_id: project_id.to_owned(),
+        location,
+        state: JobStatus::Done,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
+        result: Some(Arc::new(QueryResult::empty())),
+        error: None,
+        total_bytes_processed: 0,
+        query: None,
+        configuration: Some(serde_json::json!({ "copy": copy_cfg, "dryRun": true })),
+        load_output_rows: None,
+        script_meta: JobScriptMeta::default(),
+        query_progress: None,
+        extract_stats: None,
+    })
+}
+
 pub(super) fn parse_table_ref(val: &JsonValue, default_proj: &str) -> BqResult<TableRef> {
     let ds = val
         .get("datasetId")
@@ -271,7 +409,12 @@ pub(super) fn parse_table_ref(val: &JsonValue, default_proj: &str) -> BqResult<T
         .get("tableId")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| BqError::invalid_argument("Missing tableReference.tableId"))?;
-    let (tbl, _) = split_partition_decorator(tbl_raw);
+    let (tbl, decorator) = split_partition_decorator(tbl_raw)?;
+    if decorator.is_some() {
+        return Err(BqError::unimplemented(
+            "Partition decorators are not supported on job table references",
+        ));
+    }
     let proj = val
         .get("projectId")
         .and_then(JsonValue::as_str)
