@@ -14,7 +14,7 @@ use crate::types::BqValue;
 
 use super::assign::{apply_assignment, schema_eval_row, AssignCtx};
 use super::cow::CowSnapshotBuilder;
-use super::finalize_new_row;
+use super::finalize_new_row_with_exprs;
 use super::hash_match::{DmlJoinMatcher, MultiMatchKind};
 
 enum MergeRowOutcome {
@@ -237,10 +237,10 @@ fn apply_not_matched_by_target(
                     .iter()
                     .map(|e| eval_expr(e, srow, ctx))
                     .collect::<BqResult<Vec<_>>>()?;
-                finalize_new_row(meta, columns, evaluated, ctx)?
+                finalize_new_row_with_exprs(meta, columns, evaluated, Some(exprs), false, ctx)?
             } else {
                 let raw: Vec<BqValue> = srow.values.clone();
-                finalize_new_row(meta, columns, raw, ctx)?
+                finalize_new_row_with_exprs(meta, columns, raw, None, false, ctx)?
             };
             out_rows.push(new_row);
             *affected += 1;
@@ -264,7 +264,14 @@ fn update_row_with_assignments(
     let mut actx = AssignCtx::new(eval_row, ctx);
     for assign in assignments {
         let val = eval_expr(&assign.value, eval_row, ctx)?;
-        apply_assignment(meta, &mut updated, &assign.path, val, &mut actx)?;
+        apply_assignment(
+            meta,
+            &mut updated,
+            &assign.path,
+            val,
+            Some(&assign.value),
+            &mut actx,
+        )?;
     }
     Ok(updated)
 }
