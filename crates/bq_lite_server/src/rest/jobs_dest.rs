@@ -9,7 +9,7 @@ use serde_json::Value as JsonValue;
 
 use crate::state::{JobRecord, JobScriptMeta, JobStatus, ServerState};
 
-use super::tabledata::split_partition_decorator;
+use super::partition::split_partition_decorator;
 
 fn run_copy_on_snapshot(
     state: &ServerState,
@@ -409,8 +409,8 @@ pub(super) fn parse_table_ref(val: &JsonValue, default_proj: &str) -> BqResult<T
         .get("tableId")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| BqError::invalid_argument("Missing tableReference.tableId"))?;
-    let (tbl, part_ts) = split_partition_decorator(tbl_raw)?;
-    if part_ts.is_some() || tbl_raw.contains('$') {
+    let (tbl, decorator) = split_partition_decorator(tbl_raw)?;
+    if decorator.is_some() {
         return Err(BqError::unimplemented(
             "Partition decorators are not supported on job table references",
         ));
