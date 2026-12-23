@@ -3,6 +3,7 @@ mod discovery;
 mod gcs;
 mod job_json;
 mod jobs_copy;
+mod jobs_dest;
 mod jobs_queries;
 mod load_arrow;
 mod metadata;

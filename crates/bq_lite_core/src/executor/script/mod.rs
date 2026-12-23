@@ -125,7 +125,11 @@ pub(in crate::executor) fn execute_script_stmts_with_governance(
     state
         .sys_vars
         .insert("row_count".to_owned(), BqValue::Int64(0));
-    let _ = exec_block(stmts, catalog, storage, &mut state)?;
+    let res = exec_block(stmts, catalog, storage, &mut state);
+    if res.is_err() {
+        rollback_open_txn(&mut state, catalog, storage);
+    }
+    let _ = res?;
     Ok(state.last_result)
 }
 
@@ -147,8 +151,23 @@ pub(in crate::executor) fn execute_spanned_script_with_observer(
     state
         .sys_vars
         .insert("row_count".to_owned(), BqValue::Int64(0));
-    let _ = exec_block_spanned(stmts, catalog, storage, &mut state)?;
+    let res = exec_block_spanned(stmts, catalog, storage, &mut state);
+    if res.is_err() {
+        rollback_open_txn(&mut state, catalog, storage);
+    }
+    let _ = res?;
     Ok(state.last_result)
+}
+
+pub(super) fn rollback_open_txn(
+    state: &mut ScriptState<'_>,
+    catalog: &mut Catalog,
+    storage: &mut StorageEngine,
+) {
+    if let Some((cat, st)) = state.txn_snapshot.take() {
+        *catalog = cat;
+        *storage = st;
+    }
 }
 
 pub(super) fn exec_block_spanned(

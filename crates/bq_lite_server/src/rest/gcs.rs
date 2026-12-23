@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 
 use crate::state::{ExtractJobStats, JobRecord, JobStatus, ServerState};
 
-use super::jobs_copy::{parse_table_ref, write_rows_with_dispositions};
+use super::jobs_dest::{parse_table_ref, write_rows_with_dispositions};
 use super::load_arrow::decode_load_payload;
 
 const GCS_EMU_TIMEOUT: Duration = Duration::from_secs(30);

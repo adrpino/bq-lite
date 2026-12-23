@@ -269,16 +269,40 @@ async fn rest_failed_script_sync_and_routines() {
         .await
         .unwrap();
 
-    let _ = client
+    let job_resp: JsonValue = client
         .post(format!("{base}/bigquery/v2/projects/test-proj/jobs"))
         .json(&json!({
+            "jobReference": { "jobId": "non_atomic_script" },
             "configuration": {
                 "query": { "query": "CREATE TABLE jobs_ds.partial (x INT64); SELECT * FROM jobs_ds.nonexistent;" }
             }
         }))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
+    let job_id = job_resp["jobReference"]["jobId"].as_str().unwrap();
+    let _ = client
+        .get(format!(
+            "{base}/bigquery/v2/projects/test-proj/queries/{job_id}?timeoutMs=10000"
+        ))
+        .send()
+        .await
+        .unwrap();
+    let final_job: JsonValue = client
+        .get(format!(
+            "{base}/bigquery/v2/projects/test-proj/jobs/{job_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(final_job["status"]["errorResult"].is_object());
+    // BigQuery scripts without BEGIN TRANSACTION are not atomic: earlier statements stay applied.
     let get_partial = client
         .get(format!(
             "{base}/bigquery/v2/projects/test-proj/datasets/jobs_ds/tables/partial"
@@ -286,7 +310,7 @@ async fn rest_failed_script_sync_and_routines() {
         .send()
         .await
         .unwrap();
-    assert_eq!(get_partial.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get_partial.status(), StatusCode::OK);
     let list_partial: JsonValue = client
         .get(format!(
             "{base}/bigquery/v2/projects/test-proj/datasets/jobs_ds/tables"
@@ -297,7 +321,7 @@ async fn rest_failed_script_sync_and_routines() {
         .json()
         .await
         .unwrap();
-    assert_eq!(list_partial["tables"].as_array().unwrap().len(), 0);
+    assert_eq!(list_partial["tables"].as_array().unwrap().len(), 1);
 
     let r_post = client
         .post(format!(
