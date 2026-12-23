@@ -16,8 +16,9 @@ use super::datasets::PaginationParams;
 use super::gcs::{execute_extract_job, execute_uri_load_job};
 use super::job_json::job_json;
 use super::jobs_copy::{
-    dry_run_sql_async, execute_copy_job, execute_query_parallel, ParallelQueryReq, ScriptParentCtx,
+    dry_run_sql_async, execute_query_parallel, ParallelQueryReq, ScriptParentCtx,
 };
+use super::jobs_dest::execute_copy_job;
 use super::params::parse_query_params;
 
 #[derive(Debug, Deserialize)]
@@ -102,16 +103,17 @@ pub(super) async fn sync_query(
         progress,
         cancel: Some(cancel),
     };
-    let (qr, mutated) = match execute_query_parallel(&state, req).await {
-        Ok(pair) => pair,
+    let outcome = execute_query_parallel(&state, req).await;
+    if outcome.mutated {
+        state.persist_if_enabled();
+    }
+    let qr = match outcome.result {
+        Ok(qr) => qr,
         Err(err) => {
             state.finish_job(&job_id, None, Some((*err).clone()), 0);
             return bq_error_response(&err);
         }
     };
-    if mutated {
-        state.persist_if_enabled();
-    }
     let fmt_opts = sync_wire_format_options(&body, &pag);
     build_sync_query_response(&state, &project_id, &job_id, qr, max_results, fmt_opts)
 }
@@ -505,16 +507,17 @@ fn spawn_query_job_worker(
             progress,
             cancel: Some(cancel),
         };
-        let (result, error, mutated) = match execute_query_parallel(&bg_state, req).await {
-            Ok((qr, did_mutate)) => (Some(std::sync::Arc::new(qr)), None, did_mutate),
-            Err(err) => (None, Some(*err), false),
-        };
+        let outcome = execute_query_parallel(&bg_state, req).await;
         if bg_state.reset_epoch() != start_epoch {
             return;
         }
-        if mutated && error.is_none() {
+        if outcome.mutated {
             bg_state.persist_if_enabled();
         }
+        let (result, error) = match outcome.result {
+            Ok(qr) => (Some(std::sync::Arc::new(qr)), None),
+            Err(err) => (None, Some(*err)),
+        };
         bg_state.finish_job(&bg_job_id, result, error, 0);
     });
 }

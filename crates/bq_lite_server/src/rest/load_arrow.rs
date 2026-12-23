@@ -17,7 +17,7 @@ use crate::state::{JobRecord, JobStatus, ServerState};
 use crate::wire_json::{bq_error_response, decode_schema_fields};
 
 use super::job_json::job_json;
-use super::jobs_copy::write_rows_with_dispositions;
+use super::jobs_dest::write_rows_with_dispositions;
 use super::resumable::{process_resumable_put, ResumableOutcome};
 
 #[derive(Debug, Deserialize)]
