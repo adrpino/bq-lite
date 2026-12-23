@@ -410,7 +410,7 @@ pub(super) fn parse_table_ref(val: &JsonValue, default_proj: &str) -> BqResult<T
         .and_then(JsonValue::as_str)
         .ok_or_else(|| BqError::invalid_argument("Missing tableReference.tableId"))?;
     let (tbl, part_ts) = split_partition_decorator(tbl_raw)?;
-    if part_ts.is_some() {
+    if part_ts.is_some() || tbl_raw.contains('$') {
         return Err(BqError::unimplemented(
             "Partition decorators are not supported on job table references",
         ));

@@ -279,16 +279,44 @@ async fn duplicate_explicit_job_id_returns_409_conflict() -> Result<(), TestErr>
     Ok(())
 }
 
+async fn create_partitioned_events(client: &Client, u: &str) -> Result<(), TestErr> {
+    let r = client
+        .post(format!("{u}/datasets/ds/tables"))
+        .json(&json!({
+            "tableReference": { "tableId": "events" },
+            "timePartitioning": { "type": "DAY" },
+            "schema": { "fields": [{ "name": "id", "type": "INT64" }] }
+        }))
+        .send()
+        .await?;
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = post_query(
+        client,
+        u,
+        json!({ "useLegacySql": false, "query": "INSERT INTO ds.events VALUES (1);" }),
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn partition_decorators_reject_invalid_and_job_destinations() -> Result<(), TestErr> {
     let (u, client, srv) = spawn_http(ServerState::new("demo")).await?;
     setup_ds(&client, &u, "ds").await?;
-    let _ = post_query(
-        &client,
-        &u,
-        json!({ "useLegacySql": false, "query": "CREATE TABLE ds.events (id INT64); INSERT INTO ds.events VALUES (1);" }),
-    )
-    .await?;
+    create_partitioned_events(&client, &u).await?;
+
+    // Special BigQuery partition decorators $__NULL__ and $__UNPARTITIONED__ return 200.
+    for ok_dec in ["events$__NULL__", "events$__UNPARTITIONED__"] {
+        assert_eq!(
+            client
+                .get(format!("{u}/datasets/ds/tables/{ok_dec}/data"))
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK,
+            "expected 200 for {ok_dec}"
+        );
+    }
 
     // Invalid decorator must fail with 400 on tabledata.list and insertAll.
     for bad in ["events$20259999", "events$202501", "events$bogus"] {
@@ -314,21 +342,13 @@ async fn partition_decorators_reject_invalid_and_job_destinations() -> Result<()
     }
 
     // Valid decorator on job destinationTable must NOT silently wipe the entire table.
-    let job_resp = client
-        .post(format!("{u}/jobs"))
-        .json(&json!({
-            "configuration": {
-                "query": {
-                    "query": "SELECT 9 AS id",
-                    "useLegacySql": false,
-                    "destinationTable": { "projectId": "demo", "datasetId": "ds", "tableId": "events$20250101" },
-                    "writeDisposition": "WRITE_TRUNCATE"
-                }
-            }
-        }))
-        .send()
-        .await?;
-    let _ = job_resp.json::<JsonValue>().await?;
+    let _ = client.post(format!("{u}/jobs")).json(&json!({
+        "configuration": { "query": {
+            "query": "SELECT 9 AS id", "useLegacySql": false,
+            "destinationTable": { "projectId": "demo", "datasetId": "ds", "tableId": "events$20250101" },
+            "writeDisposition": "WRITE_TRUNCATE"
+        }}
+    })).send().await?.json::<JsonValue>().await?;
     let check = post_query(
         &client,
         &u,
@@ -340,22 +360,22 @@ async fn partition_decorators_reject_invalid_and_job_destinations() -> Result<()
         Some("1")
     );
 
-    // Same on copy job returns 501 directly.
-    let copy_dec = client
-        .post(format!("{u}/jobs"))
-        .json(&json!({
-            "configuration": {
-                "copy": {
+    // Copy job with decorator (date or special) returns 501 directly.
+    for dst in ["events$20250101", "events$__NULL__"] {
+        let st = post_job(
+            &client,
+            &u,
+            json!({
+                "configuration": { "copy": {
                     "sourceTable": { "projectId": "demo", "datasetId": "ds", "tableId": "events" },
-                    "destinationTable": { "projectId": "demo", "datasetId": "ds", "tableId": "events$20250101" },
+                    "destinationTable": { "projectId": "demo", "datasetId": "ds", "tableId": dst },
                     "writeDisposition": "WRITE_TRUNCATE"
-                }
-            }
-        }))
-        .send()
+                }}
+            }),
+        )
         .await?;
-    assert_eq!(copy_dec.status(), StatusCode::NOT_IMPLEMENTED);
-
+        assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "expected 501 for {dst}");
+    }
     srv.abort();
     Ok(())
 }

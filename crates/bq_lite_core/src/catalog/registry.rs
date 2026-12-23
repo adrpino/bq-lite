@@ -276,7 +276,20 @@ impl Catalog {
             }
             [ds, tbl] if ds.eq_ignore_ascii_case("_SESSION") => {
                 let temp_raw = TableRef::new(&self.default_project, "__temp", tbl);
-                Ok(self.canonical_table_ref(&temp_raw))
+                let temp_canon = self.canonical_table_ref(&temp_raw);
+                if self.get_table(&temp_canon).is_ok() {
+                    return Ok(temp_canon);
+                }
+                if self.get_dataset(&self.default_project, "__temp").is_err() {
+                    return Err(BqError::not_found(format!(
+                        "Not found: Dataset {}:{ds}",
+                        self.default_project
+                    )));
+                }
+                Err(BqError::not_found(format!(
+                    "Not found: Table {}:{ds}.{tbl}",
+                    self.default_project
+                )))
             }
             _ => self.resolve_table_name(name),
         }

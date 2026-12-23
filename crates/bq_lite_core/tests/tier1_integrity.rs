@@ -101,13 +101,21 @@ fn temp_table_precedence_in_dml_ddl_and_session_qualifier() -> BqResult<()> {
     )?;
     assert_eq!(qr2.rows, vec![vec![BqValue::Int64(100)]]);
 
-    // Explicit _SESSION.missing must error even when ds.tmp exists.
-    assert!(eng.exec_script("SELECT * FROM _SESSION.tmp").is_err());
+    // Explicit _SESSION.missing must return NotFound referencing _SESSION (never __temp).
+    let sess_err = eng
+        .exec_script("SELECT * FROM _SESSION.missing")
+        .unwrap_err();
+    assert_eq!(sess_err.kind, BqErrorKind::NotFound);
+    assert!(
+        sess_err.message.contains("_SESSION") && !sess_err.message.contains("__temp"),
+        "unexpected error message: {}",
+        sess_err.message
+    );
     Ok(())
 }
 
 #[test]
-fn temp_table_dml_works_without_default_dataset_and_create_temp_fn_drop() -> BqResult<()> {
+fn temp_table_dml_works_without_default_dataset_and_drop_temp_fn_errors() -> BqResult<()> {
     let mut eng = Engine::new();
     let qr = eng.exec_script(
         "CREATE TEMP TABLE scratch (id INT64);
@@ -118,17 +126,32 @@ fn temp_table_dml_works_without_default_dataset_and_create_temp_fn_drop() -> BqR
     )?;
     assert_eq!(qr.rows, vec![vec![BqValue::Int64(42)]]);
 
-    let _ = eng.exec_script(
-        "CREATE SCHEMA ds;
-         CREATE FUNCTION ds.f() AS (100);",
-    )?;
-    eng.catalog_mut().set_default_dataset(Some("ds".to_owned()));
-    let fn_res = eng.exec_script(
-        "CREATE TEMP FUNCTION f() AS (1);
-         DROP FUNCTION f;
-         SELECT f();",
-    )?;
-    assert_eq!(fn_res.rows, vec![vec![BqValue::Int64(100)]]);
+    // In BigQuery, DROP FUNCTION does not resolve temp functions.
+    let drop_err = eng
+        .exec_script("CREATE TEMP FUNCTION f() AS (1); DROP FUNCTION f;")
+        .unwrap_err();
+    assert_eq!(drop_err.kind, BqErrorKind::InvalidArgument);
+    assert!(
+        drop_err
+            .message
+            .contains("must be qualified with a dataset"),
+        "unexpected error message: {}",
+        drop_err.message
+    );
+
+    // _SESSION.missing error when __temp exists must still reference _SESSION, never __temp.
+    let sess_err = eng
+        .exec_script(
+            "CREATE TEMP TABLE scratch (id INT64);
+             SELECT * FROM _SESSION.missing;",
+        )
+        .unwrap_err();
+    assert_eq!(sess_err.kind, BqErrorKind::NotFound);
+    assert!(
+        sess_err.message.contains("_SESSION") && !sess_err.message.contains("__temp"),
+        "unexpected error message: {}",
+        sess_err.message
+    );
     Ok(())
 }
 

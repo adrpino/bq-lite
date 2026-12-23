@@ -15,6 +15,9 @@ pub(super) fn split_partition_decorator(table_id: &str) -> BqResult<(&str, Optio
     let Some((base, suffix)) = table_id.split_once('$') else {
         return Ok((table_id, None));
     };
+    if suffix == "__NULL__" || suffix == "__UNPARTITIONED__" {
+        return Ok((base, None));
+    }
     if suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(d) = NaiveDate::parse_from_str(suffix, "%Y%m%d") {
             if let Some(ndt) = d.and_hms_opt(0, 0, 0) {

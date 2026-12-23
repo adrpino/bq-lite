@@ -365,7 +365,13 @@ pub(super) fn exec_alter_table(
     catalog: &mut crate::catalog::Catalog,
     storage: &mut StorageEngine,
 ) -> BqResult<QueryResult> {
-    let tref = catalog.resolve_table_name_with_temp(&stmt.name)?;
+    let tref = match catalog.resolve_table_name_with_temp(&stmt.name) {
+        Ok(t) => t,
+        Err(err) if stmt.if_exists && err.kind == crate::error::BqErrorKind::NotFound => {
+            return Ok(QueryResult::empty());
+        }
+        Err(err) => return Err(err),
+    };
     let Ok(existing) = catalog.get_table(&tref) else {
         if stmt.if_exists {
             return Ok(QueryResult::empty());
