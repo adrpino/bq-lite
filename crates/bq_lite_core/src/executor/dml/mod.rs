@@ -1,4 +1,5 @@
 mod assign;
+mod coerce;
 mod cow;
 mod hash_match;
 mod merge;
@@ -23,6 +24,7 @@ use assign::{
     apply_assignment, build_returning_result, build_returning_result_with_actions,
     check_assert_rows_modified, eval_update_val, is_default_sentinel, schema_eval_row, AssignCtx,
 };
+use coerce::{coerce_dml_value, DmlCoerceCtx};
 use cow::CowSnapshotBuilder;
 use hash_match::{DmlJoinMatcher, MultiMatchKind};
 use merge::exec_merge;
@@ -61,28 +63,7 @@ fn exec_insert(
     }
     let outcome = {
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
-        let raw_rows: Vec<Vec<BqValue>> = match &stmt.source {
-            InsertSource::Values(rows_expr) => {
-                let empty = EvalRow::default();
-                let mut out = Vec::with_capacity(rows_expr.len());
-                for row_e in rows_expr {
-                    let row_values = row_e
-                        .iter()
-                        .enumerate()
-                        .map(|(col_pos, e)| {
-                            eval_insert_val(&meta, &stmt.columns, col_pos, e, &empty, &ctx)
-                        })
-                        .collect::<BqResult<Vec<_>>>()?;
-                    out.push(row_values);
-                }
-                out
-            }
-            InsertSource::Query(q) => execute_query(q, &ctx)?.rows,
-        };
-        let mut out = Vec::with_capacity(raw_rows.len());
-        for raw in raw_rows {
-            out.push(finalize_new_row(&meta, &stmt.columns, raw, &ctx)?);
-        }
+        let out = eval_insert_source_rows(stmt, &meta, &ctx)?;
         let existing = if meta.primary_key.is_empty() {
             Vec::new()
         } else {
@@ -143,7 +124,7 @@ fn try_exec_streaming_insert(
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
         let mut writer = storage.begin_chunk_writer(chrono::Utc::now());
         let ok = try_stream_query_rows(q, &ctx, |raw| {
-            let row = finalize_new_row(meta, &stmt.columns, raw, &ctx)?;
+            let row = finalize_new_row_with_exprs(meta, &stmt.columns, raw, None, true, &ctx)?;
             writer.push_row(row)
         });
         match ok {
@@ -204,10 +185,85 @@ fn eval_insert_val(
         .map_or(Ok(BqValue::Null), |def| eval_expr(def, empty, ctx))
 }
 
-pub(super) fn finalize_new_row(
+fn eval_insert_source_rows(
+    stmt: &InsertStmt,
+    meta: &TableMeta,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Vec<Vec<BqValue>>> {
+    match &stmt.source {
+        InsertSource::Values(rows_expr) => {
+            let empty = EvalRow::default();
+            let mut out = Vec::with_capacity(rows_expr.len());
+            for row_e in rows_expr {
+                let row_values = row_e
+                    .iter()
+                    .enumerate()
+                    .map(|(col_pos, e)| {
+                        eval_insert_val(meta, &stmt.columns, col_pos, e, &empty, ctx)
+                    })
+                    .collect::<BqResult<Vec<_>>>()?;
+                out.push(finalize_new_row_with_exprs(
+                    meta,
+                    &stmt.columns,
+                    row_values,
+                    Some(row_e),
+                    false,
+                    ctx,
+                )?);
+            }
+            Ok(out)
+        }
+        InsertSource::Query(q) => {
+            let raw_rows = execute_query(q, ctx)?.rows;
+            let mut out = Vec::with_capacity(raw_rows.len());
+            for raw in raw_rows {
+                out.push(finalize_new_row_with_exprs(
+                    meta,
+                    &stmt.columns,
+                    raw,
+                    None,
+                    true,
+                    ctx,
+                )?);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn coerce_insert_slot(
+    col: &crate::catalog::ColumnSchema,
+    val: BqValue,
+    exprs: Option<&[crate::ast::Expr]>,
+    pos: usize,
+    is_select: bool,
+) -> BqResult<BqValue> {
+    let expr = exprs.and_then(|es| es.get(pos)).and_then(|e| {
+        if is_default_sentinel(e) {
+            col.default_expr.as_ref()
+        } else {
+            Some(e)
+        }
+    });
+    let cctx = if is_select {
+        DmlCoerceCtx::InsertSelect {
+            col_pos: pos + 1,
+            col_name: &col.name,
+        }
+    } else {
+        DmlCoerceCtx::InsertValue {
+            col_name: &col.name,
+        }
+    };
+    coerce_dml_value(val, &col.ty, expr, cctx)
+}
+
+pub(super) fn finalize_new_row_with_exprs(
     meta: &TableMeta,
     target_cols: &[Ident],
     values: Vec<BqValue>,
+    exprs: Option<&[crate::ast::Expr]>,
+    is_select: bool,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<BqValue>> {
     let mut row = vec![BqValue::Null; meta.columns.len()];
@@ -220,7 +276,7 @@ pub(super) fn finalize_new_row(
             )));
         }
         for (idx, (col, val)) in meta.columns.iter().zip(values).enumerate() {
-            let coerced = coerce_value(val, &col.ty)?;
+            let coerced = coerce_insert_slot(col, val, exprs, idx, is_select)?;
             if !col.nullable && coerced.is_null() {
                 return Err(BqError::invalid_argument(format!(
                     "Column '{}' cannot be NULL",
@@ -238,7 +294,7 @@ pub(super) fn finalize_new_row(
         return Err(BqError::query("INSERT column/value count mismatch"));
     }
     let mut provided = vec![false; meta.columns.len()];
-    for (ident, val) in target_cols.iter().zip(values) {
+    for (pos, (ident, val)) in target_cols.iter().zip(values).enumerate() {
         let idx = meta
             .column_index(&ident.value)
             .ok_or_else(|| BqError::not_found(format!("Column '{}' not found", ident.value)))?;
@@ -246,7 +302,7 @@ pub(super) fn finalize_new_row(
             .columns
             .get(idx)
             .ok_or_else(|| BqError::internal("column idx"))?;
-        let coerced = coerce_value(val, &col.ty)?;
+        let coerced = coerce_insert_slot(col, val, exprs, pos, is_select)?;
         if let Some(slot) = row.get_mut(idx) {
             *slot = coerced;
         }
@@ -317,7 +373,14 @@ fn process_update_chunk(
                     &eval_row,
                     state.ctx,
                 )?;
-                apply_assignment(state.meta, &mut updated, &assign.path, val, &mut actx)?;
+                apply_assignment(
+                    state.meta,
+                    &mut updated,
+                    &assign.path,
+                    val,
+                    Some(&assign.value),
+                    &mut actx,
+                )?;
             }
             if state.stmt.returning.is_some() {
                 let mut ret_row = EvalRow::from_schema(

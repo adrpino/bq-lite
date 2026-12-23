@@ -1,3 +1,4 @@
+use super::coerce::{coerce_dml_value, DmlCoerceCtx};
 use crate::ast::{ArrayAccessKind, DmlReturning, Expr, Select, UpdatePathStep};
 use crate::catalog::TableMeta;
 use crate::error::{BqError, BqResult};
@@ -5,7 +6,6 @@ use crate::executor::context::{EvalRow, ExecContext, RowBinding};
 use crate::executor::evaluator::eval_expr;
 use crate::executor::query::{infer_select_columns_public, project_eval_rows_public};
 use crate::executor::result::{QueryColumn, QueryResult};
-use crate::types::coercion::coerce_value;
 use crate::types::{BqType, BqValue};
 
 pub(super) fn is_default_sentinel(expr: &Expr) -> bool {
@@ -55,6 +55,7 @@ pub(super) fn apply_assignment(
     row: &mut [BqValue],
     path: &[UpdatePathStep],
     val: BqValue,
+    value_expr: Option<&Expr>,
     actx: &mut AssignCtx<'_>,
 ) -> BqResult<()> {
     let (idx, sub_steps) = resolve_assignment_root(meta, path)?;
@@ -62,8 +63,22 @@ pub(super) fn apply_assignment(
         .columns
         .get(idx)
         .ok_or_else(|| BqError::internal("column idx"))?;
+    let eff_expr = value_expr.and_then(|e| {
+        if is_default_sentinel(e) {
+            col_schema.default_expr.as_ref()
+        } else {
+            Some(e)
+        }
+    });
     if sub_steps.is_empty() {
-        let coerced = coerce_value(val, &col_schema.ty)?;
+        let coerced = coerce_dml_value(
+            val,
+            &col_schema.ty,
+            eff_expr,
+            DmlCoerceCtx::UpdateAssign {
+                col_name: &col_schema.name,
+            },
+        )?;
         if !col_schema.nullable && coerced.is_null() {
             return Err(BqError::invalid_argument(format!(
                 "Column '{}' cannot be NULL",
@@ -77,7 +92,15 @@ pub(super) fn apply_assignment(
     }
     if let Some(slot) = row.get_mut(idx) {
         let prefix = col_schema.name.to_ascii_lowercase();
-        update_nested_path(slot, &col_schema.ty, &prefix, sub_steps, val, actx)?;
+        update_nested_path(
+            slot,
+            &col_schema.ty,
+            &prefix,
+            sub_steps,
+            val,
+            eff_expr,
+            actx,
+        )?;
     }
     Ok(())
 }
@@ -105,16 +128,26 @@ fn resolve_assignment_root<'a>(
     )))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Recursive DML path update threads target value/type, prefix, remaining steps, new value, source expr, and context"
+)]
 fn update_nested_path(
     target: &mut BqValue,
     target_ty: &BqType,
     prefix: &str,
     steps: &[UpdatePathStep],
     val: BqValue,
+    value_expr: Option<&Expr>,
     actx: &mut AssignCtx<'_>,
 ) -> BqResult<()> {
     let [head, tail @ ..] = steps else {
-        *target = coerce_value(val, target_ty)?;
+        *target = coerce_dml_value(
+            val,
+            target_ty,
+            value_expr,
+            DmlCoerceCtx::UpdateAssign { col_name: prefix },
+        )?;
         return Ok(());
     };
     match head {
@@ -163,17 +196,32 @@ fn update_nested_path(
                     BqError::not_found(format!("STRUCT field '{}' not found", ident.value))
                 })?;
             let next_prefix = format!("{prefix}.{}", ident.value.to_ascii_lowercase());
-            update_nested_path(&mut field.value, &field_ty, &next_prefix, tail, val, actx)
+            update_nested_path(
+                &mut field.value,
+                &field_ty,
+                &next_prefix,
+                tail,
+                val,
+                value_expr,
+                actx,
+            )
         }
-        UpdatePathStep::Index { kind, index } => {
-            update_array_element(target, target_ty, prefix, (*kind, index), tail, val, actx)
-        }
+        UpdatePathStep::Index { kind, index } => update_array_element(
+            target,
+            target_ty,
+            prefix,
+            (*kind, index),
+            tail,
+            val,
+            value_expr,
+            actx,
+        ),
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Recursive DML array-element mutation needs target value/type, prefix, index spec, remaining path, new value, and assignment context"
+    reason = "Recursive DML array-element mutation needs target value/type, prefix, index spec, remaining path, new value, source expr, and assignment context"
 )]
 fn update_array_element(
     target: &mut BqValue,
@@ -182,6 +230,7 @@ fn update_array_element(
     (kind, index_expr): (ArrayAccessKind, &Expr),
     tail: &[UpdatePathStep],
     val: BqValue,
+    value_expr: Option<&Expr>,
     actx: &mut AssignCtx<'_>,
 ) -> BqResult<()> {
     let BqValue::Array(items) = target else {
@@ -238,7 +287,7 @@ fn update_array_element(
         | BqType::Struct(_) => BqType::UntypedNull,
     };
     let next_prefix = format!("{prefix}[{pos}]");
-    update_nested_path(elem, &elem_ty, &next_prefix, tail, val, actx)
+    update_nested_path(elem, &elem_ty, &next_prefix, tail, val, value_expr, actx)
 }
 
 pub(super) fn check_assert_rows_modified(
