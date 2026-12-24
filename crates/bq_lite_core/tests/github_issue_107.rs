@@ -119,7 +119,7 @@ fn issue_107_boundaries_nulls_and_safe_prefix() -> Result<(), Box<dyn std::error
 
     // Non-finite floats with huge valid precision do not panic.
     let res = engine.query("SELECT FORMAT('%.1000000000f', CAST('NaN' AS FLOAT64))")?;
-    assert_eq!(res.rows, vec![vec![BqValue::String("NaN".to_owned())]]);
+    assert_eq!(res.rows, vec![vec![BqValue::String("nan".to_owned())]]);
 
     // NULL inputs propagate NULL cleanly.
     let res = engine.query("SELECT FORMAT('%*d', NULL, 1), FORMAT('%*d', 1048577, NULL)")?;

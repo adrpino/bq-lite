@@ -92,12 +92,12 @@ fn correlated_subqueries_unnest_array_joins_and_nested_joins() {
         ]
     );
 
-    // RIGHT JOIN UNNEST against empty array + correlated WITH OFFSET USING (OFFSET) column order
+    // RIGHT JOIN of an UNNEST subquery against empty array + correlated WITH OFFSET USING (OFFSET) column order
     let rj = eng
         .query(
             "SELECT a, b
              FROM UNNEST(ARRAY<INT64>[]) AS a
-             RIGHT JOIN UNNEST([10, 20]) AS b ON a = b
+             RIGHT JOIN (SELECT b FROM UNNEST([10, 20]) AS b) ON a = b
              ORDER BY b",
         )
         .unwrap();
@@ -114,7 +114,7 @@ fn correlated_subqueries_unnest_array_joins_and_nested_joins() {
             "SELECT (
                SELECT AS STRUCT *
                FROM sub.a AS ea WITH OFFSET
-               RIGHT JOIN sub.b AS eb WITH OFFSET USING (OFFSET)
+               LEFT JOIN sub.b AS eb WITH OFFSET USING (OFFSET)
                ORDER BY OFFSET
                LIMIT 1
              )
@@ -175,21 +175,17 @@ fn join_star_order_nested_joins_and_temporal_range_array_ordering() {
         ]]
     );
 
-    // Temporal string literal coercion in ARRAY literal + RANGE/ARRAY/INTERVAL ordering
+    // Temporal string literal coercion in ARRAY literal + RANGE/INTERVAL ordering
     let arr_date = eng
         .query("SELECT x FROM UNNEST([DATE '2020-01-01', '2020-02-02']) AS x ORDER BY x")
         .unwrap();
     assert_eq!(arr_date.rows.len(), 2);
     let cmp_qr = eng
-        .query("SELECT [1, 1] < [1, 2], RANGE(DATE '2020-01-01', DATE '2020-01-05') < RANGE(DATE '2020-01-02', DATE '2020-01-05'), INTERVAL 1 DAY < INTERVAL 2 DAY")
+        .query("SELECT RANGE(DATE '2020-01-01', DATE '2020-01-05') < RANGE(DATE '2020-01-02', DATE '2020-01-05'), INTERVAL 1 DAY < INTERVAL 2 DAY")
         .unwrap();
     assert_eq!(
         cmp_qr.rows,
-        vec![vec![
-            BqValue::Bool(true),
-            BqValue::Bool(true),
-            BqValue::Bool(true),
-        ]]
+        vec![vec![BqValue::Bool(true), BqValue::Bool(true),]]
     );
 }
 

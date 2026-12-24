@@ -9,17 +9,14 @@ use crate::state::ServerState;
 use crate::wire_json::{bq_error_response, decode_insert_all_value, WireFormatOptions, WireRows};
 
 use super::datasets::PaginationParams;
-use super::partition::{read_partition_page, split_partition_decorator, PartitionDecorator};
+use super::partition::{split_partition_decorator, PartitionDecorator, PartitionPage};
 
 pub(super) async fn list_tabledata(
     State(state): State<ServerState>,
     Path((project_id, dataset_id, table_id)): Path<(String, String, String)>,
     Query(pag): Query<PaginationParams>,
 ) -> Response {
-    let (base_table, decorator) = match split_partition_decorator(&table_id) {
-        Ok(pair) => pair,
-        Err(err) => return bq_error_response(&err),
-    };
+    let (base_table, decorator) = split_partition_decorator(&table_id);
     if let Some(anon_res) =
         super::tables::resolve_anon_job_result(&state, &project_id, &dataset_id, base_table)
     {
@@ -54,7 +51,15 @@ pub(super) async fn list_tabledata(
                     .storage()
                     .read_row_range(&canonical, requested_start, max_res))
             },
-            |dec| read_partition_page(&eng, &canonical, meta, dec, requested_start, max_res),
+            |decorator| {
+                PartitionPage {
+                    eng: &eng,
+                    tref: &canonical,
+                    start: requested_start,
+                    limit: max_res,
+                }
+                .read(meta, decorator)
+            },
         );
         drop(eng);
         match page {
@@ -138,8 +143,9 @@ pub(super) async fn insert_all(
         .and_then(JsonValue::as_array)
         .map_or(&[][..], Vec::as_slice);
 
-    let (base_table, decorator) = match split_partition_decorator(&table_id) {
-        Ok(pair) => pair,
+    let (base_table, decorator) = split_partition_decorator(&table_id);
+    let ingestion_time = match decorator.map_or(Ok(None), PartitionDecorator::ingestion_time) {
+        Ok(time) => time,
         Err(err) => return bq_error_response(&err),
     };
     let tref = TableRef::new(&project_id, &dataset_id, base_table);
@@ -171,7 +177,7 @@ pub(super) async fn insert_all(
             .into_response();
         }
         if !collected.prepared.is_empty() {
-            let res = match decorator.and_then(PartitionDecorator::ingestion_time) {
+            let res = match ingestion_time {
                 Some(ts) => eng.insert_rows_at(&canonical, collected.prepared, ts),
                 None => eng.insert_rows(&canonical, collected.prepared),
             };

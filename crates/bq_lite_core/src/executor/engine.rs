@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::ast::{
-    Expr, Ident, InTarget, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
-    TableWithJoins,
+    Expr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, SpannedStatement, Statement,
+    StatementSpan, TableFactor, TableWithJoins,
 };
 use crate::catalog::{Catalog, DatasetMeta, ForkMergeStatus, JobInfoProvider, TableMeta, TableRef};
 use crate::error::{BqError, BqResult};
@@ -14,8 +14,10 @@ use crate::types::BqValue;
 use super::context::{ExecContext, GovernanceConfig, ScriptBindings};
 use super::ddl::execute_ddl_with_bindings;
 use super::dml::execute_dml_with_bindings;
+use super::output::finish_query_result;
 use super::query::execute_query;
 use super::result::QueryResult;
+use super::row_restriction::validate_row_restriction_expr;
 use super::script::{
     execute_script_stmts, execute_spanned_script_with_observer, ScriptStatementObserver,
 };
@@ -349,7 +351,7 @@ impl Engine {
         ctx.params = params.clone();
         ctx.positional_params = positional.to_vec();
         ctx.governance = self.governance.clone();
-        execute_query(&q, &ctx)
+        execute_query(&q, &ctx).and_then(finish_query_result)
     }
 
     /// Executes a single `GoogleSQL` statement.
@@ -405,7 +407,7 @@ impl Engine {
         if let Statement::Query(q) = stmt {
             let mut ctx = ExecContext::new(&self.catalog, &self.storage);
             ctx.governance = self.governance.clone();
-            return execute_query(&q, &ctx);
+            return execute_query(&q, &ctx).and_then(finish_query_result);
         }
         let bindings = ScriptBindings {
             allow_local_file_uris: self.governance.allow_local_file_uris,
@@ -444,7 +446,16 @@ impl Engine {
                 return Ok(QueryResult::empty());
             }
         }
-        execute_script_stmts(&[stmt], &mut self.catalog, &mut self.storage)
+        let spanned = SpannedStatement {
+            stmt,
+            span: StatementSpan {
+                start_line: 1,
+                start_column: 1,
+                text: sql.trim().to_owned(),
+                ..StatementSpan::default()
+            },
+        };
+        execute_script_stmts(&[spanned], &mut self.catalog, &mut self.storage)
     }
 
     /// Drops all temporary tables and routines stored in the ephemeral `__temp` dataset.
@@ -554,147 +565,4 @@ fn build_projected_filtered_query(
         offset: None,
         pipe_ops: Vec::new(),
     })
-}
-
-fn validate_in_target(target: &InTarget) -> BqResult<()> {
-    match target {
-        InTarget::List(items) => {
-            for item in items {
-                validate_row_restriction_expr(item)?;
-            }
-            Ok(())
-        }
-        InTarget::Unnest(e) => validate_row_restriction_expr(e),
-        InTarget::Subquery(_) => Err(BqError::invalid_argument(
-            "Subqueries are not allowed in row_restriction",
-        )),
-    }
-}
-
-fn validate_opt_expr(expr: Option<&Expr>) -> BqResult<()> {
-    expr.map_or(Ok(()), validate_row_restriction_expr)
-}
-
-fn validate_row_restriction_expr(expr: &Expr) -> BqResult<()> {
-    match expr {
-        Expr::Subquery(_) | Expr::Exists(_) | Expr::ArraySubquery(_) => Err(
-            BqError::invalid_argument("Subqueries are not allowed in row_restriction"),
-        ),
-        Expr::Literal(_)
-        | Expr::Ident(_)
-        | Expr::CompoundIdent(_)
-        | Expr::Parameter(_)
-        | Expr::PositionalParam(_)
-        | Expr::SystemVar(_)
-        | Expr::Star
-        | Expr::QualifiedStar(_) => Ok(()),
-        Expr::ExprStar(e)
-        | Expr::Unary { expr: e, .. }
-        | Expr::Is { expr: e, .. }
-        | Expr::FieldAccess { expr: e, .. }
-        | Expr::Interval { value: e, .. }
-        | Expr::Lambda { body: e, .. }
-        | Expr::Grouped(e) => validate_row_restriction_expr(e),
-        Expr::Binary { left, right, .. }
-        | Expr::Like {
-            expr: left,
-            pattern: right,
-            ..
-        }
-        | Expr::Subscript {
-            expr: left,
-            index: right,
-            ..
-        }
-        | Expr::RangeLiteral {
-            start: left,
-            end: right,
-            ..
-        } => {
-            validate_row_restriction_expr(left)?;
-            validate_row_restriction_expr(right)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            validate_row_restriction_expr(expr)?;
-            validate_row_restriction_expr(low)?;
-            validate_row_restriction_expr(high)
-        }
-        Expr::In { expr, target, .. } | Expr::LikeQuantified { expr, target, .. } => {
-            validate_row_restriction_expr(expr)?;
-            validate_in_target(target)
-        }
-        Expr::Cast {
-            expr,
-            format,
-            time_zone,
-            ..
-        } => validate_expr_triple(expr, format.as_deref(), time_zone.as_deref()),
-        Expr::Extract {
-            expr, time_zone, ..
-        } => validate_expr_triple(expr, time_zone.as_deref(), None),
-        Expr::Case {
-            operand,
-            whens,
-            else_result,
-        } => validate_case_restriction(operand.as_deref(), whens, else_result.as_deref()),
-        Expr::Function(fc) => validate_fn_restriction(fc),
-        Expr::ArrayLiteral { elements, .. } => {
-            elements.iter().try_for_each(validate_row_restriction_expr)
-        }
-        Expr::StructLiteral { fields, .. } => fields
-            .iter()
-            .try_for_each(|f| validate_row_restriction_expr(&f.expr)),
-        Expr::WithExpr { bindings, body } => validate_with_restriction(bindings, body),
-    }
-}
-
-fn validate_fn_restriction(fc: &crate::ast::FunctionCall) -> BqResult<()> {
-    if fc.over.is_some() {
-        return Err(BqError::invalid_argument(
-            "Window functions are not allowed in row_restriction",
-        ));
-    }
-    fc.args
-        .iter()
-        .try_for_each(|a| validate_row_restriction_expr(&a.expr))?;
-    fc.order_by
-        .iter()
-        .try_for_each(|ob| validate_row_restriction_expr(&ob.expr))?;
-    if let Some((_, ref having_expr)) = fc.having {
-        validate_row_restriction_expr(having_expr)?;
-    }
-    validate_opt_expr(fc.limit.as_deref())
-}
-
-fn validate_expr_triple(a: &Expr, b: Option<&Expr>, c: Option<&Expr>) -> BqResult<()> {
-    validate_row_restriction_expr(a)?;
-    validate_opt_expr(b)?;
-    validate_opt_expr(c)
-}
-
-fn validate_with_restriction(bindings: &[(Ident, Expr)], body: &Expr) -> BqResult<()> {
-    bindings
-        .iter()
-        .try_for_each(|(_, e)| validate_row_restriction_expr(e))?;
-    validate_row_restriction_expr(body)
-}
-
-fn validate_case_restriction(
-    operand: Option<&Expr>,
-    whens: &[crate::ast::WhenBranch],
-    else_result: Option<&Expr>,
-) -> BqResult<()> {
-    if let Some(op) = operand {
-        validate_row_restriction_expr(op)?;
-    }
-    for w in whens {
-        validate_row_restriction_expr(&w.condition)?;
-        validate_row_restriction_expr(&w.result)?;
-    }
-    if let Some(el) = else_result {
-        validate_row_restriction_expr(el)?;
-    }
-    Ok(())
 }

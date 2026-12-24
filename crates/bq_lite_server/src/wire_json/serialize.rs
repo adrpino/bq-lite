@@ -6,6 +6,7 @@ use bq_lite_core::{BqType, BqValue, QueryColumn};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 
+use super::text::{datetime_text, float64_text, time_text};
 use super::WireFormatOptions;
 
 /// Zero-DOM `serde::Serialize` wrapper emitting `BigQuery` REST v2 `[{"f": [{"v": ...}]}]`.
@@ -122,14 +123,14 @@ impl Serialize for WireVal<'_> {
             }
             BqValue::Bool(b) => serializer.serialize_str(if *b { "true" } else { "false" }),
             BqValue::Int64(n) => serializer.collect_str(n),
-            BqValue::Float64(f) => serialize_float64(*f, serializer),
+            BqValue::Float64(f) => serializer.serialize_str(&float64_text(*f)),
             BqValue::Numeric(n) => serializer.collect_str(n),
             BqValue::BigNumeric(bn) => serializer.collect_str(bn),
             BqValue::String(s) | BqValue::Geography(s) => serializer.serialize_str(s),
             BqValue::Bytes(b) => serializer.serialize_str(&BASE64.encode(b)),
             BqValue::Date(d) => serializer.collect_str(&d.format("%Y-%m-%d")),
-            BqValue::Datetime(dt) => serializer.collect_str(&dt.format("%Y-%m-%dT%H:%M:%S%.6f")),
-            BqValue::Time(t) => serializer.collect_str(&t.format("%H:%M:%S%.6f")),
+            BqValue::Datetime(dt) => serializer.serialize_str(&datetime_text(dt)),
+            BqValue::Time(t) => serializer.serialize_str(&time_text(*t)),
             BqValue::Timestamp(ts) => {
                 serialize_timestamp(ts.timestamp_micros(), self.opts, serializer)
             }
@@ -193,20 +194,6 @@ impl Serialize for WireStructCells<'_> {
             })?;
         }
         seq.end()
-    }
-}
-
-fn serialize_float64<S: Serializer>(f: f64, serializer: S) -> Result<S::Ok, S::Error> {
-    if f.is_nan() {
-        serializer.serialize_str("NaN")
-    } else if f.is_infinite() {
-        serializer.serialize_str(if f.is_sign_positive() {
-            "Infinity"
-        } else {
-            "-Infinity"
-        })
-    } else {
-        serializer.collect_str(&f)
     }
 }
 

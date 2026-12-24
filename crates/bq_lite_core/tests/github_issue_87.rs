@@ -1,70 +1,30 @@
-use bq_lite_core::{BqErrorKind, BqValue, Engine};
-
-fn assert_invalid_format_error(eng: &Engine, sql: &str) {
-    let res = eng.query(sql);
-    assert!(res.is_err(), "expected error for SQL: {sql}");
-    if let Err(err) = res {
-        assert_eq!(
-            err.kind,
-            BqErrorKind::Semantic,
-            "expected Semantic error for SQL: {sql}, got: {err}"
-        );
-    }
-}
+use bq_lite_core::{BqValue, Engine};
 
 #[test]
-fn issue_87_invalid_format_specifier_returns_error_without_panicking() {
+fn issue_87_unknown_format_elements_are_copied_without_panicking() {
     let eng = Engine::new();
-
-    for fmt in ["%Q", "%", "%@"] {
-        assert_invalid_format_error(
-            &eng,
-            &format!("SELECT FORMAT_DATE('{fmt}', DATE '2024-01-01')"),
-        );
-        assert_invalid_format_error(
-            &eng,
-            &format!("SELECT FORMAT_DATE('{fmt}', DATETIME '2024-01-01 12:30:00')"),
-        );
-        assert_invalid_format_error(
-            &eng,
-            &format!("SELECT FORMAT_DATETIME('{fmt}', DATETIME '2024-01-01 12:30:00')"),
-        );
-        assert_invalid_format_error(
-            &eng,
-            &format!("SELECT FORMAT_DATETIME('{fmt}', TIMESTAMP '2024-01-01 12:30:00+00')"),
-        );
-        assert_invalid_format_error(
-            &eng,
-            &format!("SELECT FORMAT_TIME('{fmt}', TIME '12:30:00')"),
-        );
-        assert_invalid_format_error(
-            &eng,
-            &format!("SELECT FORMAT_TIMESTAMP('{fmt}', TIMESTAMP '2024-01-01 00:00:00+00')"),
-        );
-        assert_invalid_format_error(
-            &eng,
-            &format!(
-                "SELECT FORMAT_TIMESTAMP('{fmt}', TIMESTAMP '2024-01-01 00:00:00+00', 'America/New_York')"
-            ),
-        );
-        assert_invalid_format_error(
-            &eng,
-            &format!(
-                "SELECT FORMAT_TIMESTAMP('{fmt}', TIMESTAMP '2024-01-01 00:00:00+00', '+02:00')"
-            ),
-        );
+    for (sql, want) in [
+        ("FORMAT_DATE('%Q', DATE '2024-01-01')", "1"),
+        ("FORMAT_DATE('%', DATE '2024-01-01')", "%"),
+        ("FORMAT_DATE('%@', DATE '2024-01-01')", "%@"),
+        ("FORMAT_DATETIME('%Q', DATETIME '2024-01-01 12:30:00')", "1"),
+        ("FORMAT_TIME('%Q', TIME '12:30:00')", "%Q"),
+        (
+            "FORMAT_TIMESTAMP('%Q', TIMESTAMP '2024-05-01 00:00:00+00')",
+            "2",
+        ),
+    ] {
+        let qr = eng.query(&format!("SELECT {sql}, SAFE.{sql}")).unwrap();
+        let text = BqValue::String(want.to_owned());
+        assert_eq!(qr.rows, vec![vec![text.clone(), text]], "failed SQL: {sql}");
     }
 }
 
 #[test]
-fn issue_87_safe_prefix_and_valid_or_null_formats() {
+fn issue_87_valid_and_null_formats() {
     let eng = Engine::new();
 
     for sql in [
-        "SELECT SAFE.FORMAT_DATE('%Q', DATE '2024-01-01')",
-        "SELECT SAFE.FORMAT_DATETIME('%Q', DATETIME '2024-01-01 12:30:00')",
-        "SELECT SAFE.FORMAT_TIME('%Q', TIME '12:30:00')",
-        "SELECT SAFE.FORMAT_TIMESTAMP('%Q', TIMESTAMP '2024-01-01 00:00:00+00')",
         "SELECT FORMAT_DATE(NULL, DATE '2024-01-01')",
         "SELECT FORMAT_DATE('%Q', CAST(NULL AS DATE))",
     ] {

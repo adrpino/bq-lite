@@ -132,7 +132,7 @@ pub(super) fn eval_timestamp_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<
     Ok(BqValue::Timestamp(ts + delta))
 }
 
-fn parse_week_start_weekday(part_upper: &str) -> Option<Weekday> {
+pub(in crate::executor) fn parse_week_start_weekday(part_upper: &str) -> Option<Weekday> {
     if part_upper == "WEEK" {
         return Some(Weekday::Sun);
     }

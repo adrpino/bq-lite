@@ -1,5 +1,6 @@
 mod decode;
 mod serialize;
+mod text;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -9,6 +10,7 @@ use base64::Engine as _;
 use bq_lite_core::catalog::ColumnSchema;
 use bq_lite_core::{BqError, BqType, BqValue, QueryColumn, RangeElementType};
 use serde_json::{json, Map, Value as JsonValue};
+use text::{datetime_text, float64_text, time_text};
 
 pub use decode::{
     decode_insert_all_value, decode_range_str, decode_schema_fields, decode_wire_fv_value,
@@ -151,14 +153,14 @@ pub fn encode_wire_value_with_options(
         }
         BqValue::Bool(b) => json!(if *b { "true" } else { "false" }),
         BqValue::Int64(n) => json!(n.to_string()),
-        BqValue::Float64(f) => encode_float64(*f),
+        BqValue::Float64(f) => json!(float64_text(*f)),
         BqValue::Numeric(n) => json!(n.to_string()),
         BqValue::BigNumeric(bn) => json!(bn.to_string()),
         BqValue::String(s) | BqValue::Geography(s) => json!(s),
         BqValue::Bytes(b) => json!(BASE64.encode(b)),
         BqValue::Date(d) => json!(d.format("%Y-%m-%d").to_string()),
-        BqValue::Datetime(dt) => json!(dt.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()),
-        BqValue::Time(t) => json!(t.format("%H:%M:%S%.6f").to_string()),
+        BqValue::Datetime(dt) => json!(datetime_text(dt)),
+        BqValue::Time(t) => json!(time_text(*t)),
         BqValue::Timestamp(ts) => encode_timestamp_wire(ts.timestamp_micros(), opts),
         BqValue::Interval(iv) => json!(iv.to_string()),
         BqValue::Json(j) => json!(j.to_string()),
@@ -193,20 +195,6 @@ pub fn encode_wire_value_with_options(
                 .collect();
             json!({ "f": cells })
         }
-    }
-}
-
-fn encode_float64(f: f64) -> JsonValue {
-    if f.is_nan() {
-        json!("NaN")
-    } else if f.is_infinite() {
-        json!(if f.is_sign_positive() {
-            "Infinity"
-        } else {
-            "-Infinity"
-        })
-    } else {
-        json!(f.to_string())
     }
 }
 

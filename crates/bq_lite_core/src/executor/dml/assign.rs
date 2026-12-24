@@ -4,6 +4,7 @@ use crate::catalog::TableMeta;
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowBinding};
 use crate::executor::evaluator::eval_expr;
+use crate::executor::output::fit_column;
 use crate::executor::query::{infer_select_columns_public, project_eval_rows_public};
 use crate::executor::result::{QueryColumn, QueryResult};
 use crate::types::{BqType, BqValue};
@@ -86,7 +87,7 @@ pub(super) fn apply_assignment(
             )));
         }
         if let Some(slot) = row.get_mut(idx) {
-            *slot = coerced;
+            *slot = fit_column(col_schema, coerced, false)?;
         }
         return Ok(());
     }
@@ -101,6 +102,7 @@ pub(super) fn apply_assignment(
             eff_expr,
             actx,
         )?;
+        *slot = fit_column(col_schema, std::mem::replace(slot, BqValue::Null), false)?;
     }
     Ok(())
 }

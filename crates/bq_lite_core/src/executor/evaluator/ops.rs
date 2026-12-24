@@ -5,6 +5,8 @@ use crate::error::{BqError, BqResult};
 use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::BqValue;
 
+use super::bitwise::eval_bitwise;
+
 pub(in crate::executor) fn eval_unary(op: UnaryOp, val: BqValue) -> BqResult<BqValue> {
     if val.is_null() {
         return Ok(BqValue::Null);
@@ -27,6 +29,9 @@ pub(in crate::executor) fn eval_unary(op: UnaryOp, val: BqValue) -> BqResult<BqV
             bn.checked_neg().map(|v| BqValue::BigNumeric(Box::new(v)))
         }
         (UnaryOp::BitNot, BqValue::Int64(n)) => Ok(BqValue::Int64(!n)),
+        (UnaryOp::BitNot, BqValue::Bytes(b)) => {
+            Ok(BqValue::Bytes(b.into_iter().map(|x| !x).collect()))
+        }
         (_, other) => Err(BqError::query(format!(
             "Unsupported unary operator {op:?} on {}",
             other.infer_type()?
@@ -52,6 +57,18 @@ pub(in crate::executor) fn eval_binary(
     right: BqValue,
 ) -> BqResult<BqValue> {
     match op {
+        BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom
+            if matches!(left, BqValue::Array(_)) || matches!(right, BqValue::Array(_)) =>
+        {
+            let name = if op == BinaryOp::IsDistinctFrom {
+                "IS DISTINCT FROM"
+            } else {
+                "IS NOT DISTINCT FROM"
+            };
+            return Err(BqError::query(format!(
+                "{name} can't be used with arguments of type ARRAY"
+            )));
+        }
         BinaryOp::IsDistinctFrom => return Ok(BqValue::Bool(!values_distinct_eq(&left, &right)?)),
         BinaryOp::IsNotDistinctFrom => {
             return Ok(BqValue::Bool(values_distinct_eq(&left, &right)?))
@@ -75,6 +92,10 @@ pub(in crate::executor) fn eval_binary(
         | BinaryOp::ShiftRight => {}
     }
 
+    if let Some(name) = comparison_name(op) {
+        reject_arrays(name, &left)?;
+        reject_arrays(name, &right)?;
+    }
     if left.is_null() || right.is_null() {
         return Ok(BqValue::Null);
     }
@@ -99,6 +120,55 @@ pub(in crate::executor) fn eval_binary(
             Ok(BqValue::Null)
         }
     }
+}
+
+/// Arithmetic operator as written in SQL.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Every other operator reports its own errors"
+)]
+pub(in crate::executor) const fn operator_text(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        _ => "/",
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only the comparison operators have a name"
+)]
+const fn comparison_name(op: BinaryOp) -> Option<&'static str> {
+    match op {
+        BinaryOp::Eq => Some("Equality"),
+        BinaryOp::Neq => Some("Inequality"),
+        BinaryOp::Lt | BinaryOp::Lte => Some("Less than"),
+        BinaryOp::Gt | BinaryOp::Gte => Some("Greater than"),
+        _ => None,
+    }
+}
+
+/// Arrays, and structs that contain one, cannot be compared.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only structs contain other values"
+)]
+pub(in crate::executor) fn reject_arrays(operation: &str, val: &BqValue) -> BqResult<()> {
+    fn has_array(val: &BqValue) -> bool {
+        match val {
+            BqValue::Struct(fields) => fields.iter().any(|f| has_array(&f.value)),
+            _ => matches!(val, BqValue::Array(_)),
+        }
+    }
+    if !has_array(val) {
+        return Ok(());
+    }
+    Err(BqError::query(format!(
+        "{operation} is not defined for arguments of type {}",
+        val.infer_type()?
+    )))
 }
 
 fn eval_logical(op: BinaryOp, left: &BqValue, right: &BqValue) -> BqResult<BqValue> {
@@ -182,6 +252,13 @@ fn eval_arith(op: BinaryOp, left: BqValue, right: BqValue) -> BqResult<BqValue> 
     if op == BinaryOp::Div {
         return eval_div(left, right);
     }
+    match (op, &left, &right) {
+        (BinaryOp::Add | BinaryOp::Sub, BqValue::Date(d), BqValue::Int64(days))
+        | (BinaryOp::Add, BqValue::Int64(days), BqValue::Date(d)) => {
+            return crate::executor::scalar::eval_date_plus_days(op, *d, *days);
+        }
+        _ => {}
+    }
     if matches!(left, BqValue::Interval(_))
         || matches!(right, BqValue::Interval(_))
         || (op == BinaryOp::Sub
@@ -233,7 +310,8 @@ fn eval_numeric_arith(op: BinaryOp, l: BqValue, r: BqValue) -> BqResult<BqValue>
             _ => a.checked_div(&b).map(|v| BqValue::BigNumeric(Box::new(v))),
         },
         (l, r) => Err(BqError::query(format!(
-            "Unsupported arithmetic between {} and {}",
+            "No matching signature for operator {}\n  Argument types: {}, {}",
+            operator_text(op),
             l.infer_type()?,
             r.infer_type()?
         ))),
@@ -273,31 +351,37 @@ fn eval_div(left: BqValue, right: BqValue) -> BqResult<BqValue> {
         };
     let l = coerce_value(left, &target)?;
     let r = coerce_value(right, &target)?;
+    if is_zero(&r) {
+        return Err(BqError::semantic(format!("division by zero: {l} / {r}")));
+    }
     match (l, r) {
         (BqValue::Float64(a), BqValue::Float64(b)) => {
-            if b == 0.0_f64 {
-                Err(BqError::semantic("division by zero"))
+            let res = a / b;
+            if res.is_infinite() && a.is_finite() && b.is_finite() {
+                Err(BqError::semantic("double overflow in division"))
             } else {
-                let res = a / b;
-                if res.is_infinite() && a.is_finite() && b.is_finite() {
-                    Err(BqError::semantic("double overflow in division"))
-                } else {
-                    Ok(BqValue::Float64(res))
-                }
+                Ok(BqValue::Float64(res))
             }
         }
         (BqValue::Numeric(a), BqValue::Numeric(b)) => a.checked_div(b).map(BqValue::Numeric),
         (BqValue::BigNumeric(a), BqValue::BigNumeric(b)) => {
             a.checked_div(&b).map(|v| BqValue::BigNumeric(Box::new(v)))
         }
-        (BqValue::Int64(a), BqValue::Int64(b)) => {
-            if b == 0 {
-                Err(BqError::semantic("division by zero"))
-            } else {
-                Ok(BqValue::Float64((a as f64) / (b as f64)))
-            }
-        }
+        (BqValue::Int64(a), BqValue::Int64(b)) => Ok(BqValue::Float64((a as f64) / (b as f64))),
         _ => Err(BqError::query("Invalid operands for '/'")),
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only numbers can be a zero divisor"
+)]
+pub(in crate::executor) fn is_zero(val: &BqValue) -> bool {
+    match val {
+        BqValue::Int64(n) => *n == 0,
+        BqValue::Float64(f) => *f == 0.0,
+        BqValue::Numeric(_) | BqValue::BigNumeric(_) => val.to_string() == "0",
+        _ => false,
     }
 }
 
@@ -314,26 +398,6 @@ fn int64_arith(op: BinaryOp, a: i64, b: i64) -> BqResult<BqValue> {
     };
     res.map(BqValue::Int64)
         .ok_or_else(|| BqError::semantic("INT64 overflow in arithmetic"))
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Only bitwise BinaryOp variants reach eval_bitwise"
-)]
-fn eval_bitwise(op: BinaryOp, left: BqValue, right: BqValue) -> BqResult<BqValue> {
-    let (BqValue::Int64(a), BqValue::Int64(b)) = (left, right) else {
-        return Err(BqError::query("Bitwise operators require INT64 operands"));
-    };
-    let shift = u32::try_from(b).unwrap_or(64);
-    let val = match op {
-        BinaryOp::BitAnd => a & b,
-        BinaryOp::BitOr => a | b,
-        BinaryOp::BitXor => a ^ b,
-        BinaryOp::ShiftLeft => a.checked_shl(shift).unwrap_or(0),
-        BinaryOp::ShiftRight => a.checked_shr(shift).unwrap_or(0),
-        _ => return Err(BqError::internal("unexpected bitwise op")),
-    };
-    Ok(BqValue::Int64(val))
 }
 
 fn eval_cmp(op: BinaryOp, left: &BqValue, right: &BqValue) -> BqResult<BqValue> {

@@ -6,6 +6,7 @@ use serde_json::{Map, Number, Value as JsonValue};
 
 use crate::error::{BqError, BqResult};
 
+use super::text_fmt::{format_datetime_text, format_time_text};
 use super::{BqInterval, BqRange, BqValue};
 
 /// Converts a [`BqValue`] into a [`serde_json::Value`].
@@ -28,9 +29,12 @@ pub(crate) fn bq_value_to_json(val: &BqValue, strict: bool) -> BqResult<JsonValu
         BqValue::String(s) | BqValue::Geography(s) => Ok(JsonValue::String(s.clone())),
         BqValue::Bytes(b) => Ok(JsonValue::String(BASE64.encode(b))),
         BqValue::Date(d) => Ok(JsonValue::String(d.format("%Y-%m-%d").to_string())),
-        BqValue::Datetime(dt) => Ok(JsonValue::String(format_datetime_iso(*dt))),
-        BqValue::Time(t) => Ok(JsonValue::String(t.format("%H:%M:%S%.f").to_string())),
-        BqValue::Timestamp(ts) => Ok(JsonValue::String(format_timestamp_rfc3339(*ts))),
+        BqValue::Datetime(dt) => Ok(JsonValue::String(format_datetime_text(*dt, 'T'))),
+        BqValue::Time(t) => Ok(JsonValue::String(format_time_text(*t))),
+        BqValue::Timestamp(ts) => Ok(JsonValue::String(format!(
+            "{}Z",
+            format_datetime_text(ts.naive_utc(), 'T')
+        ))),
         BqValue::Interval(iv) => Ok(JsonValue::String(format_interval_iso8601(*iv))),
         BqValue::Json(j) => Ok((**j).clone()),
         BqValue::Range(r) => range_to_json(r, strict),
@@ -45,7 +49,9 @@ pub(crate) fn bq_value_to_json(val: &BqValue, strict: bool) -> BqResult<JsonValu
             let mut map = Map::new();
             for f in fields {
                 let k = f.name.clone().unwrap_or_default();
-                map.insert(k, bq_value_to_json(&f.value, strict)?);
+                if !map.contains_key(&k) {
+                    map.insert(k, bq_value_to_json(&f.value, strict)?);
+                }
             }
             Ok(JsonValue::Object(map))
         }
@@ -67,12 +73,7 @@ fn range_to_json(r: &BqRange, strict: bool) -> BqResult<JsonValue> {
     Ok(JsonValue::Object(map))
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Float is verified finite, integral, and within exact IEEE-754 integer range [-2^53, 2^53]"
-)]
 fn float_to_json(f: f64, strict: bool) -> BqResult<JsonValue> {
-    const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
     if !f.is_finite() {
         if strict {
             let label = if f.is_nan() {
@@ -95,12 +96,6 @@ fn float_to_json(f: f64, strict: bool) -> BqResult<JsonValue> {
         };
         return Ok(JsonValue::String(s.to_owned()));
     }
-    if f == 0.0 {
-        return Ok(JsonValue::Number(0_i64.into()));
-    }
-    if f.trunc().to_bits() == f.to_bits() && (-MAX_EXACT_INT..=MAX_EXACT_INT).contains(&f) {
-        return Ok(JsonValue::Number((f as i64).into()));
-    }
     Ok(Number::from_f64(f).map_or_else(|| JsonValue::String(f.to_string()), JsonValue::Number))
 }
 
@@ -116,22 +111,6 @@ fn decimal_str_to_json(raw: &str, as_f64: f64) -> JsonValue {
         return JsonValue::Number(n.into());
     }
     Number::from_f64(as_f64).map_or_else(|| JsonValue::String(raw.to_owned()), JsonValue::Number)
-}
-
-fn format_timestamp_rfc3339(ts: chrono::DateTime<chrono::Utc>) -> String {
-    if ts.timestamp_subsec_nanos() == 0 {
-        return ts.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    }
-    let raw = ts.format("%Y-%m-%dT%H:%M:%S.%6f").to_string();
-    format!("{}Z", raw.trim_end_matches('0').trim_end_matches('.'))
-}
-
-fn format_datetime_iso(dt: chrono::NaiveDateTime) -> String {
-    if dt.and_utc().timestamp_subsec_nanos() == 0 {
-        return dt.format("%Y-%m-%dT%H:%M:%S").to_string();
-    }
-    let raw = dt.format("%Y-%m-%dT%H:%M:%S.%6f").to_string();
-    raw.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn format_interval_iso8601(iv: BqInterval) -> String {

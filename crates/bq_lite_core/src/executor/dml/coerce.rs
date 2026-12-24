@@ -1,5 +1,6 @@
 use crate::ast::{Expr, Literal};
 use crate::error::{BqError, BqResult};
+use crate::executor::evaluator::{cast_float_literal, is_float_literal_expr};
 use crate::types::coercion::{can_implicitly_coerce, cast_value, coerce_value};
 use crate::types::{BqStructFieldValue, BqType, BqValue};
 
@@ -77,6 +78,10 @@ pub(super) fn coerce_dml_value(
                 ctx,
             )));
         }
+    }
+    let is_decimal = matches!(target, BqType::Numeric | BqType::BigNumeric);
+    if is_decimal && expr.is_some_and(is_float_literal_expr) {
+        return cast_float_literal(val, target);
     }
     if let (BqValue::Struct(val_fields), BqType::Struct(target_fields)) = (&val, target) {
         if let Some(Expr::StructLiteral {

@@ -142,19 +142,19 @@ fn issue_109_regexp_replace_bounds_and_captures() -> Result<(), Box<dyn std::err
     // Capture-group amplification bomb is caught before allocation.
     assert_err_contains(
         &engine,
-        "SELECT LENGTH(REGEXP_REPLACE(REPEAT('a', 100000), r'(.+)', REPEAT('$0', 5000)))",
+        "SELECT LENGTH(REGEXP_REPLACE(REPEAT('a', 100000), r'(.+)', REPEAT(r'\\0', 5000)))",
         expected,
     );
     assert_err_contains(
         &engine,
-        "SELECT LENGTH(REGEXP_REPLACE(REPEAT(b'a', 100000), b'(.+)', REPEAT(b'$0', 5000)))",
+        "SELECT LENGTH(REGEXP_REPLACE(REPEAT(b'a', 100000), b'(.+)', REPEAT(br'\\0', 5000)))",
         expected,
     );
 
     // Normal capture-group replacement still works for STRING and BYTES.
     let res = engine.query(
-        "SELECT REGEXP_REPLACE('foo 123', r'([a-z]+) (\\d+)', '$2-$1'), \
-                REGEXP_REPLACE(b'foo 123', b'([a-z]+) ([0-9]+)', b'$2-$1')",
+        "SELECT REGEXP_REPLACE('foo 123', r'([a-z]+) (\\d+)', r'\\2-\\1'), \
+                REGEXP_REPLACE(b'foo 123', b'([a-z]+) ([0-9]+)', br'\\2-\\1')",
     )?;
     assert_eq!(
         res.rows,

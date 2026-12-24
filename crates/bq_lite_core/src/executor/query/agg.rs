@@ -399,27 +399,6 @@ fn build_select_alias_maps(select: &Select) -> (BTreeMap<String, Expr>, BTreeSet
     (map, ambiguous)
 }
 
-fn is_ungroupable_value(val: &BqValue) -> bool {
-    match val {
-        BqValue::Array(_) | BqValue::Json(_) | BqValue::Geography(_) => true,
-        BqValue::Struct(fields) => fields.iter().any(|f| is_ungroupable_value(&f.value)),
-        BqValue::Null
-        | BqValue::Bool(_)
-        | BqValue::Int64(_)
-        | BqValue::Float64(_)
-        | BqValue::Numeric(_)
-        | BqValue::BigNumeric(_)
-        | BqValue::String(_)
-        | BqValue::Bytes(_)
-        | BqValue::Date(_)
-        | BqValue::Datetime(_)
-        | BqValue::Time(_)
-        | BqValue::Timestamp(_)
-        | BqValue::Interval(_)
-        | BqValue::Range(_) => false,
-    }
-}
-
 fn append_alias_keys(alias_map: &BTreeMap<String, Expr>, active_pairs: &mut Vec<(Expr, BqValue)>) {
     let mut extra = Vec::new();
     for (alias, target_expr) in alias_map {
@@ -454,11 +433,7 @@ fn bucket_rows<'a>(
         let mut key_vals = Vec::with_capacity(key_exprs.len());
         for expr in key_exprs {
             let val = eval_expr(expr, row, ctx)?;
-            if is_ungroupable_value(&val) {
-                return Err(BqError::query(
-                    "Grouping by expressions of type ARRAY/JSON/GEOGRAPHY is not allowed",
-                ));
-            }
+            super::key_types::check_group_key(&val)?;
             key_vals.push(val);
         }
         let h = super::exec_util::hash_value_slice(&key_vals);

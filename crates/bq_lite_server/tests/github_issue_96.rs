@@ -116,7 +116,12 @@ async fn tabledata_list_paginates_partition_decorator() -> Result<(), Box<dyn st
     let client = reqwest::Client::new();
 
     run_query(&client, &base, "CREATE SCHEMA ds").await?;
-    run_query(&client, &base, "CREATE TABLE ds.parted (id INT64)").await?;
+    run_query(
+        &client,
+        &base,
+        "CREATE TABLE ds.parted (id INT64) PARTITION BY _PARTITIONDATE",
+    )
+    .await?;
     client
         .post(format!(
             "{base}{PROJECT_PREFIX}/datasets/ds/tables/parted$20260414/insertAll"

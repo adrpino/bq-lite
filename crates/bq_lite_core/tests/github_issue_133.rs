@@ -195,7 +195,7 @@ fn issue_133_outer_joins_dedup_and_residuals() {
 }
 
 #[test]
-fn issue_133_unhashable_array_not_distinct_and_dml_merge() {
+fn issue_133_array_not_distinct_is_rejected_and_dml_merge() {
     let mut engine = Engine::new();
     exec(&mut engine, "CREATE SCHEMA IF NOT EXISTS d");
     exec(
@@ -204,14 +204,9 @@ fn issue_133_unhashable_array_not_distinct_and_dml_merge() {
          SELECT id, IF(id <= 2, NULL, [id, id + 1]) AS a \
          FROM UNNEST(GENERATE_ARRAY(1, 10)) id",
     );
-    // 2 NULLs match (2*2=4) + 8 distinct arrays (8) = 12
-    assert_eq!(
-        i64_scalar(
-            &engine,
-            "SELECT COUNT(*) FROM d.arrs x JOIN d.arrs y ON x.a IS NOT DISTINCT FROM y.a"
-        ),
-        12
-    );
+    assert!(engine
+        .query("SELECT COUNT(*) FROM d.arrs x JOIN d.arrs y ON x.a IS NOT DISTINCT FROM y.a")
+        .is_err());
 
     // DML MERGE with IS NOT DISTINCT FROM
     exec(

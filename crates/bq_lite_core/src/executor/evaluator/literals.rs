@@ -2,6 +2,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 
 use crate::ast::Literal;
 use crate::error::{BqError, BqResult};
+use crate::executor::scalar::{parse_json_document, WideNumbers};
 use crate::types::{
     check_max_6_frac_digits, parse_naive_datetime, parse_time_str, parse_timestamp_str,
     validate_bq_date, BqBigNumeric, BqNumeric, BqValue,
@@ -34,7 +35,7 @@ pub(super) fn eval_literal(lit: &Literal) -> BqResult<BqValue> {
                 .map_err(|_| BqError::query(format!("Invalid TIME literal: '{s}'")))
         }
         Literal::Timestamp(s) => parse_timestamp_lit(s).map(BqValue::Timestamp),
-        Literal::Json(s) => serde_json::from_str::<serde_json::Value>(s)
+        Literal::Json(s) => parse_json_document(s, WideNumbers::Round)
             .map(|v| BqValue::Json(std::sync::Arc::new(v)))
             .map_err(|e| BqError::query(format!("Invalid JSON literal: {e}"))),
     }
@@ -326,7 +327,7 @@ pub(super) fn eval_range_literal(
 }
 
 /// Applies parameterized type rounding (e.g. `NUMERIC(P, S)`) and validates type constraints.
-pub(super) fn apply_type_params(
+pub(in crate::executor) fn apply_type_params(
     val: BqValue,
     ast_ty: &crate::ast::DataTypeAst,
 ) -> BqResult<BqValue> {
@@ -351,6 +352,19 @@ pub(super) fn apply_type_params(
         ) => {
             let s = i32::try_from(scale.unwrap_or(0)).unwrap_or(0);
             BqValue::BigNumeric(Box::new(bn.round_or_trunc(s, false, false)?))
+        }
+        (BqValue::Array(items), DataTypeAst::Array(elem)) => BqValue::Array(
+            items
+                .into_iter()
+                .map(|item| apply_type_params(item, elem))
+                .collect::<BqResult<_>>()?,
+        ),
+        (BqValue::Struct(mut fields), DataTypeAst::Struct(types)) => {
+            for (field, ty) in fields.iter_mut().zip(types) {
+                let value = std::mem::replace(&mut field.value, BqValue::Null);
+                field.value = apply_type_params(value, &ty.ty)?;
+            }
+            BqValue::Struct(fields)
         }
         (other, _) => other,
     };
@@ -389,14 +403,14 @@ pub(super) fn validate_type_params(
                 precision: Some(p),
                 scale,
             },
-        ) => check_decimal_precision(&n.to_string(), *p, scale.unwrap_or(0), "NUMERIC")?,
+        ) => check_decimal_precision(&n.to_string(), *p, *scale, "NUMERIC")?,
         (
             BqValue::BigNumeric(bn),
             DataTypeAst::BigNumeric {
                 precision: Some(p),
                 scale,
             },
-        ) => check_decimal_precision(&bn.to_string(), *p, scale.unwrap_or(0), "BIGNUMERIC")?,
+        ) => check_decimal_precision(&bn.to_string(), *p, *scale, "BIGNUMERIC")?,
         (BqValue::Array(items), DataTypeAst::Array(elem_ty)) => {
             for item in items {
                 validate_type_params(item, elem_ty)?;
@@ -412,20 +426,37 @@ pub(super) fn validate_type_params(
     Ok(())
 }
 
-fn check_decimal_precision(raw: &str, precision: u32, scale: u32, name: &str) -> BqResult<()> {
-    let unsigned = raw.trim().trim_start_matches(['+', '-']);
-    let int_part = unsigned
+fn check_decimal_precision(
+    raw: &str,
+    precision: u32,
+    scale: Option<u32>,
+    name: &str,
+) -> BqResult<()> {
+    let int_part = raw
+        .trim_start_matches('-')
         .split('.')
         .next()
         .unwrap_or("0")
         .trim_start_matches('0');
-    let max_int_digits = usize::try_from(precision.saturating_sub(scale)).unwrap_or(0);
-    if int_part.len() > max_int_digits {
-        return Err(BqError::semantic(format!(
-            "{name}({precision}, {scale}) precision overflow for '{raw}'"
-        )));
+    let digits = scale.unwrap_or(0);
+    let max_int_digits = usize::try_from(precision.saturating_sub(digits)).unwrap_or(0);
+    if int_part.len() <= max_int_digits {
+        return Ok(());
     }
-    Ok(())
+    let nines = |count: usize| "9".repeat(count);
+    let whole = match max_int_digits {
+        0 => "0".to_owned(),
+        count => nines(count),
+    };
+    let max = match usize::try_from(digits).unwrap_or(0) {
+        0 => whole,
+        count => format!("{whole}.{}", nines(count)),
+    };
+    let params = scale.map_or_else(|| precision.to_string(), |s| format!("{precision}, {s}"));
+    Err(BqError::semantic(format!(
+        "{name}({params}) has precision {precision} and scale {digits} but got a value that is \
+         not in range of [-{max}, {max}]"
+    )))
 }
 
 /// Zero-allocation equality fast-path for matching non-composite `BqValue` variants.

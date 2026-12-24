@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use crate::ast::{
     AssertStmt, BeginEndBlock, CallStmt, CaseStmt, ExecuteImmediateStmt, ForInStmt, IfStmt,
-    ParamMode, RaiseStmt, RepeatStmt, Statement, WhileStmt,
+    ParamMode, RaiseStmt, RepeatStmt, SpannedStatement, WhileStmt,
 };
 use crate::catalog::{Catalog, RoutineMeta};
 use crate::error::{BqError, BqResult};
@@ -11,7 +13,8 @@ use crate::parser::parse_script_with_spans;
 use crate::storage::StorageEngine;
 use crate::types::BqValue;
 
-use super::{exec_block, exec_block_spanned, FlowSignal, ScriptStackFrame, ScriptState};
+use super::vars::assign_into;
+use super::{exec_block, FlowSignal, ScriptStackFrame, ScriptState};
 
 const MAX_LOOP_ITERS: usize = 100_000;
 const MAX_SCRIPT_CALL_DEPTH: usize = 64;
@@ -62,7 +65,7 @@ pub(super) fn exec_case_stmt(
 }
 
 pub(super) fn exec_loop(
-    body: &[Statement],
+    body: &[SpannedStatement],
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
     state: &mut ScriptState<'_>,
@@ -175,22 +178,30 @@ pub(super) fn exec_begin_end(
     storage: &mut StorageEngine,
     state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
-    match exec_block(&block.body, catalog, storage, state) {
-        Ok(sig) => Ok(sig),
-        Err(err) => {
-            let Some(ref handler) = block.exception_body else {
-                return Err(err);
-            };
-            state
-                .sys_vars
-                .insert("error.message".to_owned(), BqValue::String(err.message));
-            state.sys_vars.insert(
-                "error.statement_text".to_owned(),
-                BqValue::String(String::new()),
-            );
-            exec_block(handler, catalog, storage, state)
-        }
-    }
+    let outer: BTreeSet<String> = state.vars.keys().cloned().collect();
+    let result = exec_block(&block.body, catalog, storage, state);
+    leave_scope(state, &outer);
+    let (err, handler) = match (result, &block.exception_body) {
+        (Err(err), Some(handler)) => (err, handler),
+        (result, _) => return result,
+    };
+    let Some(raised) = state.raised.take() else {
+        return Err(err);
+    };
+    raised.publish(&mut state.sys_vars);
+    state.handling.push(raised);
+    let result = exec_block(handler, catalog, storage, state);
+    leave_scope(state, &outer);
+    state.handling.pop();
+    state.restore_error_vars();
+    result
+}
+
+/// Forgets the variables that the block declared.
+fn leave_scope(state: &mut ScriptState<'_>, outer: &BTreeSet<String>) {
+    state.vars.retain(|name, _| outer.contains(name));
+    state.var_types.retain(|name, _| outer.contains(name));
+    state.var_params.retain(|name, _| outer.contains(name));
 }
 
 pub(super) fn exec_execute_immediate(
@@ -230,7 +241,7 @@ pub(super) fn exec_execute_immediate(
         false
     };
     state.call_depth += 1;
-    let res = exec_block_spanned(&stmts, catalog, storage, state);
+    let res = exec_block(&stmts, catalog, storage, state);
     state.call_depth -= 1;
     if pushed_parent {
         let _ = state.parent_frames.pop();
@@ -240,15 +251,8 @@ pub(super) fn exec_execute_immediate(
     let sig = res?;
 
     if !stmt.into.is_empty() {
-        let row = state.last_result.rows.first().cloned().unwrap_or_default();
-        if row.len() != stmt.into.len() {
-            return Err(BqError::query(
-                "EXECUTE IMMEDIATE INTO variable count mismatch",
-            ));
-        }
-        for (var_ident, val) in stmt.into.iter().zip(row) {
-            state.vars.insert(var_ident.value.to_ascii_lowercase(), val);
-        }
+        let result = std::mem::take(&mut state.last_result);
+        assign_into(&stmt.into, &result, state)?;
     }
     Ok(sig)
 }
@@ -319,9 +323,11 @@ pub(super) fn exec_call(
         } else {
             val
         };
-        proc_state
-            .vars
-            .insert(param.name.value.to_ascii_lowercase(), init);
+        let key = param.name.value.to_ascii_lowercase();
+        if let Ok(ty) = param.ty.to_bq_type() {
+            proc_state.var_types.insert(key.clone(), ty);
+        }
+        proc_state.vars.insert(key, init);
     }
 
     let body_res = exec_block(&proc_def.body, catalog, storage, &mut proc_state);
@@ -348,13 +354,18 @@ pub(super) fn exec_raise(
     stmt: &RaiseStmt,
     catalog: &Catalog,
     storage: &StorageEngine,
-    state: &ScriptState<'_>,
+    state: &mut ScriptState<'_>,
 ) -> BqResult<FlowSignal> {
-    let msg = match &stmt.message {
-        Some(expr) => eval_in_state(expr, catalog, storage, state)?.to_string(),
-        None => "User-raised error".to_owned(),
-    };
-    Err(BqError::semantic(msg))
+    if let Some(expr) = &stmt.message {
+        let message = eval_in_state(expr, catalog, storage, state)?;
+        return Err(BqError::semantic(message.to_string()));
+    }
+    let handled = state.handling.last().cloned().ok_or_else(|| {
+        BqError::query("Cannot re-raise an existing exception outside of an exception handler")
+    })?;
+    let err = handled.error.clone();
+    state.raised = Some(handled);
+    Err(Box::new(err))
 }
 
 pub(super) fn exec_assert(

@@ -3,14 +3,13 @@ use std::cmp::Ordering;
 use crate::error::{BqError, BqResult};
 use crate::types::BqValue;
 
+use super::bytes_codec::{eval_from_base64, eval_from_hex, eval_to_base64, eval_to_hex};
 use super::bytes_fn::{
     eval_bytes_concat, eval_bytes_left_right, eval_bytes_pad, eval_bytes_repeat,
     eval_bytes_replace, eval_bytes_split, eval_bytes_strpos, eval_bytes_substr, eval_bytes_trim,
     eval_reverse, eval_safe_convert_bytes_to_string,
 };
-use super::string_fmt::{
-    eval_format, eval_from_base64, eval_from_hex, eval_to_base64, eval_to_hex,
-};
+use super::string_fmt::eval_format;
 use super::string_instr::{
     eval_chr, eval_initcap, eval_instr, eval_parse_numeric_fn, eval_soundex, eval_split_substr,
     eval_translate,

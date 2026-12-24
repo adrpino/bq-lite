@@ -13,6 +13,7 @@ use super::agg_approx::{
     try_stream_sum, BivariateStatKind,
 };
 use super::agg_array::{build_array_agg_spec, ArrayAggAcc};
+use super::agg_top::{eval_approx_top, eval_extreme_by, eval_hll_agg};
 use super::exec_util::{hash_single_value, RowSlice};
 use super::sort::sort_with_order_keys;
 
@@ -20,6 +21,8 @@ const AGGREGATE_FUNCTIONS: &[&str] = &[
     "ANY_VALUE",
     "APPROX_COUNT_DISTINCT",
     "APPROX_QUANTILES",
+    "APPROX_TOP_COUNT",
+    "APPROX_TOP_SUM",
     "ARRAY_AGG",
     "ARRAY_CONCAT_AGG",
     "AVG",
@@ -31,10 +34,15 @@ const AGGREGATE_FUNCTIONS: &[&str] = &[
     "COUNTIF",
     "COVAR_POP",
     "COVAR_SAMP",
+    "HLL_COUNT.INIT",
+    "HLL_COUNT.MERGE",
+    "HLL_COUNT.MERGE_PARTIAL",
     "LOGICAL_AND",
     "LOGICAL_OR",
     "MAX",
+    "MAX_BY",
     "MIN",
+    "MIN_BY",
     "STDDEV",
     "STDDEV_POP",
     "STDDEV_SAMP",
@@ -93,6 +101,11 @@ pub(super) fn eval_aggregate_call(
         "AVG" => eval_avg(call, rows, ctx),
         "MIN" => eval_min_max(call, rows, ctx, true),
         "MAX" => eval_min_max(call, rows, ctx, false),
+        "MAX_BY" | "MIN_BY" => eval_extreme_by(upper, call, rows, ctx),
+        "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => eval_approx_top(upper, call, rows, ctx),
+        "HLL_COUNT.INIT" | "HLL_COUNT.MERGE" | "HLL_COUNT.MERGE_PARTIAL" => {
+            eval_hll_agg(upper, call, rows, ctx)
+        }
         "ANY_VALUE" => eval_any_value(call, rows, ctx),
         "APPROX_COUNT_DISTINCT" => eval_approx_count_distinct(call, rows, ctx),
         "APPROX_QUANTILES" => eval_approx_quantiles(call, rows, ctx),
@@ -208,6 +221,11 @@ fn eval_count(call: &FunctionCall, rows: RowSlice<'_>, ctx: &ExecContext<'_>) ->
         return Ok(BqValue::Int64(count));
     }
     let vals = collect_arg_values(call, rows, ctx)?;
+    if vals.iter().any(|v| matches!(v, BqValue::Array(_))) {
+        return Err(BqError::query(
+            "Aggregate functions with DISTINCT cannot be used with arguments of type ARRAY",
+        ));
+    }
     Ok(BqValue::Int64(
         i64::try_from(vals.len()).unwrap_or(i64::MAX),
     ))
@@ -268,6 +286,7 @@ fn eval_min_max(
         if nan_val.is_some() {
             continue;
         }
+        super::key_types::check_min_max_arg(&v, is_min)?;
         if matches!(v, BqValue::Float64(f) if f.is_nan()) {
             nan_val = Some(v);
             continue;

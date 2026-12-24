@@ -4,6 +4,7 @@ use crate::ast::{Expr, FunctionCall, NamedWindowDef, OrderByExpr, Select, Select
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext};
 use crate::executor::evaluator::{eval_expr, values_distinct_eq};
+use crate::types::BqType;
 use crate::types::BqValue;
 
 use super::agg::{
@@ -121,9 +122,19 @@ pub(super) fn apply_windows(
     for (idx, call) in calls.iter().enumerate() {
         let vals = eval_window_call(call, &rows, &select.window, ctx)?;
         let col_name: std::sync::Arc<str> = std::sync::Arc::from(format!("__win_{idx}"));
-        EvalRow::append_column_batch(&mut rows, &col_name, vals)?;
+        EvalRow::append_column_batch(
+            &mut rows,
+            &col_name,
+            vals,
+            &window_type(call, schema_row, ctx),
+        )?;
     }
     Ok((rewritten, rows))
+}
+
+/// Type of a window call, for rows where its value is NULL.
+fn window_type(call: &FunctionCall, row: &EvalRow, ctx: &ExecContext<'_>) -> BqType {
+    super::type_infer::infer_expr_type(&Expr::Function(Box::new(call.clone())), row, ctx)
 }
 
 pub(super) fn apply_windows_to_exprs(
@@ -139,7 +150,9 @@ pub(super) fn apply_windows_to_exprs(
     for (idx, call) in calls.iter().enumerate() {
         let vals = eval_window_call(call, rows, named_windows, ctx)?;
         let col_name: std::sync::Arc<str> = std::sync::Arc::from(format!("__win_{idx}"));
-        EvalRow::append_column_batch(rows, &col_name, vals)?;
+        let sample = rows.first().cloned().unwrap_or_default();
+        let null_ty = window_type(call, &sample, ctx);
+        EvalRow::append_column_batch(rows, &col_name, vals, &null_ty)?;
     }
     Ok(())
 }
@@ -273,7 +286,7 @@ fn eval_grouped_window_call(
                 ctx,
             )?);
         }
-        EvalRow::append_column_batch(&mut syn_rows, &col_arc, vals)?;
+        EvalRow::append_column_batch(&mut syn_rows, &col_arc, vals, &BqType::UntypedNull)?;
         arg.expr = Expr::Ident(crate::ast::Ident::unquoted(col_name));
     }
     let mut syn_spec = spec.clone();
@@ -312,7 +325,7 @@ fn rewrite_spec_exprs(
             keys.select_aliases = Some(alias_map);
             vals.push(eval_grouped_expr(expr, bucket.rows.as_slice(), &keys, ctx)?);
         }
-        EvalRow::append_column_batch(syn_rows, &col_arc, vals)?;
+        EvalRow::append_column_batch(syn_rows, &col_arc, vals, &BqType::UntypedNull)?;
         out.push(Expr::Ident(crate::ast::Ident::unquoted(col_name)));
     }
     Ok(out)
@@ -472,6 +485,11 @@ fn eval_window_call(
                     .iter()
                     .map(|ob| eval_expr(&ob.expr, row, ctx))
                     .collect::<BqResult<Vec<_>>>()?;
+                if keys.iter().any(|key| matches!(key, BqValue::Array(_))) {
+                    return Err(BqError::query(
+                        "Ordering by expressions of type ARRAY is not allowed",
+                    ));
+                }
                 keyed.push((idx, keys));
             }
             sort_with_order_keys(&mut keyed, &spec.order_by)?;
@@ -536,6 +554,11 @@ fn partition_row_indices(
             .iter()
             .map(|e| eval_expr(e, row, ctx))
             .collect::<BqResult<Vec<_>>>()?;
+        if key.iter().any(|val| matches!(val, BqValue::Array(_))) {
+            return Err(BqError::query(
+                "Partitioning by expressions of type ARRAY is unsupported",
+            ));
+        }
         let h = hash_value_slice(&key);
         let cands = index.entry(h).or_default();
         let mut found_bucket = None;

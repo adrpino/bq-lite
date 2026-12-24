@@ -49,12 +49,7 @@ pub(super) fn try_stream_distinct_select(
         return Ok(None);
     }
     for col in &columns {
-        if matches!(col.ty, BqType::Array(_) | BqType::Json) {
-            return Err(BqError::query(format!(
-                "SELECT DISTINCT is not supported on expressions of type {}",
-                col.ty
-            )));
-        }
+        super::key_types::check_distinct_column(&col.name, &col.ty)?;
     }
     let rows = collect_distinct_rows(select, source, scan_limit, ctx)?;
     Ok(Some(QueryResult::new(columns, rows)))

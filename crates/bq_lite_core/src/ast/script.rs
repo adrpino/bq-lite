@@ -2,6 +2,47 @@ use serde::{Deserialize, Serialize};
 
 use super::{DataTypeAst, Expr, Ident, ObjectName, Statement};
 
+/// 1-based source location and trimmed SQL text for a parsed script statement.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementSpan {
+    pub start_line: usize,
+    pub start_column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub text: String,
+}
+
+/// A parsed `GoogleSQL` statement paired with its source span in the script.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredStatement")]
+pub struct SpannedStatement {
+    pub stmt: Statement,
+    pub span: StatementSpan,
+}
+
+/// Procedures saved by older versions hold their statements without a span.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredStatement {
+    Spanned {
+        stmt: Box<Statement>,
+        span: StatementSpan,
+    },
+    Plain(Box<Statement>),
+}
+
+impl From<StoredStatement> for SpannedStatement {
+    fn from(stored: StoredStatement) -> Self {
+        match stored {
+            StoredStatement::Spanned { stmt, span } => Self { stmt: *stmt, span },
+            StoredStatement::Plain(stmt) => Self {
+                stmt: *stmt,
+                span: StatementSpan::default(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeclareStmt {
     pub vars: Vec<Ident>,
@@ -19,37 +60,37 @@ pub struct SetStmt {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IfBranch {
     pub condition: Expr,
-    pub body: Vec<Statement>,
+    pub body: Vec<SpannedStatement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IfStmt {
     pub branches: Vec<IfBranch>,
-    pub else_body: Option<Vec<Statement>>,
+    pub else_body: Option<Vec<SpannedStatement>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaseStmtBranch {
     pub condition: Expr,
-    pub body: Vec<Statement>,
+    pub body: Vec<SpannedStatement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaseStmt {
     pub operand: Option<Expr>,
     pub branches: Vec<CaseStmtBranch>,
-    pub else_body: Option<Vec<Statement>>,
+    pub else_body: Option<Vec<SpannedStatement>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WhileStmt {
     pub condition: Expr,
-    pub body: Vec<Statement>,
+    pub body: Vec<SpannedStatement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepeatStmt {
-    pub body: Vec<Statement>,
+    pub body: Vec<SpannedStatement>,
     pub until: Expr,
 }
 
@@ -57,13 +98,13 @@ pub struct RepeatStmt {
 pub struct ForInStmt {
     pub var: Ident,
     pub query: Box<super::Query>,
-    pub body: Vec<Statement>,
+    pub body: Vec<SpannedStatement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeginEndBlock {
-    pub body: Vec<Statement>,
-    pub exception_body: Option<Vec<Statement>>,
+    pub body: Vec<SpannedStatement>,
+    pub exception_body: Option<Vec<SpannedStatement>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

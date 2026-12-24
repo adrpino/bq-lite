@@ -35,8 +35,8 @@ fn issue_22_to_json_string_whole_float64_without_trailing_dot_zero() {
         neg.rows,
         vec![vec![
             BqValue::String("-42".to_owned()),
-            BqValue::String("0".to_owned()),
-            BqValue::String("100".to_owned()),
+            BqValue::String("-0".to_owned()),
+            BqValue::String("100.0".to_owned()),
         ]]
     );
 }

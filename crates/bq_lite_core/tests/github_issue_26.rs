@@ -50,14 +50,14 @@ fn issue_26_wide_schema_hash_join_reversed_order_and_zero_row_schema() {
         ]
     );
 
-    // UNNEST on the right side of a join + ORDER BY bucket when bucket is not projected
+    // UNNEST subquery on the right side of a join + ORDER BY bucket when bucket is not projected
     let right_side = eng
         .query(
             "WITH bd AS (SELECT 1 AS bucket, 10 AS total)
              SELECT COALESCE(bd.total, 0) AS total
              FROM bd
-             RIGHT JOIN UNNEST(GENERATE_ARRAY(0, 2)) AS bucket ON bd.bucket = bucket
-             ORDER BY bucket",
+             RIGHT JOIN (SELECT bucket FROM UNNEST(GENERATE_ARRAY(0, 2)) AS bucket) b ON bd.bucket = b.bucket
+             ORDER BY b.bucket",
         )
         .unwrap();
     assert_eq!(

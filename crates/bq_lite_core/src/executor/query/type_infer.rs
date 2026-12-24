@@ -1,6 +1,8 @@
 use crate::ast::{BinaryOp, Expr, Literal, ObjectName, UnaryOp};
 use crate::executor::context::ExecContext;
-use crate::executor::evaluator::{infer_expr_col_name, lookup_udf_return_type};
+use crate::executor::evaluator::{
+    adapt_literal_types, infer_expr_col_name, lookup_udf_return_type,
+};
 use crate::types::coercion::common_supertype;
 use crate::types::{BqType, RangeElementType, StructField};
 
@@ -34,9 +36,9 @@ pub(in crate::executor) fn infer_expr_type(
         Expr::Literal(lit) => infer_literal_type(lit),
         Expr::Ident(id) => infer_ident_or_range_var_type(&id.value, row)
             .or_else(|| {
-                ctx.vars
-                    .get(&id.value.to_ascii_lowercase())
-                    .and_then(|v| v.infer_type().ok())
+                let key = id.value.to_ascii_lowercase();
+                let declared = ctx.var_types.get(&key).cloned();
+                declared.or_else(|| ctx.vars.get(&key).and_then(|v| v.infer_type().ok()))
             })
             .or_else(|| {
                 ctx.outer_rows.iter().rev().find_map(|outer| {
@@ -126,14 +128,11 @@ fn infer_complex_expr_type(expr: &Expr, row: &EvalRow, ctx: &ExecContext<'_>) ->
         Expr::Case {
             whens, else_result, ..
         } => {
-            let mut tys: Vec<BqType> = whens
+            let results = whens
                 .iter()
-                .map(|w| infer_expr_type(&w.result, row, ctx))
-                .collect();
-            if let Some(el) = else_result {
-                tys.push(infer_expr_type(el, row, ctx));
-            }
-            common_supertype(&tys).unwrap_or(BqType::UntypedNull)
+                .map(|w| &w.result)
+                .chain(else_result.iter().map(AsRef::as_ref));
+            infer_supertype(results, row, ctx).unwrap_or(BqType::UntypedNull)
         }
         Expr::ArrayLiteral {
             elem_type,
@@ -143,11 +142,7 @@ fn infer_complex_expr_type(expr: &Expr, row: &EvalRow, ctx: &ExecContext<'_>) ->
                 .as_ref()
                 .and_then(|t| t.to_bq_type().ok())
                 .unwrap_or_else(|| {
-                    let tys: Vec<BqType> = elements
-                        .iter()
-                        .map(|e| infer_expr_type(e, row, ctx))
-                        .collect();
-                    common_supertype(&tys).unwrap_or(BqType::UntypedNull)
+                    infer_supertype(elements.iter(), row, ctx).unwrap_or(BqType::UntypedNull)
                 });
             BqType::array(el).unwrap_or(BqType::UntypedNull)
         }
@@ -156,8 +151,11 @@ fn infer_complex_expr_type(expr: &Expr, row: &EvalRow, ctx: &ExecContext<'_>) ->
             fields,
         } => infer_struct_literal_type(explicit_type.as_ref(), fields, row, ctx),
         Expr::FieldAccess { expr: inner, field } => {
-            struct_field_ty(&infer_expr_type(inner, row, ctx), &field.value)
-                .unwrap_or(BqType::UntypedNull)
+            let base = infer_expr_type(inner, row, ctx);
+            if base == BqType::Json {
+                return BqType::Json;
+            }
+            struct_field_ty(&base, &field.value).unwrap_or(BqType::UntypedNull)
         }
         Expr::Subscript { expr: inner, .. } => match infer_expr_type(inner, row, ctx) {
             BqType::Array(el) => *el,
@@ -215,6 +213,20 @@ fn infer_struct_literal_type(
         })
 }
 
+/// Common type of several expressions; decimal literals adapt to `NUMERIC` and `BIGNUMERIC`.
+fn infer_supertype<'a>(
+    exprs: impl Iterator<Item = &'a Expr> + Clone,
+    row: &EvalRow,
+    ctx: &ExecContext<'_>,
+) -> Option<BqType> {
+    let mut tys: Vec<BqType> = exprs
+        .clone()
+        .map(|e| infer_expr_type(e, row, ctx))
+        .collect();
+    adapt_literal_types(exprs, &mut tys);
+    common_supertype(&tys).ok()
+}
+
 fn infer_binary_type(
     op: BinaryOp,
     left: &Expr,
@@ -239,7 +251,7 @@ fn infer_binary_type(
             if matches!(lt, BqType::Int64) && matches!(rt, BqType::Int64) {
                 BqType::Float64
             } else {
-                common_supertype(&[lt, rt]).unwrap_or(BqType::Float64)
+                infer_supertype([left, right].into_iter(), row, ctx).unwrap_or(BqType::Float64)
             }
         }
         BinaryOp::Add
@@ -253,7 +265,12 @@ fn infer_binary_type(
         | BinaryOp::ShiftRight => {
             let lt = infer_expr_type(left, row, ctx);
             let rt = infer_expr_type(right, row, ctx);
-            common_supertype(&[lt, rt]).unwrap_or(BqType::UntypedNull)
+            match (op, &lt, &rt) {
+                (BinaryOp::Add | BinaryOp::Sub, BqType::Date, BqType::Int64)
+                | (BinaryOp::Add, BqType::Int64, BqType::Date) => BqType::Date,
+                _ => infer_supertype([left, right].into_iter(), row, ctx)
+                    .unwrap_or(BqType::UntypedNull),
+            }
         }
     }
 }
@@ -265,28 +282,32 @@ fn infer_fn_type(call: &crate::ast::FunctionCall, row: &EvalRow, ctx: &ExecConte
     }
     match upper.as_str() {
         "SUM" | "MIN" | "MAX" | "ANY_VALUE" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
-        | "LAG" | "LEAD" | "ABS" | "SAFE_NEGATE" | "ARRAY_REVERSE" | "ARRAY_SLICE"
-        | "ARRAY_FILTER" | "RANGE_INTERSECT" => call
+        | "LAG" | "LEAD" | "SAFE_NEGATE" | "ARRAY_REVERSE" | "ARRAY_SLICE" | "ARRAY_FILTER"
+        | "RANGE_INTERSECT" | "MAX_BY" | "MIN_BY" | "PERCENTILE_DISC" => call
             .args
             .first()
             .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx)),
-        "ROUND" | "TRUNC" => {
-            let arg0 = call
-                .args
-                .first()
-                .map_or(BqType::Float64, |a| infer_expr_type(&a.expr, row, ctx));
-            if matches!(arg0, BqType::Numeric | BqType::BigNumeric) {
-                arg0
-            } else {
-                BqType::Float64
-            }
+        "ABS" | "SIGN" => call
+            .args
+            .first()
+            .map(|a| infer_expr_type(&a.expr, row, ctx))
+            .filter(|ty| *ty != BqType::UntypedNull)
+            .unwrap_or(BqType::Int64),
+        "ERROR" => BqType::UntypedNull,
+        "ROUND" | "TRUNC" | "AVG" | "CEIL" | "CEILING" | "FLOOR" | "SQRT" | "CBRT" | "EXP"
+        | "LN" | "LOG" | "LOG10" | "POW" | "POWER" | "SAFE_DIVIDE" => {
+            infer_supertype(call.args.iter().map(|a| &a.expr), row, ctx)
+                .filter(|ty| matches!(ty, BqType::Numeric | BqType::BigNumeric))
+                .unwrap_or(BqType::Float64)
         }
-        "IFNULL" | "NULLIF" | "IF" | "COALESCE" | "ARRAY_AGG" | "APPROX_QUANTILES" | "GREATEST"
-        | "LEAST" | "SAFE_ADD" | "SAFE_SUBTRACT" | "SAFE_MULTIPLY" | "DIV" | "MOD"
+        "RANGE" | "IFNULL" | "NULLIF" | "IF" | "COALESCE" | "ARRAY_AGG" | "APPROX_QUANTILES"
+        | "GREATEST" | "LEAST" | "SAFE_ADD" | "SAFE_SUBTRACT" | "SAFE_MULTIPLY" | "DIV" | "MOD"
         | "ARRAY_CONCAT" | "ARRAY_FIRST" | "ARRAY_LAST" | "GENERATE_ARRAY" | "RANGE_START"
         | "RANGE_END" | "JSON_QUERY" | "JSON_EXTRACT" | "JSON_QUERY_ARRAY"
-        | "JSON_EXTRACT_ARRAY" | "SPLIT" => infer_polymorphic_fn_type(&upper, call, row, ctx),
-        _ => lookup_udf_return_type(&call.name, ctx).unwrap_or(BqType::String),
+        | "JSON_EXTRACT_ARRAY" | "SPLIT" | "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => {
+            infer_polymorphic_fn_type(&upper, call, row, ctx)
+        }
+        _ => lookup_udf_return_type(call, row, ctx).unwrap_or(BqType::String),
     }
 }
 
@@ -321,12 +342,15 @@ fn infer_fixed_fn_type(upper: &str) -> Option<BqType> {
         | "SHA512"
         | "FROM_BASE64"
         | "FROM_HEX"
+        | "FROM_BASE32"
+        | "HLL_COUNT.INIT"
+        | "HLL_COUNT.MERGE_PARTIAL"
+        | "NET.IPV4_FROM_INT64"
         | "CODE_POINTS_TO_BYTES"
         | "NET.IP_FROM_STRING"
         | "NET.SAFE_IP_FROM_STRING" => Some(BqType::Bytes),
-        "PARSE_JSON" | "TO_JSON" | "JSON_OBJECT" | "JSON_ARRAY" | "JSON_SET" | "JSON_REMOVE" => {
-            Some(BqType::Json)
-        }
+        "PARSE_JSON" | "TO_JSON" | "JSON_OBJECT" | "JSON_ARRAY" | "JSON_SET" | "JSON_REMOVE"
+        | "JSON_STRIP_NULLS" => Some(BqType::Json),
         "ST_GEOGPOINT" | "ST_GEOGFROMTEXT" => Some(BqType::Geography),
         "JSON_KEYS" | "JSON_VALUE_ARRAY" | "JSON_EXTRACT_STRING_ARRAY" | "REGEXP_EXTRACT_ALL" => {
             BqType::array(BqType::String).ok()
@@ -370,17 +394,21 @@ fn infer_fixed_scalar_type(upper: &str) -> Option<BqType> {
         | "TIME_DIFF"
         | "FARM_FINGERPRINT"
         | "RANGE_BUCKET"
-        | "SIGN"
+        | "EDIT_DISTANCE"
+        | "LAX_INT64"
+        | "NET.IPV4_TO_INT64"
+        | "HLL_COUNT.EXTRACT"
+        | "HLL_COUNT.MERGE"
         | "INT64" => Some(BqType::Int64),
-        "AVG" | "PERCENT_RANK" | "CUME_DIST" | "IEEE_DIVIDE" | "SAFE_DIVIDE" | "SQRT" | "CBRT"
-        | "CEIL" | "CEILING" | "FLOOR" | "POW" | "POWER" | "LN" | "LOG" | "LOG10" | "EXP"
-        | "RAND" | "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" | "DEGREES" | "RADIANS"
-        | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
-        | "CORR" | "COVAR_POP" | "COVAR_SAMP" | "ST_DISTANCE" | "FLOAT64" => Some(BqType::Float64),
+        "PERCENT_RANK" | "CUME_DIST" | "IEEE_DIVIDE" | "RAND" | "COT" | "COTH" | "CSC" | "CSCH"
+        | "SEC" | "SECH" | "DEGREES" | "RADIANS" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
+        | "VARIANCE" | "VAR_POP" | "VAR_SAMP" | "CORR" | "COVAR_POP" | "COVAR_SAMP"
+        | "ST_DISTANCE" | "FLOAT64" | "LAX_FLOAT64" | "PERCENTILE_CONT" | "ACOS" | "ACOSH"
+        | "ASIN" | "ASINH" | "ATAN" | "ATAN2" | "ATANH" | "COS" | "COSH" | "SIN" | "SINH"
+        | "TAN" | "TANH" => Some(BqType::Float64),
         "LOGICAL_AND" | "LOGICAL_OR" | "STARTS_WITH" | "ENDS_WITH" | "REGEXP_CONTAINS"
-        | "RANGE_CONTAINS" | "RANGE_OVERLAPS" | "ST_CONTAINS" | "ST_WITHIN" | "SEARCH" | "BOOL" => {
-            Some(BqType::Bool)
-        }
+        | "RANGE_CONTAINS" | "RANGE_OVERLAPS" | "ST_CONTAINS" | "ST_WITHIN" | "SEARCH" | "BOOL"
+        | "LAX_BOOL" | "CONTAINS_SUBSTR" => Some(BqType::Bool),
         _ => None,
     }
 }
@@ -393,32 +421,20 @@ fn infer_polymorphic_fn_type(
 ) -> BqType {
     match upper {
         "IFNULL" | "NULLIF" | "DIV" | "MOD" | "SAFE_ADD" | "SAFE_SUBTRACT" | "SAFE_MULTIPLY" => {
-            let tys: Vec<BqType> = call
-                .args
-                .iter()
-                .take(2)
-                .map(|a| infer_expr_type(&a.expr, row, ctx))
-                .collect();
-            common_supertype(&tys).unwrap_or(BqType::UntypedNull)
+            infer_supertype(call.args.iter().take(2).map(|a| &a.expr), row, ctx)
+                .unwrap_or(BqType::UntypedNull)
         }
-        "IF" => {
-            let t = call
-                .args
-                .get(1)
-                .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx));
-            let f = call
-                .args
-                .get(2)
-                .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx));
-            common_supertype(&[t, f]).unwrap_or(BqType::UntypedNull)
-        }
+        "RANGE" => match infer_supertype(call.args.iter().map(|a| &a.expr), row, ctx) {
+            Some(BqType::Date) => BqType::Range(RangeElementType::Date),
+            Some(BqType::Datetime) => BqType::Range(RangeElementType::Datetime),
+            Some(BqType::Timestamp) => BqType::Range(RangeElementType::Timestamp),
+            _ => BqType::UntypedNull,
+        },
+        "IF" => infer_supertype(call.args.iter().skip(1).map(|a| &a.expr), row, ctx)
+            .unwrap_or(BqType::UntypedNull),
         "COALESCE" | "GREATEST" | "LEAST" | "ARRAY_CONCAT" => {
-            let tys: Vec<BqType> = call
-                .args
-                .iter()
-                .map(|a| infer_expr_type(&a.expr, row, ctx))
-                .collect();
-            common_supertype(&tys).unwrap_or(BqType::UntypedNull)
+            infer_supertype(call.args.iter().map(|a| &a.expr), row, ctx)
+                .unwrap_or(BqType::UntypedNull)
         }
         "ARRAY_AGG" | "APPROX_QUANTILES" => {
             let el = call
@@ -426,6 +442,23 @@ fn infer_polymorphic_fn_type(
                 .first()
                 .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx));
             BqType::array(el).unwrap_or(BqType::UntypedNull)
+        }
+        "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => {
+            let arg_ty = |idx: usize| {
+                call.args
+                    .get(idx)
+                    .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx))
+            };
+            let (name, ty) = if upper == "APPROX_TOP_COUNT" {
+                ("count", BqType::Int64)
+            } else {
+                ("sum", arg_ty(1))
+            };
+            BqType::array(BqType::Struct(vec![
+                StructField::named("value", arg_ty(0)),
+                StructField::named(name, ty),
+            ]))
+            .unwrap_or(BqType::UntypedNull)
         }
         "ARRAY_FIRST" | "ARRAY_LAST" => {
             let arg0 = call
@@ -439,13 +472,8 @@ fn infer_polymorphic_fn_type(
             }
         }
         "GENERATE_ARRAY" => {
-            let tys: Vec<BqType> = call
-                .args
-                .iter()
-                .take(2)
-                .map(|a| infer_expr_type(&a.expr, row, ctx))
-                .collect();
-            let el = common_supertype(&tys).unwrap_or(BqType::Int64);
+            let el = infer_supertype(call.args.iter().map(|a| &a.expr), row, ctx)
+                .unwrap_or(BqType::Int64);
             let elem = if matches!(el, BqType::UntypedNull) {
                 BqType::Int64
             } else {

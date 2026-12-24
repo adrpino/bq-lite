@@ -11,6 +11,8 @@ pub(super) struct Parser {
     depth: usize,
     pending_gt: usize,
     source: String,
+    /// Inside `EXCEPTION WHEN ERROR THEN`, where `RAISE` alone is allowed.
+    pub(super) in_handler: bool,
 }
 
 impl Parser {
@@ -22,6 +24,7 @@ impl Parser {
             depth: 0,
             pending_gt: 0,
             source: String::new(),
+            in_handler: false,
         }
     }
 
@@ -33,6 +36,7 @@ impl Parser {
             depth: 0,
             pending_gt: 0,
             source,
+            in_handler: false,
         }
     }
 

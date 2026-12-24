@@ -9,6 +9,8 @@ pub(super) const RANGE_NET_FUNCTIONS: &[&str] = &[
     "NET.HOST",
     "NET.IP_FROM_STRING",
     "NET.IP_TO_STRING",
+    "NET.IPV4_FROM_INT64",
+    "NET.IPV4_TO_INT64",
     "NET.PUBLIC_SUFFIX",
     "NET.REG_DOMAIN",
     "NET.SAFE_IP_FROM_STRING",
@@ -35,6 +37,8 @@ pub(super) fn eval_range_net_fn(name: &str, args: Vec<BqValue>) -> BqResult<Opti
         "NET.IP_FROM_STRING" => eval_ip_from_str(args, false).map(Some),
         "NET.SAFE_IP_FROM_STRING" => eval_ip_from_str(args, true).map(Some),
         "NET.IP_TO_STRING" => eval_ip_to_str(args).map(Some),
+        "NET.IPV4_FROM_INT64" => eval_ipv4_from_int(&args).map(Some),
+        "NET.IPV4_TO_INT64" => eval_ipv4_to_int(&args).map(Some),
         "NET.HOST" => eval_net_host(args).map(Some),
         "NET.PUBLIC_SUFFIX" => eval_net_suffix(args).map(Some),
         "NET.REG_DOMAIN" => eval_net_reg_domain(args).map(Some),
@@ -242,6 +246,39 @@ fn eval_ip_from_str(args: Vec<BqValue>, safe: bool) -> BqResult<BqValue> {
         Ok(IpAddr::V6(v6)) => Ok(BqValue::Bytes(v6.octets().to_vec())),
         Err(_) if safe => Ok(BqValue::Null),
         Err(_) => Err(BqError::semantic(format!("Invalid IP address: '{s}'"))),
+    }
+}
+
+fn eval_ipv4_to_int(args: &[BqValue]) -> BqResult<BqValue> {
+    match args {
+        [BqValue::Null] => Ok(BqValue::Null),
+        [BqValue::Bytes(raw)] => {
+            let octets = <[u8; 4]>::try_from(raw.as_slice()).map_err(|_| {
+                BqError::semantic(format!(
+                    "NET.IPV4_TO_INT64() encountered a non-IPv4 address. Expected 4 bytes but got {}",
+                    raw.len()
+                ))
+            })?;
+            Ok(BqValue::Int64(u32::from_be_bytes(octets).into()))
+        }
+        _ => Err(BqError::query("NET.IPV4_TO_INT64 expects BYTES")),
+    }
+}
+
+/// Negative numbers are the signed form of the same 32 bits.
+fn eval_ipv4_from_int(args: &[BqValue]) -> BqResult<BqValue> {
+    match args {
+        [BqValue::Null] => Ok(BqValue::Null),
+        [BqValue::Int64(n)] => u32::try_from(*n)
+            .map(u32::to_be_bytes)
+            .or_else(|_| i32::try_from(*n).map(i32::to_be_bytes))
+            .map(|octets| BqValue::Bytes(octets.to_vec()))
+            .map_err(|_| {
+                BqError::semantic(format!(
+                    "NET.IPV4_FROM_INT64() encountered an invalid integer IP. Expected range: [-0x80000000, 0xFFFFFFFF]; got {n}"
+                ))
+            }),
+        _ => Err(BqError::query("NET.IPV4_FROM_INT64 expects INT64")),
     }
 }
 

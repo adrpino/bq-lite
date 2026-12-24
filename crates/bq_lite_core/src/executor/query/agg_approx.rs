@@ -404,7 +404,7 @@ pub(super) fn eval_approx_count_distinct(
     ))
 }
 
-fn sort_approx_values(vals: &mut [BqValue]) -> BqResult<()> {
+pub(super) fn sort_approx_values(vals: &mut [BqValue]) -> BqResult<()> {
     let mut sort_err: Option<Box<BqError>> = None;
     vals.sort_by(|a, b| {
         if sort_err.is_some() {

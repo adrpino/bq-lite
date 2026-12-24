@@ -66,6 +66,7 @@ fn clone_local_ctx<'ctx>(ctx: &ExecContext<'ctx>) -> ExecContext<'ctx> {
         params: ctx.params.clone(),
         positional_params: ctx.positional_params.clone(),
         vars: ctx.vars.clone(),
+        var_types: ctx.var_types.clone(),
         sys_vars: ctx.sys_vars.clone(),
         outer_rows: ctx.outer_rows.clone(),
         now: ctx.now,

@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-core"
-version = "0.2.107"
+version = "0.2.108"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -462,6 +462,7 @@ dependencies = [
  "chrono-tz",
  "csv",
  "flate2",
+ "icu_normalizer 2.4.0",
  "md-5",
  "num-bigint",
  "num-integer",
@@ -483,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-server"
-version = "0.2.107"
+version = "0.2.108"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -507,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "bq-lite-test-support"
-version = "0.2.107"
+version = "0.2.108"
 dependencies = [
  "bq-lite-core",
 ]
@@ -1191,6 +1192,9 @@ dependencies = [
  "icu_properties 2.4.0",
  "icu_provider 2.4.0",
  "smallvec",
+ "utf16_iter",
+ "utf8_iter",
+ "write16",
  "zerovec 0.11.9",
 ]
 

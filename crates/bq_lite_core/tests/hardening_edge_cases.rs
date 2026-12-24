@@ -77,7 +77,7 @@ fn js_udf_isolates_globals_preserves_return_type_and_caches() {
          CREATE FUNCTION jiso.leak() RETURNS INT64 LANGUAGE js AS 'globalThis.c = (globalThis.c || 0) + 1; return globalThis.c;';
          CREATE FUNCTION jiso.dirty_err() RETURNS INT64 LANGUAGE js AS 'globalThis.c = 999; throw new Error(\"boom\");';
          CREATE FUNCTION jiso.undef() RETURNS INT64 LANGUAGE js AS 'let a = 1;';
-         CREATE FUNCTION jiso.inc(x INT64) RETURNS INT64 LANGUAGE js AS 'return x + 1;';",
+         CREATE FUNCTION jiso.inc(x INT64) RETURNS INT64 LANGUAGE js AS 'return Number(x) + 1;';",
     )
     .unwrap();
 
@@ -607,10 +607,10 @@ fn issue_32_timestamp_functions_accept_date_and_datetime_arguments() {
         .unwrap();
     assert_eq!(qr.rows[0][0], BqValue::Int64(1));
     assert_eq!(qr.rows[0][1], BqValue::Int64(1));
-    assert_eq!(qr.rows[0][2].to_string(), "2026-01-02 00:00:00 UTC");
-    assert_eq!(qr.rows[0][3].to_string(), "2026-01-01 00:00:00 UTC");
-    assert_eq!(qr.rows[0][4].to_string(), "2026-01-01 00:00:00 UTC");
-    assert_eq!(qr.rows[0][5].to_string(), "2026-01-15 00:00:00 UTC");
-    assert_eq!(qr.rows[0][6].to_string(), "2026-01-01 03:00:00 UTC");
+    assert_eq!(qr.rows[0][2].to_string(), "2026-01-02 00:00:00+00");
+    assert_eq!(qr.rows[0][3].to_string(), "2026-01-01 00:00:00+00");
+    assert_eq!(qr.rows[0][4].to_string(), "2026-01-01 00:00:00+00");
+    assert_eq!(qr.rows[0][5].to_string(), "2026-01-15 00:00:00+00");
+    assert_eq!(qr.rows[0][6].to_string(), "2026-01-01 03:00:00+00");
     assert_eq!(qr.rows[0][7], BqValue::Int64(2));
 }

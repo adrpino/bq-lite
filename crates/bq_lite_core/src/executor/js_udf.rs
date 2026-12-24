@@ -12,10 +12,10 @@ use parking_lot::Mutex;
 
 use crate::ast::{DataTypeAst, RoutineParam};
 use crate::error::{BqError, BqResult};
-use crate::types::coercion::coerce_value;
+use crate::types::coercion::{cast_value, coerce_value};
 use crate::types::{BqStructFieldValue, BqType, BqValue, StructField};
 
-const MAX_SAFE_JS_INT: i64 = 9_007_199_254_740_991;
+const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_JS_INT_F64: f64 = 9_007_199_254_740_991.0;
 const LOOP_ITERATION_LIMIT: u64 = 1_000_000;
 const RECURSION_LIMIT: usize = 128;
@@ -284,16 +284,15 @@ fn bq_to_js(val: &BqValue, ctx: &mut Context) -> BqResult<JsValue> {
     match val {
         BqValue::Null => Ok(JsValue::null()),
         BqValue::Bool(b) => Ok(JsValue::new(*b)),
-        BqValue::Int64(n) => {
-            if (-MAX_SAFE_JS_INT..=MAX_SAFE_JS_INT).contains(n) {
-                Ok(JsValue::new(*n as f64))
-            } else {
-                Ok(JsValue::new(JsString::from(n.to_string())))
-            }
-        }
+        BqValue::Int64(n) => Ok(JsValue::new(JsString::from(n.to_string()))),
         BqValue::Float64(f) => Ok(JsValue::new(*f)),
-        BqValue::Numeric(n) => Ok(JsValue::new(n.to_f64())),
-        BqValue::BigNumeric(n) => Ok(JsValue::new(JsString::from(n.to_string()))),
+        BqValue::Numeric(_) | BqValue::BigNumeric(_) => {
+            let text = val.to_string();
+            Ok(match text.parse::<i64>() {
+                Ok(n) if n.unsigned_abs() <= MAX_SAFE_JS_INT => JsValue::new(n as f64),
+                _ => JsValue::new(JsString::from(text)),
+            })
+        }
         BqValue::String(s) | BqValue::Geography(s) => Ok(JsValue::new(JsString::from(s.as_str()))),
         BqValue::Bytes(bytes) => {
             let arr = js_err(
@@ -401,6 +400,9 @@ fn js_to_bq_typed(
         | BqType::Geography
         | BqType::Range(_) => {
             let raw = js_to_bq_dynamic(val, ctx, depth)?;
+            if matches!(raw, BqValue::String(_)) && matches!(ty, BqType::Int64 | BqType::Float64) {
+                return cast_value(raw, ty);
+            }
             coerce_value(raw, ty)
         }
     }

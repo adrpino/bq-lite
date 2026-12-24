@@ -197,7 +197,7 @@ pub struct CreateProcedureStmt {
     pub name: ObjectName,
     pub params: Vec<RoutineParam>,
     pub options: Vec<OptionEntry>,
-    pub body: Vec<super::Statement>,
+    pub body: Vec<super::SpannedStatement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

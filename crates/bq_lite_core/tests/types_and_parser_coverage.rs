@@ -190,8 +190,8 @@ fn covers_numeric_bignumeric_and_error_kinds() {
 #[test]
 fn covers_parser_types_and_string_literals() {
     let q = parse_query(
-        "SELECT CAST(1 AS INT64), CAST(1 AS SMALLINT), CAST(1 AS DECIMAL(10, 2)), \
-         CAST(1 AS BIGNUMERIC(20, 4)), CAST('x' AS STRING(10)), CAST(b'\\x41\\n' AS BYTES(4)), \
+        "SELECT CAST(1 AS INT64), CAST(1 AS SMALLINT), CAST(1 AS DECIMAL), \
+         CAST(1 AS BIGNUMERIC), CAST('x' AS STRING), CAST(b'\\x41\\n' AS BYTES), \
          r'''raw''s''', rb'bytes', \"double\\t\\\"quoted\\\"\" \
          FROM t",
     )

@@ -9,6 +9,7 @@ mod agg_stream;
 mod agg_stream_eval;
 mod agg_stream_fuse;
 mod agg_stream_plan;
+mod agg_top;
 mod bucket_eval;
 mod chunk_source;
 mod correlated_check;
@@ -18,6 +19,7 @@ mod cte;
 mod cte_inline;
 mod cte_refs;
 mod exec_util;
+pub(in crate::executor) use agg_top::eval_hll_extract;
 pub(in crate::executor) use exec_util::hash_row_cols;
 mod from;
 mod from_unnest;
@@ -32,6 +34,7 @@ mod joins_hash;
 mod joins_hash_or;
 mod joins_using;
 mod joins_using_types;
+mod key_types;
 mod pipe;
 mod pipe_ops;
 mod pivot;
@@ -56,6 +59,7 @@ mod window_dedup_match;
 mod window_dedup_prune;
 mod window_fns;
 mod window_frames;
+mod window_percentile;
 
 use crate::ast::{Expr, OrderByExpr, Query, Select, SelectAsKind, SelectItem, SetExpr};
 use crate::error::{BqError, BqResult};
@@ -92,7 +96,7 @@ use from::eval_from_clause_with_filter;
 use pipe::execute_query_with_pipes;
 use project::{has_untyped_null, project_eval_rows};
 use schema::infer_select_columns;
-use set_ops::{execute_set_op, string_literal_columns};
+use set_ops::{execute_set_op, literal_columns};
 use sort::{
     apply_limit_offset, apply_order_by, apply_order_by_with_source, eval_limit_offset_bounds,
     merge_proj_and_source, order_by_resolved_by_projection,
@@ -112,6 +116,7 @@ pub(super) fn execute_query(query: &Query, ctx: &ExecContext<'_>) -> BqResult<Qu
         params: ctx.params.clone(),
         positional_params: ctx.positional_params.clone(),
         vars: ctx.vars.clone(),
+        var_types: ctx.var_types.clone(),
         sys_vars: ctx.sys_vars.clone(),
         outer_rows: ctx.outer_rows.clone(),
         now: ctx.now,
@@ -168,8 +173,8 @@ pub(super) fn execute_set_expr(expr: &SetExpr, ctx: &ExecContext<'_>) -> BqResul
         } => {
             let l = execute_set_expr(left, ctx)?;
             let r = execute_set_expr(right, ctx)?;
-            let l_lits = string_literal_columns(left);
-            let r_lits = string_literal_columns(right);
+            let l_lits = literal_columns(left);
+            let r_lits = literal_columns(right);
             execute_set_op(*op, *quantifier, correspondence, l, r, (&l_lits, &r_lits))
         }
         SetExpr::Values(rows_expr) => eval_values_expr(rows_expr, ctx),
@@ -519,14 +524,7 @@ fn dedup_eval_rows_with_sources(
     for row in &projected {
         for col in row.iter_cols() {
             let ty = col.value.infer_type().unwrap_or_else(|_| col.ty.clone());
-            if matches!(ty, BqType::Array(_) | BqType::Json)
-                || matches!(col.ty, BqType::Array(_) | BqType::Json)
-            {
-                return Err(BqError::query(format!(
-                    "SELECT DISTINCT is not supported on expressions of type {}",
-                    col.ty
-                )));
-            }
+            key_types::check_distinct_column(col.name, &ty)?;
         }
     }
     let mut out_proj: Vec<EvalRow> = Vec::with_capacity(projected.len());

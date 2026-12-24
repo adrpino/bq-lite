@@ -163,7 +163,7 @@ fn issue_11_round_and_scalar_null_return_types() {
                ABS(CAST(NULL AS INT64)) AS abs_i,
                CEIL(CAST(NULL AS FLOAT64)) AS ceil_f,
                FLOOR(CAST(NULL AS FLOAT64)) AS floor_f,
-               SIGN(CAST(NULL AS FLOAT64)) AS sign_i",
+               SIGN(CAST(NULL AS FLOAT64)) AS sign_f",
         )
         .unwrap();
     assert_eq!(num_qr.columns[0].ty, BqType::Numeric);
@@ -176,7 +176,7 @@ fn issue_11_round_and_scalar_null_return_types() {
     assert_eq!(num_qr.columns[5].ty, BqType::Int64);
     assert_eq!(num_qr.columns[6].ty, BqType::Float64);
     assert_eq!(num_qr.columns[7].ty, BqType::Float64);
-    assert_eq!(num_qr.columns[8].ty, BqType::Int64);
+    assert_eq!(num_qr.columns[8].ty, BqType::Float64);
 
     // CTAS on empty table writes exact FLOAT64 schema to INFORMATION_SCHEMA.COLUMNS
     eng.exec_script(

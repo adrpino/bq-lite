@@ -1,11 +1,16 @@
+mod bitwise;
+mod call_args;
 mod calls;
 mod case_coerce;
 mod cast_fmt;
+mod cast_temporal;
 mod exists_decorr;
 mod exists_scope;
 mod in_list_cache;
 mod lambda;
+mod literal_types;
 mod literals;
+mod number_format;
 mod ops;
 mod scalar_decorr;
 mod scalar_decorr_index;
@@ -19,10 +24,7 @@ use crate::types::coercion::cast_value;
 use crate::types::BqValue;
 
 use calls::{eval_array_literal, eval_function_expr, eval_struct_literal};
-pub(super) use calls::{
-    is_date_part_arg_pos, lookup_udf_return_type, validate_date_add_sub_interval_unit,
-    validate_json_extract_path,
-};
+pub(super) use calls::{is_date_part_arg_pos, lookup_udf_return_type, validate_json_extract_path};
 use case_coerce::eval_case_expr;
 pub(in crate::executor) use case_coerce::{coerce_to_expr_supertype, coerce_to_expr_supertype_ref};
 pub(super) use lambda::infer_expr_col_name;
@@ -30,6 +32,7 @@ pub(super) use ops::{
     combine_logical, compare_values, eval_binary, eval_is_test, eval_unary, to_opt_bool,
     values_distinct_eq, values_equal,
 };
+pub(in crate::executor) use ops::{operator_text, reject_arrays};
 pub(in crate::executor) use subquery::eval_like_quantified_values;
 use subquery::{
     eval_extract, eval_in_expr, eval_like_quantified_expr, eval_subscript, eval_with_expr,
@@ -66,6 +69,15 @@ pub(super) fn eval_in_values(
 pub(super) fn like_match_values(text: &str, pattern: &str) -> bool {
     literals::eval_like(text, pattern)
 }
+
+pub(in crate::executor) use call_args::{
+    arrange_args, eval_call_args, eval_static_call, normalization_mode,
+};
+pub(in crate::executor) use literal_types::{
+    adapt_literal_operands, adapt_literal_types, adapt_literal_values, cast_float_literal,
+    is_float_literal_expr,
+};
+pub(in crate::executor) use literals::apply_type_params;
 
 pub(super) fn eval_expr(expr: &Expr, row: &EvalRow, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
     eval_expr_ref(expr, RowRef::Single(row), ctx)
@@ -222,6 +234,7 @@ fn eval_binary_expr(
             l = cast_value(l, &r.infer_type()?)?;
         }
     }
+    let (l, r) = adapt_literal_operands(left, right, l, r)?;
     eval_binary(op, l, r)
 }
 
@@ -246,6 +259,15 @@ fn eval_param_or_sysvar(expr: &Expr, ctx: &ExecContext<'_>) -> BqResult<BqValue>
                 || {
                     if lower == "time_zone" {
                         Ok(BqValue::String(ctx.governance.default_time_zone.clone()))
+                    } else if lower == "project_id" {
+                        Ok(BqValue::String(ctx.catalog.default_project().to_owned()))
+                    } else if lower == "dataset_id" {
+                        Ok(ctx
+                            .catalog
+                            .default_dataset()
+                            .map_or(BqValue::Null, |ds| BqValue::String(ds.to_owned())))
+                    } else if lower.starts_with("error.") {
+                        Ok(BqValue::Null)
                     } else {
                         Err(BqError::query(format!("Unknown system variable @@{name}")))
                     }
@@ -485,6 +507,7 @@ fn eval_between(
             h = cast_value(h, tty)?;
         }
     }
+    reject_arrays("BETWEEN", &v)?;
     let ge_low = eval_binary(crate::ast::BinaryOp::Gte, v.clone(), l)?;
     let le_high = eval_binary(crate::ast::BinaryOp::Lte, v, h)?;
     let in_range = eval_binary(crate::ast::BinaryOp::And, ge_low, le_high)?;

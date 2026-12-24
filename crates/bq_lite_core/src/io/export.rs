@@ -108,7 +108,7 @@ pub fn export_csv_with_options(
                 if v.is_null() {
                     String::new()
                 } else {
-                    v.to_string()
+                    super::cell_text::export_text(v)
                 }
             })
             .collect();

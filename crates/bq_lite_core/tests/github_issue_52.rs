@@ -226,12 +226,12 @@ fn issue_52_offset_and_outer_and_cross_unnest_joins() {
         ]
     );
 
-    // FULL OUTER JOIN between independent UNNESTs
+    // FULL OUTER JOIN of an UNNEST with an UNNEST subquery
     let qr = eng
         .query(
             "SELECT a, b \
              FROM UNNEST([1, 2]) a \
-             FULL OUTER JOIN UNNEST([2, 3]) b ON a = b \
+             FULL OUTER JOIN (SELECT b FROM UNNEST([2, 3]) b) ON a = b \
              ORDER BY COALESCE(a, b)",
         )
         .expect("full outer unnest join failed");

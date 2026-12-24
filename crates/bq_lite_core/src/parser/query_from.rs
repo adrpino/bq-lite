@@ -33,7 +33,26 @@ pub(super) fn parse_table_with_joins(p: &mut Parser) -> BqResult<TableWithJoins>
     let mut joins = Vec::new();
     loop {
         if let Some(kind) = try_eat_join_kind(p)? {
+            let start = p.current_span();
+            let is_unnest = p.is_kw("UNNEST");
             let right = parse_table_factor(p)?;
+            if let (JoinKind::Right | JoinKind::Full, TableFactor::Unnest { .. }) = (kind, &right) {
+                let join = if kind == JoinKind::Full {
+                    "FULL"
+                } else {
+                    "RIGHT"
+                };
+                let scanned = p
+                    .source_text()
+                    .get(start.offset..)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .filter(|_| !is_unnest)
+                    .unwrap_or("UNNEST expression");
+                return Err(BqError::query(format!(
+                    "Array scan is not allowed with {join} JOIN: {scanned}"
+                ))
+                .with_span(start));
+            }
             let constraint = parse_join_constraint(p, kind)?;
             joins.push(Join {
                 kind,

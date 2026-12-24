@@ -223,7 +223,7 @@ fn issue_132_array_options_multi_key_alias_collision_and_type_errors() {
     let arr_res = engine
         .query(
             "SELECT
-               ARRAY(SELECT b.v FROM e.inner_t b WHERE b.g = a.g ORDER BY b.ord ASC),
+               TO_JSON_STRING(ARRAY(SELECT b.v FROM e.inner_t b WHERE b.g = a.g ORDER BY b.ord ASC)),
                ARRAY(SELECT b.ord FROM e.inner_t b WHERE b.g = a.g ORDER BY b.ord DESC LIMIT 1 OFFSET 1),
                ARRAY_LENGTH(ARRAY(SELECT AS STRUCT b.v, b.ord FROM e.inner_t b WHERE b.g = a.g))
              FROM e.outer_t a WHERE a.id = 1",
@@ -232,7 +232,7 @@ fn issue_132_array_options_multi_key_alias_collision_and_type_errors() {
     assert_eq!(
         arr_res.rows[0],
         vec![
-            BqValue::Array(vec![BqValue::String("a".to_string()), BqValue::Null]),
+            BqValue::String(r#"["a",null]"#.to_string()),
             BqValue::Array(vec![BqValue::Int64(1)]),
             BqValue::Int64(2),
         ]

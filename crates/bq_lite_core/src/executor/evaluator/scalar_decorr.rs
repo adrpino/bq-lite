@@ -127,6 +127,7 @@ fn make_local_ctx<'a>(ctx: &ExecContext<'a>, local_impure: &'a Cell<bool>) -> Ex
         params: ctx.params.clone(),
         positional_params: ctx.positional_params.clone(),
         vars: ctx.vars.clone(),
+        var_types: ctx.var_types.clone(),
         sys_vars: ctx.sys_vars.clone(),
         outer_rows: Vec::new(),
         now: ctx.now,

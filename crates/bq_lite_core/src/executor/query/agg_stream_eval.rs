@@ -232,6 +232,7 @@ fn update_min_max(
     if v.is_null() || *has_nan {
         return Ok(());
     }
+    super::key_types::check_min_max_arg(&v, is_min)?;
     if matches!(v, BqValue::Float64(f) if f.is_nan()) {
         *has_nan = true;
         *best = Some(v);

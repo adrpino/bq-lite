@@ -25,6 +25,12 @@ pub(super) fn validate_using_column_types(
         else {
             continue;
         };
+        if matches!(left_ty, BqType::Array(_)) {
+            return Err(BqError::query(format!(
+                "Column '{}' in USING has types that do not support equality comparison: {left_ty}",
+                col.value
+            )));
+        }
         if is_checked_scalar(left_ty)
             && is_checked_scalar(right_ty)
             && common_supertype(&[left_ty.clone(), right_ty.clone()]).is_err()
@@ -123,11 +129,7 @@ mod tests {
     #[test]
     fn untyped_missing_and_nested_columns_are_skipped() {
         let right = schema(&[("v", BqType::String)]);
-        for left_ty in [
-            BqType::UntypedNull,
-            BqType::Array(Box::new(BqType::Int64)),
-            BqType::Struct(Vec::new()),
-        ] {
+        for left_ty in [BqType::UntypedNull, BqType::Struct(Vec::new())] {
             let left = schema(&[("v", left_ty)]);
             assert!(validate_using_column_types(&using(&["v"]), &left, &right).is_ok());
         }

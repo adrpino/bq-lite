@@ -8,6 +8,7 @@ use super::eval_expr;
 #[must_use]
 pub(in crate::executor) fn infer_expr_col_name(expr: &Expr) -> Option<String> {
     match expr {
+        Expr::Ident(id) if id.value.starts_with("__win_") => None,
         Expr::Ident(id) => Some(id.value.clone()),
         Expr::CompoundIdent(parts) => parts.last().map(|id| id.value.clone()),
         Expr::FieldAccess { field, .. } => Some(field.value.clone()),

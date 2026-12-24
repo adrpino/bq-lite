@@ -103,6 +103,7 @@ pub(super) fn compare_single_order_key(
             Ordering::Less
         }),
         (false, false) => {
+            super::key_types::check_order_key(va)?;
             let a_nan = matches!(va, BqValue::Float64(f) if f.is_nan());
             let b_nan = matches!(vb, BqValue::Float64(f) if f.is_nan());
             let raw = match (a_nan, b_nan) {
@@ -157,6 +158,7 @@ pub(super) fn apply_order_by_with_source(
         for ob in order_by {
             let val =
                 eval_order_by_expr(ob, proj_row, source_rows.get(idx), &mut merged_cache, ctx)?;
+            super::key_types::check_order_key(&val)?;
             keys.push(val);
         }
         keyed.push((idx, keys));

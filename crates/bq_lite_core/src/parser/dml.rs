@@ -59,7 +59,22 @@ pub(super) fn parse_insert(p: &mut Parser) -> BqResult<InsertStmt> {
     })
 }
 
+/// `UPDATE` and `DELETE` need a condition, also when they join other tables.
+fn parse_required_where(
+    p: &mut Parser,
+    statement: &str,
+    start: crate::error::SourceSpan,
+) -> BqResult<Option<Expr>> {
+    if !p.eat_kw("WHERE") {
+        return Err(
+            BqError::query(format!("{statement} must have a WHERE clause")).with_span(start),
+        );
+    }
+    parse_expr(p).map(Some)
+}
+
 pub(super) fn parse_update(p: &mut Parser) -> BqResult<UpdateStmt> {
+    let start = p.current_span();
     p.expect_kw("UPDATE")?;
     let table = p.parse_object_name()?;
     let alias = parse_update_alias(p)?;
@@ -70,11 +85,7 @@ pub(super) fn parse_update(p: &mut Parser) -> BqResult<UpdateStmt> {
     } else {
         Vec::new()
     };
-    let where_clause = if p.eat_kw("WHERE") {
-        Some(parse_expr(p)?)
-    } else {
-        None
-    };
+    let where_clause = parse_required_where(p, "UPDATE", start)?;
     let (assert_rows_modified, returning) = parse_dml_tail_clauses(p)?;
     Ok(UpdateStmt {
         table,
@@ -138,6 +149,7 @@ fn parse_dml_value_expr(p: &mut Parser) -> BqResult<Expr> {
 }
 
 pub(super) fn parse_delete(p: &mut Parser) -> BqResult<DeleteStmt> {
+    let start = p.current_span();
     p.expect_kw("DELETE")?;
     p.eat_kw("FROM");
     let table = p.parse_object_name()?;
@@ -157,11 +169,7 @@ pub(super) fn parse_delete(p: &mut Parser) -> BqResult<DeleteStmt> {
     } else {
         Vec::new()
     };
-    let where_clause = if p.eat_kw("WHERE") {
-        Some(parse_expr(p)?)
-    } else {
-        None
-    };
+    let where_clause = parse_required_where(p, "DELETE", start)?;
     let (assert_rows_modified, returning) = parse_dml_tail_clauses(p)?;
     Ok(DeleteStmt {
         table,
