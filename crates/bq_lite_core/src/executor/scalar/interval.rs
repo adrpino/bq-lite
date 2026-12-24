@@ -3,6 +3,8 @@ use crate::error::{BqError, BqResult};
 use crate::types::{validate_bq_datetime, validate_interval, BqInterval, BqValue};
 
 const DAY_MICROS: i128 = 86_400_000_000;
+const MICRO_NANOS: i128 = 1_000;
+const DAY_NANOS: i128 = DAY_MICROS * MICRO_NANOS;
 
 pub(super) const INTERVAL_FUNCTIONS: &[&str] = &[
     "JUSTIFY_DAYS",
@@ -25,7 +27,7 @@ pub(in crate::executor) fn interval_neg(iv: BqInterval) -> BqResult<BqInterval> 
     validate_interval(
         -i128::from(iv.months),
         -i128::from(iv.days),
-        -i128::from(iv.micros),
+        -iv.time_nanos(),
     )
 }
 
@@ -33,7 +35,7 @@ pub(in crate::executor) fn interval_add(a: BqInterval, b: BqInterval) -> BqResul
     validate_interval(
         i128::from(a.months) + i128::from(b.months),
         i128::from(a.days) + i128::from(b.days),
-        i128::from(a.micros) + i128::from(b.micros),
+        a.time_nanos() + b.time_nanos(),
     )
 }
 
@@ -41,7 +43,7 @@ pub(in crate::executor) fn interval_sub(a: BqInterval, b: BqInterval) -> BqResul
     validate_interval(
         i128::from(a.months) - i128::from(b.months),
         i128::from(a.days) - i128::from(b.days),
-        i128::from(a.micros) - i128::from(b.micros),
+        a.time_nanos() - b.time_nanos(),
     )
 }
 
@@ -53,10 +55,11 @@ pub(in crate::executor) fn interval_mul_i64(iv: BqInterval, k: i64) -> BqResult<
     let d = i128::from(iv.days)
         .checked_mul(k128)
         .ok_or_else(|| BqError::semantic("INTERVAL multiplication overflow"))?;
-    let us = i128::from(iv.micros)
+    let nanos = iv
+        .time_nanos()
         .checked_mul(k128)
         .ok_or_else(|| BqError::semantic("INTERVAL multiplication overflow"))?;
-    validate_interval(m, d, us)
+    validate_interval(m, d, nanos)
 }
 
 #[expect(
@@ -81,17 +84,21 @@ pub(in crate::executor) fn interval_mul_f64(iv: BqInterval, k: f64) -> BqResult<
     let us_f = d_frac.mul_add(DAY_MICROS as f64, (iv.micros as f64) * k);
     let us_whole = us_f.trunc();
 
-    validate_interval(m_whole as i128, d_whole as i128, us_whole as i128)
+    validate_interval(
+        m_whole as i128,
+        d_whole as i128,
+        us_whole as i128 * MICRO_NANOS,
+    )
 }
 
 pub(in crate::executor) fn interval_div_i64(iv: BqInterval, divisor: i64) -> BqResult<BqInterval> {
     if divisor == 0 {
-        return Err(BqError::semantic("division by zero"));
+        return Err(BqError::semantic("Interval division by zero"));
     }
     interval_div_i128(
         i128::from(iv.months),
         i128::from(iv.days),
-        i128::from(iv.micros),
+        iv.time_nanos(),
         i128::from(divisor),
     )
 }
@@ -114,39 +121,39 @@ pub(in crate::executor) fn interval_div_f64(iv: BqInterval, divisor: f64) -> BqR
     let d_frac = d_f - d_whole;
 
     let us_f = d_frac.mul_add(DAY_MICROS as f64, (iv.micros as f64) / divisor);
-    validate_interval(m_whole as i128, d_whole as i128, us_f.trunc() as i128)
+    validate_interval(
+        m_whole as i128,
+        d_whole as i128,
+        us_f.trunc() as i128 * MICRO_NANOS,
+    )
 }
 
-fn interval_div_i128(
-    months: i128,
-    days: i128,
-    micros: i128,
-    divisor: i128,
-) -> BqResult<BqInterval> {
+fn interval_div_i128(months: i128, days: i128, nanos: i128, divisor: i128) -> BqResult<BqInterval> {
     let m_q = months / divisor;
     let m_r = months % divisor;
     let days_total = days + m_r * 30;
     let d_q = days_total / divisor;
     let d_r = days_total % divisor;
-    let us_total = micros + d_r * DAY_MICROS;
-    let us_q = us_total / divisor;
-    validate_interval(m_q, d_q, us_q)
+    let time_total = nanos + d_r * DAY_NANOS;
+    // The result has whole microseconds.
+    let micros = time_total / divisor / MICRO_NANOS;
+    validate_interval(m_q, d_q, micros * MICRO_NANOS)
 }
 
 /// Sums a non-empty list of `INTERVAL` values in `i128` to avoid intermediate overflow.
 pub(in crate::executor) fn sum_intervals(vals: &[BqValue]) -> BqResult<BqValue> {
     let mut months: i128 = 0;
     let mut days: i128 = 0;
-    let mut micros: i128 = 0;
+    let mut nanos: i128 = 0;
     for v in vals {
         let BqValue::Interval(iv) = v else {
             return Err(BqError::query("SUM(INTERVAL) received non-INTERVAL value"));
         };
         months += i128::from(iv.months);
         days += i128::from(iv.days);
-        micros += i128::from(iv.micros);
+        nanos += iv.time_nanos();
     }
-    validate_interval(months, days, micros).map(BqValue::Interval)
+    validate_interval(months, days, nanos).map(BqValue::Interval)
 }
 
 /// Averages a non-empty list of `INTERVAL` values in `i128` with month -> day -> micro carry.
@@ -154,16 +161,16 @@ pub(in crate::executor) fn avg_intervals(vals: &[BqValue]) -> BqResult<BqValue> 
     let count = i128::try_from(vals.len()).unwrap_or(1);
     let mut months: i128 = 0;
     let mut days: i128 = 0;
-    let mut micros: i128 = 0;
+    let mut nanos: i128 = 0;
     for v in vals {
         let BqValue::Interval(iv) = v else {
             return Err(BqError::query("AVG(INTERVAL) received non-INTERVAL value"));
         };
         months += i128::from(iv.months);
         days += i128::from(iv.days);
-        micros += i128::from(iv.micros);
+        nanos += iv.time_nanos();
     }
-    interval_div_i128(months, days, micros, count).map(BqValue::Interval)
+    interval_div_i128(months, days, nanos, count).map(BqValue::Interval)
 }
 
 pub(in crate::executor) fn extract_interval_part(
@@ -180,6 +187,7 @@ pub(in crate::executor) fn extract_interval_part(
         "SECOND" => (iv.micros % 60_000_000) / 1_000_000,
         "MILLISECOND" => (iv.micros % 1_000_000) / 1_000,
         "MICROSECOND" => iv.micros % 1_000_000,
+        "NANOSECOND" => iv.micros % 1_000_000 * 1_000 + i64::from(iv.nanos),
         _ => {
             return Err(BqError::query(format!(
                 "Unsupported EXTRACT part '{raw_part}' for INTERVAL"
@@ -207,10 +215,10 @@ fn eval_make_interval(args: &[BqValue]) -> BqResult<BqValue> {
     }
     let months = i128::from(nums[0]) * 12 + i128::from(nums[1]);
     let days = i128::from(nums[2]);
-    let micros = i128::from(nums[3]) * 3_600_000_000
-        + i128::from(nums[4]) * 60_000_000
-        + i128::from(nums[5]) * 1_000_000;
-    validate_interval(months, days, micros).map(BqValue::Interval)
+    let nanos = i128::from(nums[3]) * 3_600_000_000_000
+        + i128::from(nums[4]) * 60_000_000_000
+        + i128::from(nums[5]) * 1_000_000_000;
+    validate_interval(months, days, nanos).map(BqValue::Interval)
 }
 
 fn eval_justify_days(args: &[BqValue]) -> BqResult<BqValue> {
@@ -232,7 +240,7 @@ fn eval_justify_days(args: &[BqValue]) -> BqResult<BqValue> {
         months += 1;
         rem_days -= 30;
     }
-    validate_interval(months, rem_days, i128::from(iv.micros)).map(BqValue::Interval)
+    validate_interval(months, rem_days, iv.time_nanos()).map(BqValue::Interval)
 }
 
 fn eval_justify_hours(args: &[BqValue]) -> BqResult<BqValue> {
@@ -245,16 +253,16 @@ fn eval_justify_hours(args: &[BqValue]) -> BqResult<BqValue> {
     let BqValue::Interval(iv) = arg else {
         return Err(BqError::query("JUSTIFY_HOURS expects INTERVAL"));
     };
-    let mut days = i128::from(iv.days) + i128::from(iv.micros) / DAY_MICROS;
-    let mut rem_micros = i128::from(iv.micros) % DAY_MICROS;
-    if days > 0 && rem_micros < 0 {
+    let mut days = i128::from(iv.days) + iv.time_nanos() / DAY_NANOS;
+    let mut rem_nanos = iv.time_nanos() % DAY_NANOS;
+    if days > 0 && rem_nanos < 0 {
         days -= 1;
-        rem_micros += DAY_MICROS;
-    } else if days < 0 && rem_micros > 0 {
+        rem_nanos += DAY_NANOS;
+    } else if days < 0 && rem_nanos > 0 {
         days += 1;
-        rem_micros -= DAY_MICROS;
+        rem_nanos -= DAY_NANOS;
     }
-    validate_interval(i128::from(iv.months), days, rem_micros).map(BqValue::Interval)
+    validate_interval(i128::from(iv.months), days, rem_nanos).map(BqValue::Interval)
 }
 
 fn eval_justify_interval(args: &[BqValue]) -> BqResult<BqValue> {
@@ -267,31 +275,31 @@ fn eval_justify_interval(args: &[BqValue]) -> BqResult<BqValue> {
     let BqValue::Interval(iv) = arg else {
         return Err(BqError::query("JUSTIFY_INTERVAL expects INTERVAL"));
     };
-    let mut days = i128::from(iv.days) + i128::from(iv.micros) / DAY_MICROS;
-    let mut micros = i128::from(iv.micros) % DAY_MICROS;
+    let mut days = i128::from(iv.days) + iv.time_nanos() / DAY_NANOS;
+    let mut nanos = iv.time_nanos() % DAY_NANOS;
     let mut months = i128::from(iv.months) + days / 30;
     days %= 30;
-    let total = (months * 30 + days) * DAY_MICROS + micros;
+    let total = (months * 30 + days) * DAY_NANOS + nanos;
     if total > 0 {
-        if micros < 0 {
+        if nanos < 0 {
             days -= 1;
-            micros += DAY_MICROS;
+            nanos += DAY_NANOS;
         }
         if days < 0 {
             months -= 1;
             days += 30;
         }
     } else if total < 0 {
-        if micros > 0 {
+        if nanos > 0 {
             days += 1;
-            micros -= DAY_MICROS;
+            nanos -= DAY_NANOS;
         }
         if days > 0 {
             months += 1;
             days -= 30;
         }
     }
-    validate_interval(months, days, micros).map(BqValue::Interval)
+    validate_interval(months, days, nanos).map(BqValue::Interval)
 }
 
 pub(in crate::executor) fn eval_date_plus_days(
@@ -359,6 +367,9 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
             )))
         }
     };
+    if iv.nanos != 0 {
+        reject_nanos(base)?;
+    }
     match base {
         BqValue::Date(d) => {
             let shifted_d = super::datetime_calc::add_interval_to_date(*d, iv, add)?;
@@ -394,6 +405,20 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
     }
 }
 
+/// Dates and timestamps have microsecond precision.
+fn reject_nanos(base: &BqValue) -> BqResult<()> {
+    let result = if matches!(base, BqValue::Timestamp(_)) {
+        "TIMESTAMP"
+    } else if matches!(base, BqValue::Date(_) | BqValue::Datetime(_)) {
+        "DATETIME"
+    } else {
+        return Ok(());
+    };
+    Err(BqError::semantic(format!(
+        "Operation results in {result} with nanoseconds precision"
+    )))
+}
+
 fn try_eval_temporal_diff(left: &BqValue, right: &BqValue) -> BqResult<Option<BqInterval>> {
     match (left, right) {
         (BqValue::Date(a), BqValue::Date(b)) => {
@@ -427,6 +452,6 @@ fn diff_to_interval(delta: chrono::Duration) -> BqInterval {
     let total_micros = delta.num_microseconds().unwrap_or(0);
     let micros_per_day = 86_400_i64 * 1_000_000;
     let days = i32::try_from(total_micros / micros_per_day).unwrap_or(0);
-    let rem_micros = total_micros % micros_per_day;
-    BqInterval::new(0, days, rem_micros)
+    let rem_nanos = total_micros % micros_per_day;
+    BqInterval::new(0, days, rem_nanos)
 }

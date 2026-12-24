@@ -11,12 +11,17 @@ use crate::error::{BqError, BqResult};
 use super::text_fmt::{format_datetime_text, format_float64, format_time_text, json_to_text};
 use super::{BqBigNumeric, BqNumeric, BqType, RangeElementType, StructField};
 
-/// `BigQuery` `INTERVAL` value (months, days, microseconds).
+const NANOS_PER_MICRO: i64 = 1_000;
+
+/// `BigQuery` `INTERVAL` value (months, days, time of up to nanosecond precision).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BqInterval {
     pub months: i32,
     pub days: i32,
     pub micros: i64,
+    /// Nanoseconds after the last whole microsecond, with the sign of the time part.
+    #[serde(default)]
+    pub nanos: i16,
 }
 
 impl BqInterval {
@@ -26,7 +31,33 @@ impl BqInterval {
             months,
             days,
             micros,
+            nanos: 0,
         }
+    }
+
+    /// Time part in nanoseconds, without months and days.
+    #[must_use]
+    pub fn time_nanos(self) -> i128 {
+        i128::from(self.micros) * i128::from(NANOS_PER_MICRO) + i128::from(self.nanos)
+    }
+
+    /// `None` when the time does not fit the value.
+    #[must_use]
+    pub fn from_time_nanos(months: i32, days: i32, time_nanos: i128) -> Option<Self> {
+        let per_micro = i128::from(NANOS_PER_MICRO);
+        Some(Self {
+            months,
+            days,
+            micros: i64::try_from(time_nanos / per_micro).ok()?,
+            nanos: i16::try_from(time_nanos % per_micro).ok()?,
+        })
+    }
+
+    /// Length in nanoseconds with months of 30 days, which is how intervals are compared.
+    #[must_use]
+    pub fn comparison_nanos(self) -> i128 {
+        (i128::from(self.months) * 30 + i128::from(self.days)) * 86_400_000_000_000
+            + self.time_nanos()
     }
 }
 
@@ -37,33 +68,28 @@ impl fmt::Display for BqInterval {
         let years = abs_m / 12;
         let rem_months = abs_m % 12;
 
-        let t_sign = if self.micros < 0 { "-" } else { "" };
-        let abs_us = self.micros.unsigned_abs();
-        let total_secs = abs_us / 1_000_000;
-        let rem_us = abs_us % 1_000_000;
+        let time = self.time_nanos();
+        let t_sign = if time < 0 { "-" } else { "" };
+        let abs_time = time.unsigned_abs();
+        let total_secs = abs_time / 1_000_000_000;
+        let fraction = abs_time % 1_000_000_000;
         let hours = total_secs / 3600;
         let mins = (total_secs % 3600) / 60;
         let secs = total_secs % 60;
 
-        if rem_us == 0 {
-            write!(
-                f,
-                "{m_sign}{years}-{rem_months} {} {t_sign}{hours}:{mins}:{secs}",
-                self.days
-            )
-        } else if rem_us % 1_000 == 0 {
-            write!(
-                f,
-                "{m_sign}{years}-{rem_months} {} {t_sign}{hours}:{mins}:{secs}.{:03}",
-                self.days,
-                rem_us / 1_000
-            )
+        write!(
+            f,
+            "{m_sign}{years}-{rem_months} {} {t_sign}{hours}:{mins}:{secs}",
+            self.days
+        )?;
+        if fraction == 0 {
+            Ok(())
+        } else if fraction % 1_000_000 == 0 {
+            write!(f, ".{:03}", fraction / 1_000_000)
+        } else if fraction % 1_000 == 0 {
+            write!(f, ".{:06}", fraction / 1_000)
         } else {
-            write!(
-                f,
-                "{m_sign}{years}-{rem_months} {} {t_sign}{hours}:{mins}:{secs}.{rem_us:06}",
-                self.days
-            )
+            write!(f, ".{fraction:09}")
         }
     }
 }

@@ -505,9 +505,9 @@ pub(in crate::executor) fn sql_values_equal(a: &BqValue, b: &BqValue) -> BqResul
             }
             Ok(if saw_null { None } else { Some(true) })
         }
-        (BqValue::Interval(ia), BqValue::Interval(ib)) => Ok(Some(
-            super::literals::interval_sort_key(*ia) == super::literals::interval_sort_key(*ib),
-        )),
+        (BqValue::Interval(ia), BqValue::Interval(ib)) => {
+            Ok(Some(ia.comparison_nanos() == ib.comparison_nanos()))
+        }
         _ => Ok(Some(ca == cb)),
     }
 }
@@ -539,7 +539,7 @@ pub(in crate::executor) fn compare_values(a: &BqValue, b: &BqValue) -> BqResult<
         (BqValue::Time(x), BqValue::Time(y)) => x.partial_cmp(&y),
         (BqValue::Timestamp(x), BqValue::Timestamp(y)) => x.partial_cmp(&y),
         (BqValue::Interval(x), BqValue::Interval(y)) => {
-            Some(super::literals::interval_sort_key(x).cmp(&super::literals::interval_sort_key(y)))
+            Some(x.comparison_nanos().cmp(&y.comparison_nanos()))
         }
         (BqValue::Range(rx), BqValue::Range(ry)) => super::literals::compare_ranges(&rx, &ry)?,
         (BqValue::Array(ax), BqValue::Array(ay)) => super::literals::compare_arrays(&ax, &ay)?,

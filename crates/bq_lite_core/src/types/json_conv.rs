@@ -126,26 +126,27 @@ fn format_interval_iso8601(iv: BqInterval) -> String {
     if iv.days != 0 {
         let _ = write!(out, "{}D", iv.days);
     }
-    if iv.micros != 0 {
+    let time = iv.time_nanos();
+    if time != 0 {
         out.push('T');
-        let hours = iv.micros / 3_600_000_000;
-        let rem_h = iv.micros % 3_600_000_000;
-        let mins = rem_h / 60_000_000;
-        let rem_m = rem_h % 60_000_000;
-        let secs = rem_m / 1_000_000;
-        let us = (rem_m % 1_000_000).abs();
+        let hours = time / 3_600_000_000_000;
+        let rem_h = time % 3_600_000_000_000;
+        let mins = rem_h / 60_000_000_000;
+        let rem_m = rem_h % 60_000_000_000;
+        let secs = rem_m / 1_000_000_000;
+        let fraction = (rem_m % 1_000_000_000).abs();
         if hours != 0 {
             let _ = write!(out, "{hours}H");
         }
         if mins != 0 {
             let _ = write!(out, "{mins}M");
         }
-        if secs != 0 || us != 0 {
-            if us == 0 {
+        if secs != 0 || fraction != 0 {
+            if fraction == 0 {
                 let _ = write!(out, "{secs}S");
             } else {
                 let sign = if rem_m < 0 && secs == 0 { "-" } else { "" };
-                let frac_raw = format!("{us:06}");
+                let frac_raw = format!("{fraction:09}");
                 let frac = frac_raw.trim_end_matches('0');
                 let _ = write!(out, "{sign}{secs}.{frac}S");
             }

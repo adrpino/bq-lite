@@ -5,30 +5,40 @@ use super::BqInterval;
 const MAX_INTERVAL_MONTHS: i128 = 120_000;
 const MAX_INTERVAL_DAYS: i128 = 3_660_000;
 const MAX_INTERVAL_MICROS: i128 = 316_224_000_000_000_000;
+const MAX_INTERVAL_NANOS: i128 = MAX_INTERVAL_MICROS * 1_000;
+const HOUR_NANOS: i128 = 3_600_000_000_000;
+const MINUTE_NANOS: i128 = 60_000_000_000;
+const SECOND_NANOS: i128 = 1_000_000_000;
 
 /// Validates `GoogleSQL` 10,000-year bounds for an `INTERVAL` value.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "Re-exported pub(crate) via types::mod while satisfying unreachable_pub"
 )]
-pub(crate) fn validate_interval(months: i128, days: i128, micros: i128) -> BqResult<BqInterval> {
-    if !(-MAX_INTERVAL_MONTHS..=MAX_INTERVAL_MONTHS).contains(&months) {
-        return Err(BqError::semantic(format!(
-            "Interval field months '{months}' is out of range -{MAX_INTERVAL_MONTHS} to {MAX_INTERVAL_MONTHS}"
-        )));
+pub(crate) fn validate_interval(months: i128, days: i128, nanos: i128) -> BqResult<BqInterval> {
+    check_field("months", months, MAX_INTERVAL_MONTHS)?;
+    check_field("days", days, MAX_INTERVAL_DAYS)?;
+    check_field("nanoseconds", nanos, MAX_INTERVAL_NANOS)?;
+    let months = i32::try_from(months).map_err(|_| too_large())?;
+    let days = i32::try_from(days).map_err(|_| too_large())?;
+    BqInterval::from_time_nanos(months, days, nanos).ok_or_else(too_large)
+}
+
+fn check_field(name: &str, value: i128, max: i128) -> BqResult<()> {
+    if (-max..=max).contains(&value) {
+        return Ok(());
     }
-    if !(-MAX_INTERVAL_DAYS..=MAX_INTERVAL_DAYS).contains(&days) {
-        return Err(BqError::semantic(format!(
-            "Interval field days '{days}' is out of range -{MAX_INTERVAL_DAYS} to {MAX_INTERVAL_DAYS}"
-        )));
-    }
-    if !(-MAX_INTERVAL_MICROS..=MAX_INTERVAL_MICROS).contains(&micros) {
-        return Err(BqError::semantic("Interval microseconds out of range"));
-    }
-    let m32 = i32::try_from(months).map_err(|_| BqError::semantic("Interval months overflow"))?;
-    let d32 = i32::try_from(days).map_err(|_| BqError::semantic("Interval days overflow"))?;
-    let us64 = i64::try_from(micros).map_err(|_| BqError::semantic("Interval micros overflow"))?;
-    Ok(BqInterval::new(m32, d32, us64))
+    Err(BqError::semantic(format!(
+        "Interval field {name} '{value}' is out of range -{max} to {max}"
+    )))
+}
+
+#[expect(
+    clippy::unnecessary_box_returns,
+    reason = "BqResult uses Box<BqError> directly"
+)]
+fn too_large() -> Box<BqError> {
+    BqError::semantic("INTERVAL overflow")
 }
 
 /// Constructs a single-unit `INTERVAL` from an `INT64` quantity and upper-case unit name.
@@ -44,11 +54,14 @@ pub(crate) fn single_unit_interval(n: i64, upper_unit: &str) -> BqResult<BqInter
         "MONTH" => validate_interval(n128, 0, 0),
         "WEEK" => validate_interval(0, n128 * 7, 0),
         "DAY" => validate_interval(0, n128, 0),
-        "HOUR" => validate_interval(0, 0, n128 * 3_600_000_000),
-        "MINUTE" => validate_interval(0, 0, n128 * 60_000_000),
-        "SECOND" => validate_interval(0, 0, n128 * 1_000_000),
-        "MILLISECOND" => validate_interval(0, 0, n128 * 1_000),
-        "MICROSECOND" => validate_interval(0, 0, n128),
+        "HOUR" => validate_interval(0, 0, n128 * HOUR_NANOS),
+        "MINUTE" => validate_interval(0, 0, n128 * MINUTE_NANOS),
+        "SECOND" => validate_interval(0, 0, n128 * SECOND_NANOS),
+        "MILLISECOND" => validate_interval(0, 0, n128 * 1_000_000),
+        "MICROSECOND" => {
+            check_field("microseconds", n128, MAX_INTERVAL_MICROS)?;
+            validate_interval(0, 0, n128 * 1_000)
+        }
         _ => Err(BqError::query(format!(
             "Unsupported INTERVAL unit '{upper_unit}'"
         ))),
@@ -70,18 +83,16 @@ pub(crate) fn parse_compound_interval(
     let eu = end_unit.map(str::to_ascii_uppercase);
     let Some(end) = eu.as_deref() else {
         if su == "SECOND" {
-            let micros = parse_signed_sec_micros(trimmed, raw)?;
-            return validate_interval(0, 0, micros);
+            let nanos = parse_signed_sec_nanos(trimmed, raw)?;
+            return validate_interval(0, 0, nanos);
         }
-        let n = trimmed
-            .parse::<i64>()
-            .map_err(|_| BqError::semantic(format!("Invalid INTERVAL literal '{raw}'")))?;
+        let n = trimmed.parse::<i64>().map_err(|_| invalid_lit(raw))?;
         return single_unit_interval(n, &su);
     };
     let toks: Vec<&str> = trimmed.split_whitespace().collect();
     let mut months: i128 = 0;
     let mut days: i128 = 0;
-    let mut micros: i128 = 0;
+    let mut nanos: i128 = 0;
     match (su.as_str(), end, toks.as_slice()) {
         ("YEAR", "MONTH", [ym]) => months = parse_signed_ym(ym, raw)?,
         ("YEAR", "DAY", [ym, d_str]) => {
@@ -91,7 +102,7 @@ pub(crate) fn parse_compound_interval(
         ("YEAR", "HOUR" | "MINUTE" | "SECOND", [ym, d_str, hms]) => {
             months = parse_signed_ym(ym, raw)?;
             days = parse_i128(d_str, raw)?;
-            micros = parse_signed_hms_micros(hms, "HOUR", end, raw)?;
+            nanos = parse_signed_hms_nanos(hms, "HOUR", end, raw)?;
         }
         ("MONTH", "DAY", [m_str, d_str]) => {
             months = parse_i128(m_str, raw)?;
@@ -100,14 +111,14 @@ pub(crate) fn parse_compound_interval(
         ("MONTH", "HOUR" | "MINUTE" | "SECOND", [m_str, d_str, hms]) => {
             months = parse_i128(m_str, raw)?;
             days = parse_i128(d_str, raw)?;
-            micros = parse_signed_hms_micros(hms, "HOUR", end, raw)?;
+            nanos = parse_signed_hms_nanos(hms, "HOUR", end, raw)?;
         }
         ("DAY", "HOUR" | "MINUTE" | "SECOND", [d_str, hms]) => {
             days = parse_i128(d_str, raw)?;
-            micros = parse_signed_hms_micros(hms, "HOUR", end, raw)?;
+            nanos = parse_signed_hms_nanos(hms, "HOUR", end, raw)?;
         }
         ("HOUR", "MINUTE" | "SECOND", [hms]) | ("MINUTE", "SECOND", [hms]) => {
-            micros = parse_signed_hms_micros(hms, &su, end, raw)?;
+            nanos = parse_signed_hms_nanos(hms, &su, end, raw)?;
         }
         (
             "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE",
@@ -120,7 +131,7 @@ pub(crate) fn parse_compound_interval(
             )))
         }
     }
-    validate_interval(months, days, micros)
+    validate_interval(months, days, nanos)
 }
 
 /// Parses a `GoogleSQL` `INTERVAL` string supporting canonical SQL and ISO 8601 duration formats.
@@ -132,7 +143,7 @@ pub fn parse_interval(raw: &str) -> BqResult<BqInterval> {
 pub(super) fn parse_interval_cast(raw: &str) -> BqResult<BqInterval> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+        return Err(invalid_lit(raw));
     }
     let after_sign = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
     if after_sign.starts_with(['P', 'p']) {
@@ -147,8 +158,8 @@ fn parse_canonical_interval_cast(trimmed: &str, raw: &str) -> BqResult<BqInterva
         [ym, d, hms] => {
             let months = parse_signed_ym(ym, raw)?;
             let days = parse_i128(d, raw)?;
-            let micros = parse_signed_hms_micros(hms, "HOUR", "SECOND", raw)?;
-            validate_interval(months, days, micros)
+            let nanos = parse_signed_hms_nanos(hms, "HOUR", "SECOND", raw)?;
+            validate_interval(months, days, nanos)
         }
         [a, b] => {
             if has_inner_hyphen(a) {
@@ -157,26 +168,26 @@ fn parse_canonical_interval_cast(trimmed: &str, raw: &str) -> BqResult<BqInterva
                 validate_interval(months, days, 0)
             } else if b.contains(':') {
                 let days = parse_i128(a, raw)?;
-                let micros = parse_signed_hms_micros(b, "HOUR", "SECOND", raw)?;
-                validate_interval(0, days, micros)
+                let nanos = parse_signed_hms_nanos(b, "HOUR", "SECOND", raw)?;
+                validate_interval(0, days, nanos)
             } else {
-                Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")))
+                Err(invalid_lit(raw))
             }
         }
         [single] => {
             if single.contains(':') {
                 let colons = single.bytes().filter(|&b| b == b':').count();
                 let end = if colons == 1 { "MINUTE" } else { "SECOND" };
-                let micros = parse_signed_hms_micros(single, "HOUR", end, raw)?;
-                validate_interval(0, 0, micros)
+                let nanos = parse_signed_hms_nanos(single, "HOUR", end, raw)?;
+                validate_interval(0, 0, nanos)
             } else if has_inner_hyphen(single) {
                 let months = parse_signed_ym(single, raw)?;
                 validate_interval(months, 0, 0)
             } else {
-                Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")))
+                Err(invalid_lit(raw))
             }
         }
-        _ => Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'"))),
+        _ => Err(invalid_lit(raw)),
     }
 }
 
@@ -184,9 +195,9 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
     let (outer_sign, rest) = strip_sign(trimmed);
     let body = rest
         .strip_prefix(['P', 'p'])
-        .ok_or_else(|| BqError::semantic(format!("Invalid INTERVAL value '{raw}'")))?;
+        .ok_or_else(|| invalid_lit(raw))?;
     if body.is_empty() {
-        return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+        return Err(invalid_lit(raw));
     }
     let bytes = body.as_bytes();
     let mut i = 0_usize;
@@ -195,18 +206,18 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
     let mut last_rank = 0_u8;
     let mut months: i128 = 0;
     let mut days: i128 = 0;
-    let mut micros: i128 = 0;
+    let mut nanos: i128 = 0;
 
     while i < bytes.len() {
         let b = bytes.get(i).copied().unwrap_or(0);
         if b == b'T' || b == b't' {
             if in_time {
-                return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+                return Err(invalid_lit(raw));
             }
             in_time = true;
             i += 1;
             if i == bytes.len() {
-                return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+                return Err(invalid_lit(raw));
             }
             continue;
         }
@@ -227,37 +238,37 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
             }
         }
         if i == digit_start || (has_dot && i == digit_start + 1) {
-            return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+            return Err(invalid_lit(raw));
         }
         let num_str = body.get(part_start..i).unwrap_or("");
         let Some(&designator) = bytes.get(i) else {
-            return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+            return Err(invalid_lit(raw));
         };
         i += 1;
         let des = designator.to_ascii_uppercase();
         let rank = iso_designator_rank(in_time, des, has_dot, raw)?;
         if rank <= last_rank {
-            return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+            return Err(invalid_lit(raw));
         }
         last_rank = rank;
         saw_part = true;
-        let mut acc = (months, days, micros);
+        let mut acc = (months, days, nanos);
         apply_iso_part(in_time, des, num_str, raw, &mut acc)?;
-        (months, days, micros) = acc;
+        (months, days, nanos) = acc;
     }
     if !saw_part {
-        return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+        return Err(invalid_lit(raw));
     }
     validate_interval(
         months.saturating_mul(outer_sign),
         days.saturating_mul(outer_sign),
-        micros.saturating_mul(outer_sign),
+        nanos.saturating_mul(outer_sign),
     )
 }
 
 fn iso_designator_rank(in_time: bool, des: u8, has_dot: bool, raw: &str) -> BqResult<u8> {
     if has_dot && !(in_time && des == b'S') {
-        return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'")));
+        return Err(invalid_lit(raw));
     }
     let rank = match (in_time, des) {
         (false, b'Y') => 1,
@@ -267,7 +278,7 @@ fn iso_designator_rank(in_time: bool, des: u8, has_dot: bool, raw: &str) -> BqRe
         (true, b'H') => 5,
         (true, b'M') => 6,
         (true, b'S') => 7,
-        _ => return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'"))),
+        _ => return Err(invalid_lit(raw)),
     };
     Ok(rank)
 }
@@ -280,7 +291,7 @@ fn apply_iso_part(
     acc: &mut (i128, i128, i128),
 ) -> BqResult<()> {
     if in_time && des == b'S' {
-        acc.2 = acc.2.saturating_add(parse_signed_sec_micros(num_str, raw)?);
+        acc.2 = acc.2.saturating_add(parse_signed_sec_nanos(num_str, raw)?);
         return Ok(());
     }
     let n = parse_i128(num_str, raw)?;
@@ -289,9 +300,9 @@ fn apply_iso_part(
         (false, b'M') => acc.0 = acc.0.saturating_add(n),
         (false, b'W') => acc.1 = acc.1.saturating_add(n.saturating_mul(7)),
         (false, b'D') => acc.1 = acc.1.saturating_add(n),
-        (true, b'H') => acc.2 = acc.2.saturating_add(n.saturating_mul(3_600_000_000)),
-        (true, b'M') => acc.2 = acc.2.saturating_add(n.saturating_mul(60_000_000)),
-        _ => return Err(BqError::semantic(format!("Invalid INTERVAL value '{raw}'"))),
+        (true, b'H') => acc.2 = acc.2.saturating_add(n.saturating_mul(HOUR_NANOS)),
+        (true, b'M') => acc.2 = acc.2.saturating_add(n.saturating_mul(MINUTE_NANOS)),
+        _ => return Err(invalid_lit(raw)),
     }
     Ok(())
 }
@@ -316,52 +327,47 @@ fn parse_signed_ym(s: &str, raw: &str) -> BqResult<i128> {
     Ok(sign.saturating_mul(y.saturating_mul(12).saturating_add(m)))
 }
 
-fn parse_signed_hms_micros(s: &str, start: &str, end: &str, raw: &str) -> BqResult<i128> {
+fn parse_signed_hms_nanos(s: &str, start: &str, end: &str, raw: &str) -> BqResult<i128> {
     let (sign, body) = strip_sign(s);
     let parts: Vec<&str> = body.split(':').collect();
-    let abs_us = match (start, end, parts.as_slice()) {
-        ("HOUR", "HOUR", [h]) => parse_u128_digits(h, raw)?.saturating_mul(3_600_000_000),
+    let abs_nanos = match (start, end, parts.as_slice()) {
+        ("HOUR", "HOUR", [h]) => parse_u128_digits(h, raw)?.saturating_mul(HOUR_NANOS),
         ("HOUR", "MINUTE", [h, m]) => parse_u128_digits(h, raw)?
-            .saturating_mul(3_600_000_000)
-            .saturating_add(parse_u128_digits(m, raw)?.saturating_mul(60_000_000)),
+            .saturating_mul(HOUR_NANOS)
+            .saturating_add(parse_u128_digits(m, raw)?.saturating_mul(MINUTE_NANOS)),
         ("HOUR", "SECOND", [h, m, sec]) => parse_u128_digits(h, raw)?
-            .saturating_mul(3_600_000_000)
-            .saturating_add(parse_u128_digits(m, raw)?.saturating_mul(60_000_000))
-            .saturating_add(parse_unsigned_sec_micros(sec, raw)?),
+            .saturating_mul(HOUR_NANOS)
+            .saturating_add(parse_u128_digits(m, raw)?.saturating_mul(MINUTE_NANOS))
+            .saturating_add(parse_unsigned_sec_nanos(sec, raw)?),
         ("MINUTE", "SECOND", [m, sec]) => parse_u128_digits(m, raw)?
-            .saturating_mul(60_000_000)
-            .saturating_add(parse_unsigned_sec_micros(sec, raw)?),
+            .saturating_mul(MINUTE_NANOS)
+            .saturating_add(parse_unsigned_sec_nanos(sec, raw)?),
         _ => return Err(invalid_lit(raw)),
     };
-    Ok(sign.saturating_mul(abs_us))
+    Ok(sign.saturating_mul(abs_nanos))
 }
 
-fn parse_signed_sec_micros(s: &str, raw: &str) -> BqResult<i128> {
+fn parse_signed_sec_nanos(s: &str, raw: &str) -> BqResult<i128> {
     let (sign, body) = strip_sign(s);
-    let abs_us = parse_unsigned_sec_micros(body, raw)?;
-    Ok(sign.saturating_mul(abs_us))
+    let abs_nanos = parse_unsigned_sec_nanos(body, raw)?;
+    Ok(sign.saturating_mul(abs_nanos))
 }
 
-fn parse_unsigned_sec_micros(s: &str, raw: &str) -> BqResult<i128> {
-    let (whole_s, frac_s) = s.split_once('.').unwrap_or((s, ""));
-    let secs = if whole_s.is_empty() && !frac_s.is_empty() {
-        0_i128
-    } else {
-        parse_u128_digits(whole_s, raw)?
+fn parse_unsigned_sec_nanos(s: &str, raw: &str) -> BqResult<i128> {
+    let Some((whole, fraction)) = s.split_once('.') else {
+        return Ok(parse_u128_digits(s, raw)?.saturating_mul(SECOND_NANOS));
     };
-    if frac_s.is_empty() {
-        return Ok(secs.saturating_mul(1_000_000));
-    }
-    if !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+    let secs = if whole.is_empty() {
+        0
+    } else {
+        parse_u128_digits(whole, raw)?
+    };
+    if fraction.len() > 9 {
         return Err(invalid_lit(raw));
     }
-    // Truncate sub-microsecond digits toward zero (matching BigQuery without TIMESTAMP_NANOS).
-    let mut padded = frac_s.chars().take(6).collect::<String>();
-    while padded.len() < 6 {
-        padded.push('0');
-    }
-    let frac = parse_u128_digits(&padded, raw)?;
-    Ok(secs.saturating_mul(1_000_000).saturating_add(frac))
+    parse_u128_digits(fraction, raw)?;
+    let nanos = parse_u128_digits(&format!("{fraction:0<9}"), raw)?;
+    Ok(secs.saturating_mul(SECOND_NANOS).saturating_add(nanos))
 }
 
 fn parse_i128(s: &str, raw: &str) -> BqResult<i128> {
@@ -380,5 +386,5 @@ fn parse_u128_digits(s: &str, raw: &str) -> BqResult<i128> {
     reason = "BqResult uses Box<BqError> directly"
 )]
 fn invalid_lit(raw: &str) -> Box<BqError> {
-    BqError::semantic(format!("Invalid INTERVAL literal '{raw}'"))
+    BqError::semantic(format!("Invalid INTERVAL value '{raw}'"))
 }

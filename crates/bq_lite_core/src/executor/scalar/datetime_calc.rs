@@ -65,6 +65,16 @@ pub(in crate::executor) fn add_interval_to_date(
     validate_bq_date(d2)
 }
 
+/// No single date part gives an interval with nanoseconds.
+pub(super) fn require_single_part(iv: BqInterval) -> BqResult<()> {
+    if iv.nanos == 0 {
+        return Ok(());
+    }
+    Err(BqError::query(
+        "INTERVAL argument only support single date part field.",
+    ))
+}
+
 pub(super) fn eval_date_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<BqValue> {
     if matches!(args.first(), Some(BqValue::Datetime(_))) {
         return eval_datetime_add_sub(args, add);
@@ -79,7 +89,7 @@ pub(super) fn eval_date_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<BqVal
     let (BqValue::Date(d), BqValue::Interval(iv)) = (d_val, iv_val) else {
         return Err(BqError::query("DATE_ADD/SUB expects (DATE, INTERVAL)"));
     };
-    if iv.micros != 0 {
+    if iv.time_nanos() != 0 {
         let fn_name = if add { "DATE_ADD" } else { "DATE_SUB" };
         return Err(BqError::query(format!(
             "{fn_name} does not support time interval parts when the argument is DATE type"
@@ -104,6 +114,7 @@ pub(super) fn eval_datetime_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<B
             "DATETIME_ADD/SUB expects (DATETIME, INTERVAL)",
         ));
     };
+    require_single_part(iv)?;
     let d = add_interval_to_date(dt.date(), iv, add)?;
     let base = NaiveDateTime::new(d, dt.time());
     let micros = if add { iv.micros } else { -iv.micros };
@@ -126,6 +137,7 @@ pub(super) fn eval_timestamp_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<
             "TIMESTAMP_ADD/SUB expects (TIMESTAMP, INTERVAL)",
         ));
     };
+    require_single_part(iv)?;
     let sign = if add { 1_i64 } else { -1_i64 };
     let delta =
         Duration::days(i64::from(iv.days) * sign) + Duration::microseconds(iv.micros * sign);

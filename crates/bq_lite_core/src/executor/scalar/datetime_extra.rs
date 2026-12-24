@@ -8,7 +8,7 @@ use crate::types::{validate_bq_date, validate_bq_datetime, BqInterval, BqTimezon
 
 use super::datetime_calc::{
     add_interval_to_date, coerce_date_arg, coerce_datetime_arg, coerce_time_arg,
-    coerce_timestamp_arg,
+    coerce_timestamp_arg, require_single_part,
 };
 
 pub(super) const DATETIME_EXTRA_FUNCTIONS: &[&str] = &[
@@ -232,7 +232,7 @@ fn eval_date_bucket(args: &[BqValue]) -> BqResult<BqValue> {
     } else {
         NaiveDate::from_ymd_opt(1950, 1, 1).unwrap_or_default()
     };
-    if w.micros != 0 || (w.months == 0 && w.days == 0) || (w.months != 0 && w.days != 0) {
+    if w.time_nanos() != 0 || (w.months == 0 && w.days == 0) || (w.months != 0 && w.days != 0) {
         return Err(BqError::semantic(
             "DATE_BUCKET width must be a positive single-component month or day interval",
         ));
@@ -304,6 +304,7 @@ fn eval_datetime_bucket(args: &[BqValue]) -> BqResult<BqValue> {
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .unwrap_or_default()
     };
+    reject_nanos_width(*w, "DATETIME_BUCKET")?;
     if w.months > 0 && w.days == 0 && w.micros == 0 {
         let diff_m = (dt.year() - origin.year()) * 12
             + (i32::try_from(dt.month()).unwrap_or(0) - i32::try_from(origin.month()).unwrap_or(0));
@@ -391,6 +392,7 @@ fn eval_timestamp_bucket(args: &[BqValue]) -> BqResult<BqValue> {
     } else {
         DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default()
     };
+    reject_nanos_width(*w, "TIMESTAMP_BUCKET")?;
     let width_us = i64::from(w.days)
         .saturating_mul(86_400_000_000)
         .saturating_add(w.micros);
@@ -408,6 +410,15 @@ fn eval_timestamp_bucket(args: &[BqValue]) -> BqResult<BqValue> {
     ))
 }
 
+fn reject_nanos_width(width: BqInterval, function: &str) -> BqResult<()> {
+    if width.nanos == 0 {
+        return Ok(());
+    }
+    Err(BqError::semantic(format!(
+        "Bucket width INTERVAL with nanoseconds precision is not allowed; error in {function} expression"
+    )))
+}
+
 fn eval_time_add_sub(args: &[BqValue], add: bool) -> BqResult<BqValue> {
     let [t_val, iv_val] = args else {
         return Err(BqError::query("TIME_ADD/SUB expects 2 arguments"));
@@ -419,6 +430,7 @@ fn eval_time_add_sub(args: &[BqValue], add: bool) -> BqResult<BqValue> {
     let (BqValue::Time(t), BqValue::Interval(iv)) = (t_val, iv_val) else {
         return Err(BqError::query("TIME_ADD/SUB expects (TIME, INTERVAL)"));
     };
+    require_single_part(*iv)?;
     let delta = if add { iv.micros } else { -iv.micros };
     let (res, _) = t.overflowing_add_signed(Duration::microseconds(delta));
     Ok(BqValue::Time(res))

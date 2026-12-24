@@ -220,12 +220,6 @@ pub(super) fn try_eval_like_borrowed(
     }
 }
 
-pub(super) const fn interval_sort_key(iv: crate::types::BqInterval) -> i128 {
-    (iv.months as i128) * 30 * 86_400_000_000
-        + (iv.days as i128) * 86_400_000_000
-        + (iv.micros as i128)
-}
-
 pub(super) fn compare_ranges(
     rx: &crate::types::BqRange,
     ry: &crate::types::BqRange,
@@ -479,7 +473,7 @@ pub(super) fn try_fast_sql_equal(a: &BqValue, b: &BqValue) -> Option<bool> {
         (BqValue::Time(x), BqValue::Time(y)) => Some(x == y),
         (BqValue::Timestamp(x), BqValue::Timestamp(y)) => Some(x == y),
         (BqValue::Interval(x), BqValue::Interval(y)) => {
-            Some(interval_sort_key(*x) == interval_sort_key(*y))
+            Some(x.comparison_nanos() == y.comparison_nanos())
         }
         (BqValue::Range(x), BqValue::Range(y)) if x.elem_type == y.elem_type => Some(x == y),
         (BqValue::Json(x), BqValue::Json(y)) => Some(x == y),
@@ -507,7 +501,7 @@ pub(super) fn try_fast_compare(a: &BqValue, b: &BqValue) -> BqResult<FastCompare
         (BqValue::Time(x), BqValue::Time(y)) => x.partial_cmp(y),
         (BqValue::Timestamp(x), BqValue::Timestamp(y)) => x.partial_cmp(y),
         (BqValue::Interval(x), BqValue::Interval(y)) => {
-            Some(interval_sort_key(*x).cmp(&interval_sort_key(*y)))
+            Some(x.comparison_nanos().cmp(&y.comparison_nanos()))
         }
         (BqValue::Range(rx), BqValue::Range(ry)) if rx.elem_type == ry.elem_type => {
             compare_ranges(rx, ry)?

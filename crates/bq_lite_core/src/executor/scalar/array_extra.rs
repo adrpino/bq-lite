@@ -299,6 +299,7 @@ fn eval_generate_timestamp_array(args: Vec<BqValue>) -> BqResult<BqValue> {
             "GENERATE_TIMESTAMP_ARRAY expects (TIMESTAMP, TIMESTAMP, INTERVAL)",
         ));
     };
+    super::datetime_calc::require_single_part(step)?;
     if step.months != 0 {
         return Err(BqError::semantic(
             "GENERATE_TIMESTAMP_ARRAY step cannot contain months/years",
