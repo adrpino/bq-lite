@@ -119,6 +119,12 @@ pub(super) fn eval_in_expr(
     if let InTarget::Subquery(q) = target {
         return eval_in_subquery(lhs, negated, q, row, ctx);
     }
+    if matches!(target, InTarget::Unnest(_)) && super::reject_arrays("IN", lhs).is_err() {
+        return Err(BqError::query(format!(
+            "First argument to IN UNNEST of type {} does not support equality comparison",
+            lhs.infer_type()?
+        )));
+    }
     super::in_list_cache::eval_in_list_or_unnest_cached(lhs, negated, target, row, ctx)
 }
 
@@ -127,6 +133,7 @@ pub(super) fn eval_in_values(
     negated: bool,
     candidates: &[BqValue],
 ) -> BqResult<BqValue> {
+    super::reject_arrays("IN", lhs)?;
     if lhs.is_null() {
         return Ok(if candidates.is_empty() {
             BqValue::Bool(negated)
@@ -216,8 +223,7 @@ pub(super) fn eval_subscript_values(
                 Some(v) => Ok(v),
                 None if safe => Ok(BqValue::Null),
                 None => Err(BqError::semantic(format!(
-                    "Array index {raw_idx} is out of bounds for array of length {}",
-                    items.len()
+                    "Array index {raw_idx} is out of bounds"
                 ))),
             }
         }
@@ -308,6 +314,15 @@ fn extract_date_part(upper: &str, raw_part: &str, d: chrono::NaiveDate) -> BqRes
             let dow_sun = d.weekday().num_days_from_sunday();
             Ok(BqValue::Int64(i64::from((d.ordinal0() + 7 - dow_sun) / 7)))
         }
+        _ if upper.starts_with("WEEK(") => {
+            let first = crate::executor::scalar::week_start(upper).ok_or_else(|| {
+                BqError::query(format!("Unsupported EXTRACT part '{raw_part}' for DATE"))
+            })?;
+            let into_week = d.weekday().days_since(first);
+            Ok(BqValue::Int64(i64::from(
+                (d.ordinal0() + 7 - into_week) / 7,
+            )))
+        }
         "ISOWEEK" => Ok(BqValue::Int64(i64::from(d.iso_week().week()))),
         "DAY" => Ok(BqValue::Int64(i64::from(d.day()))),
         "DAYOFWEEK" => Ok(BqValue::Int64(
@@ -345,6 +360,7 @@ fn extract_datetime_part(
         "DATETIME" if is_timestamp => Ok(BqValue::Datetime(dt)),
         "YEAR" | "ISOYEAR" | "QUARTER" | "MONTH" | "WEEK" | "ISOWEEK" | "DAY" | "DAYOFWEEK"
         | "DAYOFYEAR" => extract_date_part(upper, raw_part, dt.date()),
+        _ if upper.starts_with("WEEK(") => extract_date_part(upper, raw_part, dt.date()),
         "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND" => {
             extract_time_part(upper, raw_part, dt.time())
         }

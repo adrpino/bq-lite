@@ -1,134 +1,6 @@
 use serde_json::{Map, Value as JsonValue};
 
 use crate::error::{BqError, BqResult};
-use crate::types::BqValue;
-
-pub(super) fn write_bq_json_string(
-    val: &BqValue,
-    pretty: bool,
-    indent: usize,
-    out: &mut String,
-    scalar_to_json: &impl Fn(&BqValue) -> JsonValue,
-) -> BqResult<()> {
-    match val {
-        BqValue::Struct(fields) => write_struct_json(fields, pretty, indent, out, scalar_to_json),
-        BqValue::Array(items) => write_array_json(items, pretty, indent, out, scalar_to_json),
-        BqValue::Json(j) => write_raw_json(j, pretty, indent, out),
-        BqValue::Null
-        | BqValue::Bool(_)
-        | BqValue::Int64(_)
-        | BqValue::Float64(_)
-        | BqValue::Numeric(_)
-        | BqValue::BigNumeric(_)
-        | BqValue::String(_)
-        | BqValue::Bytes(_)
-        | BqValue::Date(_)
-        | BqValue::Datetime(_)
-        | BqValue::Time(_)
-        | BqValue::Timestamp(_)
-        | BqValue::Interval(_)
-        | BqValue::Geography(_)
-        | BqValue::Range(_) => {
-            let j = scalar_to_json(val);
-            let s = serde_json::to_string(&j)
-                .map_err(|e| BqError::internal(format!("JSON serialization failed: {e}")))?;
-            out.push_str(&s);
-            Ok(())
-        }
-    }
-}
-
-fn write_struct_json(
-    fields: &[crate::types::BqStructFieldValue],
-    pretty: bool,
-    indent: usize,
-    out: &mut String,
-    scalar_to_json: &impl Fn(&BqValue) -> JsonValue,
-) -> BqResult<()> {
-    if fields.is_empty() {
-        out.push_str("{}");
-        return Ok(());
-    }
-    out.push('{');
-    for (idx, f) in fields.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        if pretty {
-            out.push('\n');
-            push_indent(out, indent + 2);
-        }
-        let k = f.name.clone().unwrap_or_else(|| format!("f{idx}_"));
-        let key_json = serde_json::to_string(&k)
-            .map_err(|e| BqError::internal(format!("JSON key serialization failed: {e}")))?;
-        out.push_str(&key_json);
-        out.push_str(if pretty { ": " } else { ":" });
-        write_bq_json_string(&f.value, pretty, indent + 2, out, scalar_to_json)?;
-    }
-    if pretty {
-        out.push('\n');
-        push_indent(out, indent);
-    }
-    out.push('}');
-    Ok(())
-}
-
-fn write_array_json(
-    items: &[BqValue],
-    pretty: bool,
-    indent: usize,
-    out: &mut String,
-    scalar_to_json: &impl Fn(&BqValue) -> JsonValue,
-) -> BqResult<()> {
-    if items.is_empty() {
-        out.push_str("[]");
-        return Ok(());
-    }
-    out.push('[');
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        if pretty {
-            out.push('\n');
-            push_indent(out, indent + 2);
-        }
-        write_bq_json_string(item, pretty, indent + 2, out, scalar_to_json)?;
-    }
-    if pretty {
-        out.push('\n');
-        push_indent(out, indent);
-    }
-    out.push(']');
-    Ok(())
-}
-
-fn write_raw_json(j: &JsonValue, pretty: bool, indent: usize, out: &mut String) -> BqResult<()> {
-    let s = if pretty {
-        serde_json::to_string_pretty(j)
-    } else {
-        serde_json::to_string(j)
-    }
-    .map_err(|e| BqError::internal(format!("JSON serialization failed: {e}")))?;
-    if pretty && indent > 0 {
-        for (i, line) in s.lines().enumerate() {
-            if i > 0 {
-                out.push('\n');
-                push_indent(out, indent);
-            }
-            out.push_str(line);
-        }
-    } else {
-        out.push_str(&s);
-    }
-    Ok(())
-}
-
-fn push_indent(out: &mut String, n: usize) {
-    for _ in 0..n {
-        out.push(' ');
-    }
-}
 
 pub(super) enum PathSeg {
     Key(String),
@@ -368,6 +240,19 @@ pub(super) fn remove_json_path(doc: &mut JsonValue, path: &str) -> BqResult<()> 
             a.remove(*idx);
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Applies `update` to the value at `path`, if there is one.
+pub(super) fn update_json_path(
+    doc: &mut JsonValue,
+    path: &str,
+    update: impl FnOnce(&mut JsonValue),
+) -> BqResult<()> {
+    let segs = parse_json_path_cached(path, false)?;
+    if let Some(target) = navigate_mut(doc, &segs) {
+        update(target);
     }
     Ok(())
 }

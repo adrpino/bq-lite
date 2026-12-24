@@ -5,6 +5,7 @@ mod datetime_parse;
 mod interval_parse;
 mod json_conv;
 mod numeric;
+mod text_fmt;
 
 pub use bq_type::{BqType, RangeElementType, StructField};
 pub use bq_value::{BqInterval, BqRange, BqStructFieldValue, BqValue};
@@ -18,3 +19,4 @@ pub(crate) use datetime_parse::{
 };
 pub(crate) use interval_parse::{parse_compound_interval, single_unit_interval, validate_interval};
 pub(crate) use json_conv::bq_value_to_json;
+pub(crate) use text_fmt::{format_float64, json_to_pretty_text, json_to_text};

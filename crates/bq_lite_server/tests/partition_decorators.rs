@@ -195,7 +195,7 @@ async fn ingestion_time_table_has_no_null_partition() -> Result<(), TestErr> {
 #[tokio::test]
 async fn special_decorators_reject_unpartitioned_tables() -> Result<(), TestErr> {
     let api = Api::start("CREATE TABLE ds.t (id INT64); INSERT INTO ds.t VALUES (1);").await?;
-    for table in ["t$__NULL__", "t$__UNPARTITIONED__"] {
+    for table in ["t$__NULL__", "t$__UNPARTITIONED__", "t$20250601", "t$abc"] {
         api.assert_400(table, "a table that is not partitioned")
             .await?;
     }
@@ -216,23 +216,76 @@ async fn datetime_column_partitions_by_day() -> Result<(), TestErr> {
 }
 
 #[tokio::test]
-async fn hourly_and_integer_range_tables_reject_day_keys() -> Result<(), TestErr> {
+async fn hour_month_and_year_keys_match_the_partition_unit() -> Result<(), TestErr> {
     let api = Api::start(
-        "CREATE TABLE ds.h (id INT64, ts TIMESTAMP) PARTITION BY TIMESTAMP_TRUNC(ts, HOUR);
-         INSERT INTO ds.h VALUES (1, TIMESTAMP '2025-06-01 23:59:59 UTC'), (2, NULL);
-         CREATE TABLE ds.r (id INT64, n INT64)
-           PARTITION BY RANGE_BUCKET(n, GENERATE_ARRAY(0, 100, 10));
-         INSERT INTO ds.r VALUES (1, 5), (2, NULL), (3, 15), (4, 500);",
+        "CREATE TABLE ds.h (id INT64, d TIMESTAMP) PARTITION BY TIMESTAMP_TRUNC(d, HOUR);
+         CREATE TABLE ds.m (id INT64, d TIMESTAMP) PARTITION BY TIMESTAMP_TRUNC(d, MONTH);
+         CREATE TABLE ds.y (id INT64, d TIMESTAMP) PARTITION BY TIMESTAMP_TRUNC(d, YEAR);
+         INSERT INTO ds.h VALUES
+           (1, TIMESTAMP '2025-06-01 05:10:00+00'), (2, NULL),
+           (3, TIMESTAMP '2025-06-02 23:00:00+00'), (4, TIMESTAMP '2024-06-02 23:00:00+00');
+         INSERT INTO ds.m SELECT * FROM ds.h;
+         INSERT INTO ds.y SELECT * FROM ds.h;",
     )
     .await?;
-    for table in ["h", "r"] {
-        api.assert_ids(&format!("{table}$__NULL__"), "1", &["2"])
-            .await?;
-        api.assert_400(&format!("{table}$20250601"), "Partition key is invalid")
+    api.assert_ids("h$2025060105", "1", &["1"]).await?;
+    api.assert_ids("h$2025060123", "0", &[]).await?;
+    api.assert_ids("m$202506", "2", &["1", "3"]).await?;
+    api.assert_ids("y$2025", "2", &["1", "3"]).await?;
+    for table in [
+        "h$2025",
+        "h$202506",
+        "h$20250601",
+        "h$abc",
+        "m$2025",
+        "m$20250601",
+        "m$2025060105",
+        "y$202506",
+        "y$2025060105",
+        "y$10",
+    ] {
+        let key = table.split_once('$').map_or("", |(_, key)| key);
+        api.assert_400(table, &format!("Partition key is invalid: {key}"))
             .await?;
     }
-    // BigQuery returns row 4 (outside the range): fail loudly instead of returning wrong rows.
-    let (status, _) = api.list("r$__UNPARTITIONED__").await?;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    for table in ["h", "m", "y"] {
+        api.assert_ids(&format!("{table}$__NULL__"), "1", &["2"])
+            .await?;
+        api.assert_ids(&format!("{table}$__UNPARTITIONED__"), "0", &[])
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn integer_range_keys_are_range_starts() -> Result<(), TestErr> {
+    let api = Api::start(
+        "CREATE TABLE ds.r (id INT64, n INT64)
+           PARTITION BY RANGE_BUCKET(n, GENERATE_ARRAY(0, 100, 10));
+         INSERT INTO ds.r VALUES (1, 5), (2, NULL), (3, 15), (4, 1000), (5, -3);",
+    )
+    .await?;
+    api.assert_ids("r$0", "1", &["1"]).await?;
+    api.assert_ids("r$10", "1", &["3"]).await?;
+    api.assert_ids("r$90", "0", &[]).await?;
+    api.assert_ids("r$__NULL__", "1", &["2"]).await?;
+    // Rows outside the range.
+    api.assert_ids("r$__UNPARTITIONED__", "2", &["4", "5"])
+        .await?;
+    for key in ["5", "100", "-10", "2025", "20250601", "abc"] {
+        api.assert_400(
+            &format!("r${key}"),
+            &format!("Partition key is invalid: {key}"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn name_ending_in_dollar_is_a_missing_table() -> Result<(), TestErr> {
+    let api = Api::start("CREATE TABLE ds.t (d DATE) PARTITION BY d;").await?;
+    let (status, _) = api.list("t$").await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
 }

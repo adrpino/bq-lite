@@ -2,7 +2,7 @@ use crate::ast::{
     Cte, CteDepthSpec, Expr, GroupByClause, GroupByItem, Ident, NamedWindowDef, Query, ReplaceItem,
     Select, SelectAsKind, SelectItem, SetExpr, WithClause,
 };
-use crate::error::{BqError, BqResult};
+use crate::error::{BqError, BqResult, SourceSpan};
 
 use super::cursor::Parser;
 use super::expr::parse_expr;
@@ -22,6 +22,9 @@ fn parse_query_inner(p: &mut Parser) -> BqResult<Query> {
         None
     };
     let body = parse_set_expr(p)?;
+    if p.is_kw("ORDER") && matches!(&body, SetExpr::Select(select) if select.from.is_empty()) {
+        return Err(no_from_clause("have an ORDER BY clause", p.current_span()));
+    }
     let order_by = if p.eat_kw("ORDER") {
         p.expect_kw("BY")?;
         p.parse_comma_list(parse_order_by_expr)?
@@ -162,7 +165,16 @@ fn parse_set_factor(p: &mut Parser) -> BqResult<SetExpr> {
     ))
 }
 
+#[expect(
+    clippy::unnecessary_box_returns,
+    reason = "BqResult uses Box<BqError> directly"
+)]
+fn no_from_clause(what: &str, span: SourceSpan) -> Box<BqError> {
+    BqError::query(format!("Query without FROM clause cannot {what}")).with_span(span)
+}
+
 fn parse_select(p: &mut Parser) -> BqResult<Select> {
+    let start = p.current_span();
     p.expect_kw("SELECT")?;
     let distinct = if p.eat_kw("DISTINCT") {
         true
@@ -191,6 +203,12 @@ fn parse_select(p: &mut Parser) -> BqResult<Select> {
     } else {
         Vec::new()
     };
+    if from.is_empty() && distinct {
+        return Err(no_from_clause("use SELECT DISTINCT", start));
+    }
+    if from.is_empty() && p.is_kw("WHERE") {
+        return Err(no_from_clause("have a WHERE clause", p.current_span()));
+    }
     let where_clause = if p.eat_kw("WHERE") {
         Some(parse_expr(p)?)
     } else {

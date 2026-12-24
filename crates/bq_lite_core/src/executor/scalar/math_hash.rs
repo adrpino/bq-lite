@@ -1,13 +1,14 @@
 use std::cmp::Ordering;
 
 use md5::Md5;
+use num_traits::Signed;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{BqError, BqResult};
 use crate::executor::evaluator::{compare_values, eval_binary};
 use crate::types::coercion::{coerce_value, common_supertype};
-use crate::types::BqValue;
+use crate::types::{BqBigNumeric, BqNumeric, BqValue};
 
 use super::farmhash::farm_fingerprint64;
 
@@ -16,7 +17,6 @@ pub(super) const MATH_HASH_FUNCTIONS: &[&str] = &[
     "CBRT",
     "CEIL",
     "CEILING",
-    "DIV",
     "EXP",
     "FARM_FINGERPRINT",
     "FLOOR",
@@ -29,7 +29,6 @@ pub(super) const MATH_HASH_FUNCTIONS: &[&str] = &[
     "LOG",
     "LOG10",
     "MD5",
-    "MOD",
     "POW",
     "POWER",
     "RAND",
@@ -49,6 +48,15 @@ pub(super) const MATH_HASH_FUNCTIONS: &[&str] = &[
 ];
 
 pub(super) fn eval_math_hash_fn(name: &str, args: Vec<BqValue>) -> BqResult<Option<BqValue>> {
+    if super::math_decimal::is_decimal_call(name, &args)? {
+        // The FLOAT64 version reports arguments outside the domain.
+        eval_float_or_hash_fn(name, args.clone())?;
+        return super::math_decimal::eval_decimal_fn(name, &args).map(Some);
+    }
+    eval_float_or_hash_fn(name, args)
+}
+
+fn eval_float_or_hash_fn(name: &str, args: Vec<BqValue>) -> BqResult<Option<BqValue>> {
     match name {
         "ABS" => eval_abs(args).map(Some),
         "SIGN" => eval_sign(args).map(Some),
@@ -63,8 +71,6 @@ pub(super) fn eval_math_hash_fn(name: &str, args: Vec<BqValue>) -> BqResult<Opti
         "LOG" => eval_log(args).map(Some),
         "LOG10" => eval_log10(args).map(Some),
         "POW" | "POWER" => eval_pow(args).map(Some),
-        "MOD" => eval_mod(args).map(Some),
-        "DIV" => eval_int_div(args).map(Some),
         "IEEE_DIVIDE" => eval_ieee_divide(args).map(Some),
         "IS_INF" => eval_float_pred(args, "IS_INF", f64::is_infinite).map(Some),
         "IS_NAN" => eval_float_pred(args, "IS_NAN", f64::is_nan).map(Some),
@@ -139,6 +145,13 @@ fn eval_abs(args: Vec<BqValue>) -> BqResult<BqValue> {
                 Ok(BqValue::Numeric(n))
             }
         }
+        BqValue::BigNumeric(n) => {
+            if n.raw_scaled().is_negative() {
+                n.checked_neg().map(|n| BqValue::BigNumeric(Box::new(n)))
+            } else {
+                Ok(BqValue::BigNumeric(n))
+            }
+        }
         other => Err(BqError::query(format!(
             "ABS expects numeric, got {}",
             other.infer_type()?
@@ -146,22 +159,32 @@ fn eval_abs(args: Vec<BqValue>) -> BqResult<BqValue> {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only numeric scalars are valid SIGN arguments"
+)]
 fn eval_sign(args: Vec<BqValue>) -> BqResult<BqValue> {
     let [arg]: [BqValue; 1] = args
         .try_into()
         .map_err(|_| BqError::query("SIGN expects 1 argument"))?;
-    if arg.is_null() {
-        return Ok(BqValue::Null);
+    match arg {
+        BqValue::Null => Ok(BqValue::Null),
+        BqValue::Int64(n) => Ok(BqValue::Int64(n.signum())),
+        BqValue::Float64(f) if f == 0.0 || f.is_nan() => Ok(BqValue::Float64(f.abs())),
+        BqValue::Float64(f) => Ok(BqValue::Float64(f.signum())),
+        BqValue::Numeric(n) => {
+            let sign = i64::try_from(n.raw_scaled().signum()).unwrap_or_default();
+            Ok(BqValue::Numeric(BqNumeric::from_i64(sign)))
+        }
+        BqValue::BigNumeric(n) => {
+            let sign = i64::try_from(n.raw_scaled().signum()).unwrap_or_default();
+            Ok(BqValue::BigNumeric(Box::new(BqBigNumeric::from_i64(sign))))
+        }
+        other => Err(BqError::query(format!(
+            "SIGN expects numeric, got {}",
+            other.infer_type()?
+        ))),
     }
-    let f = to_f64(&arg, "SIGN")?;
-    let s = if f > 0.0 {
-        1
-    } else if f < 0.0 {
-        -1
-    } else {
-        0
-    };
-    Ok(BqValue::Int64(s))
 }
 
 fn eval_round(args: Vec<BqValue>, trunc_mode: bool) -> BqResult<BqValue> {
@@ -312,40 +335,6 @@ fn eval_pow(args: Vec<BqValue>) -> BqResult<BqValue> {
     Ok(BqValue::Float64(
         to_f64(&a, "POW")?.powf(to_f64(&b, "POW")?),
     ))
-}
-
-fn eval_mod(args: Vec<BqValue>) -> BqResult<BqValue> {
-    let [a, b]: [BqValue; 2] = args
-        .try_into()
-        .map_err(|_| BqError::query("MOD expects 2 arguments"))?;
-    if a.is_null() || b.is_null() {
-        return Ok(BqValue::Null);
-    }
-    let (BqValue::Int64(x), BqValue::Int64(y)) = (a, b) else {
-        return Err(BqError::query("MOD currently requires INT64 operands"));
-    };
-    if y == 0 {
-        return Err(BqError::semantic("division by zero in MOD"));
-    }
-    Ok(BqValue::Int64(x % y))
-}
-
-fn eval_int_div(args: Vec<BqValue>) -> BqResult<BqValue> {
-    let [a, b]: [BqValue; 2] = args
-        .try_into()
-        .map_err(|_| BqError::query("DIV expects 2 arguments"))?;
-    if a.is_null() || b.is_null() {
-        return Ok(BqValue::Null);
-    }
-    let (BqValue::Int64(x), BqValue::Int64(y)) = (a, b) else {
-        return Err(BqError::query("DIV currently requires INT64 operands"));
-    };
-    if y == 0 {
-        return Err(BqError::semantic("division by zero in DIV"));
-    }
-    x.checked_div(y)
-        .map(BqValue::Int64)
-        .ok_or_else(|| BqError::semantic("INT64 overflow in DIV"))
 }
 
 fn eval_ieee_divide(args: Vec<BqValue>) -> BqResult<BqValue> {

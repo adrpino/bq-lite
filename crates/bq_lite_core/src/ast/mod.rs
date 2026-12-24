@@ -35,7 +35,7 @@ pub use query::{
 pub use script::{
     AssertStmt, BeginEndBlock, CallStmt, CaseStmt, CaseStmtBranch, DeclareStmt,
     ExecuteImmediateStmt, ForInStmt, IfBranch, IfStmt, RaiseStmt, RepeatStmt, SetStmt,
-    TransactionStmt, WhileStmt,
+    SpannedStatement, StatementSpan, TransactionStmt, WhileStmt,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,7 +63,7 @@ pub enum Statement {
     Set(Box<SetStmt>),
     If(Box<IfStmt>),
     Case(Box<CaseStmt>),
-    Loop(Vec<Self>),
+    Loop(Vec<SpannedStatement>),
     While(Box<WhileStmt>),
     Repeat(Box<RepeatStmt>),
     ForIn(Box<ForInStmt>),

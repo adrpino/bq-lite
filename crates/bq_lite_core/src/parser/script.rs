@@ -1,9 +1,9 @@
 use crate::ast::{
     AssertStmt, BeginEndBlock, CallStmt, CaseStmt, CaseStmtBranch, DeclareStmt,
-    ExecuteImmediateStmt, ForInStmt, IfBranch, IfStmt, RaiseStmt, RepeatStmt, SetStmt, Statement,
-    TransactionStmt, WhileStmt,
+    ExecuteImmediateStmt, ForInStmt, IfBranch, IfStmt, RaiseStmt, RepeatStmt, SetStmt,
+    SpannedStatement, Statement, TransactionStmt, WhileStmt,
 };
-use crate::error::BqResult;
+use crate::error::{BqError, BqResult};
 
 use super::cursor::Parser;
 use super::expr::parse_expr;
@@ -11,19 +11,54 @@ use super::query::parse_query;
 use super::token::TokenKind;
 use super::types::parse_data_type;
 
-pub(super) fn parse_block_statements(
+/// `DECLARE` comes before every other statement of a script or `BEGIN` block.
+pub(super) fn check_declare_position(
+    p: &Parser,
+    before: &[SpannedStatement],
+    starts_scope: bool,
+) -> BqResult<()> {
+    let only_declares = before
+        .iter()
+        .all(|s| matches!(s.stmt, Statement::Declare(_)));
+    if !p.is_kw("DECLARE") || (starts_scope && only_declares) {
+        return Ok(());
+    }
+    Err(
+        BqError::query("Variable declarations are allowed only at the start of a block or script")
+            .with_span(p.current_span()),
+    )
+}
+
+fn parse_statements(
     p: &mut Parser,
     stop_kws: &[&str],
-) -> BqResult<Vec<Statement>> {
+    starts_scope: bool,
+) -> BqResult<Vec<SpannedStatement>> {
     let mut stmts = Vec::new();
     while !p.at_eof() && !stop_kws.iter().any(|kw| p.is_kw(kw)) {
         if p.eat(&TokenKind::Semicolon) {
             continue;
         }
-        stmts.push(super::parse_single_statement(p)?);
+        check_declare_position(p, &stmts, starts_scope)?;
+        stmts.push(super::parse_spanned_statement(p)?);
         let _ = p.eat(&TokenKind::Semicolon);
     }
     Ok(stmts)
+}
+
+pub(super) fn parse_block_statements(
+    p: &mut Parser,
+    stop_kws: &[&str],
+) -> BqResult<Vec<SpannedStatement>> {
+    parse_statements(p, stop_kws, false)
+}
+
+/// Statements of a `BEGIN` block, which can start with `DECLARE`.
+pub(super) fn parse_scope_statements(
+    p: &mut Parser,
+    stop_kws: &[&str],
+) -> BqResult<Vec<SpannedStatement>> {
+    parse_statements(p, stop_kws, true)
 }
 
 pub(super) fn parse_declare(p: &mut Parser) -> BqResult<DeclareStmt> {
@@ -40,7 +75,7 @@ pub(super) fn parse_declare(p: &mut Parser) -> BqResult<DeclareStmt> {
         None
     };
     if ty.is_none() && default_expr.is_none() {
-        return Err(crate::error::BqError::syntax(
+        return Err(BqError::syntax(
             "DECLARE requires a data type or DEFAULT expression",
             p.current_span(),
         ));
@@ -132,7 +167,7 @@ pub(super) fn parse_case_stmt(p: &mut Parser) -> BqResult<CaseStmt> {
     })
 }
 
-pub(super) fn parse_loop(p: &mut Parser) -> BqResult<Vec<Statement>> {
+pub(super) fn parse_loop(p: &mut Parser) -> BqResult<Vec<SpannedStatement>> {
     p.expect_kw("LOOP")?;
     let body = parse_block_statements(p, &["END"])?;
     p.expect_kw("END")?;
@@ -179,12 +214,15 @@ pub(super) fn parse_begin(p: &mut Parser) -> BqResult<Statement> {
     if p.eat_kw("TRANSACTION") {
         return Ok(Statement::Transaction(TransactionStmt::Begin));
     }
-    let body = parse_block_statements(p, &["EXCEPTION", "END"])?;
+    let body = parse_scope_statements(p, &["EXCEPTION", "END"])?;
     let exception_body = if p.eat_kw("EXCEPTION") {
         p.expect_kw("WHEN")?;
         p.expect_kw("ERROR")?;
         p.expect_kw("THEN")?;
-        Some(parse_block_statements(p, &["END"])?)
+        let outer = std::mem::replace(&mut p.in_handler, true);
+        let handler = parse_block_statements(p, &["END"])?;
+        p.in_handler = outer;
+        Some(handler)
     } else {
         None
     };
@@ -234,13 +272,19 @@ pub(super) fn parse_call(p: &mut Parser) -> BqResult<CallStmt> {
 }
 
 pub(super) fn parse_raise(p: &mut Parser) -> BqResult<RaiseStmt> {
+    let start = p.current_span();
     p.expect_kw("RAISE")?;
     let message = if p.eat_kw("USING") {
         p.expect_kw("MESSAGE")?;
         p.expect(&TokenKind::Eq, "'='")?;
         Some(parse_expr(p)?)
-    } else {
+    } else if p.in_handler {
         None
+    } else {
+        return Err(BqError::query(
+            "Cannot re-raise an existing exception outside of an exception handler",
+        )
+        .with_span(start));
     };
     Ok(RaiseStmt { message })
 }

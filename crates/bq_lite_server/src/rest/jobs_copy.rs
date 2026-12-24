@@ -458,6 +458,20 @@ pub(super) async fn dry_run_sql_async(
     .map_err(|e| BqError::internal(format!("Dry-run worker join error: {e}")))?
 }
 
+/// Temporary tables and transactions end with the script, so they need more than one statement.
+fn reject_script_only_statement(stmts: &[Statement]) -> BqResult<()> {
+    let message = match stmts {
+        [Statement::CreateTable(table)] if table.temp => {
+            "Use of CREATE TEMPORARY TABLE requires a script or session"
+        }
+        [Statement::Transaction(_)] => {
+            "Transaction control statements are supported only in scripts or sessions"
+        }
+        _ => return Ok(()),
+    };
+    Err(BqError::query(message))
+}
+
 fn run_sql_on_fork(
     fork: &mut Engine,
     sql: &str,
@@ -468,6 +482,7 @@ fn run_sql_on_fork(
 ) -> BqResult<QueryResult> {
     let prev_ds = fork.catalog().default_dataset().map(str::to_owned);
     let stmts = parse_script(sql)?;
+    reject_script_only_statement(&stmts)?;
     if default_ds.is_some() {
         fork.catalog_mut().set_default_dataset(default_ds);
     }

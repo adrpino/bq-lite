@@ -294,6 +294,23 @@ fn eval_justify_interval(args: &[BqValue]) -> BqResult<BqValue> {
     validate_interval(months, days, micros).map(BqValue::Interval)
 }
 
+pub(in crate::executor) fn eval_date_plus_days(
+    op: BinaryOp,
+    date: chrono::NaiveDate,
+    days: i64,
+) -> BqResult<BqValue> {
+    let (sign, days) = if op == BinaryOp::Sub {
+        ('-', days.checked_neg())
+    } else {
+        ('+', Some(days))
+    };
+    days.and_then(chrono::Duration::try_days)
+        .and_then(|delta| date.checked_add_signed(delta))
+        .and_then(|d| crate::types::validate_bq_date(d).ok())
+        .map(BqValue::Date)
+        .ok_or_else(|| BqError::semantic(format!("Overflow in DATE {sign} INT64 operator.")))
+}
+
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "Only Add/Sub/Mul are valid temporal or interval operators here"
@@ -335,7 +352,8 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
         (other, BqValue::Interval(iv)) => (other, *iv),
         _ => {
             return Err(BqError::query(format!(
-                "Unsupported arithmetic between {} and {}",
+                "No matching signature for operator {}\n  Argument types: {}, {}",
+                crate::executor::evaluator::operator_text(op),
                 left.infer_type()?,
                 right.infer_type()?
             )))
@@ -357,13 +375,19 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
             validate_bq_datetime(out).map(BqValue::Datetime)
         }
         BqValue::Timestamp(ts) => {
+            if iv.months != 0 {
+                return Err(BqError::semantic(
+                    "TIMESTAMP +/- INTERVAL is not supported for intervals with non-zero MONTH or YEAR part.",
+                ));
+            }
             let sign = if add { 1_i64 } else { -1_i64 };
             let delta = chrono::Duration::days(i64::from(iv.days) * sign)
                 + chrono::Duration::microseconds(iv.micros * sign);
             Ok(BqValue::Timestamp(*ts + delta))
         }
         _ => Err(BqError::query(format!(
-            "Unsupported arithmetic between {} and {}",
+            "No matching signature for operator {}\n  Argument types: {}, {}",
+            crate::executor::evaluator::operator_text(op),
             left.infer_type()?,
             right.infer_type()?
         ))),
@@ -386,7 +410,11 @@ fn try_eval_temporal_diff(left: &BqValue, right: &BqValue) -> BqResult<Option<Bq
             let bdt = b.and_hms_opt(0, 0, 0).unwrap_or_default();
             Ok(Some(diff_to_interval(*a - bdt)))
         }
-        (BqValue::Timestamp(a), BqValue::Timestamp(b)) => Ok(Some(diff_to_interval(*a - *b))),
+        (BqValue::Timestamp(a), BqValue::Timestamp(b)) => {
+            // Hours are never turned into days.
+            let micros = (*a - *b).num_microseconds().unwrap_or(0);
+            Ok(Some(BqInterval::new(0, 0, micros)))
+        }
         (BqValue::Time(a), BqValue::Time(b)) => {
             let micros = (*a - *b).num_microseconds().unwrap_or(0);
             Ok(Some(BqInterval::new(0, 0, micros)))

@@ -14,10 +14,10 @@ use crate::catalog::{Catalog, TableMeta};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowBinding, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
+use crate::executor::output::fit_column;
 use crate::executor::query::{eval_from_clause_public, execute_query, try_stream_query_rows};
 use crate::executor::result::QueryResult;
 use crate::storage::StorageEngine;
-use crate::types::coercion::coerce_value;
 use crate::types::BqValue;
 
 use assign::{
@@ -255,7 +255,7 @@ fn coerce_insert_slot(
             col_name: &col.name,
         }
     };
-    coerce_dml_value(val, &col.ty, expr, cctx)
+    fit_column(col, coerce_dml_value(val, &col.ty, expr, cctx)?, true)
 }
 
 pub(super) fn finalize_new_row_with_exprs(
@@ -315,7 +315,13 @@ pub(super) fn finalize_new_row_with_exprs(
     for (idx, col) in meta.columns.iter().enumerate() {
         if !provided.get(idx).copied().unwrap_or(false) {
             if let Some(ref def_expr) = col.default_expr {
-                let def_val = coerce_value(eval_expr(def_expr, &empty, ctx)?, &col.ty)?;
+                let def_val = coerce_insert_slot(
+                    col,
+                    eval_expr(def_expr, &empty, ctx)?,
+                    Some(std::slice::from_ref(def_expr)),
+                    0,
+                    false,
+                )?;
                 if let Some(slot) = row.get_mut(idx) {
                     *slot = def_val;
                 }

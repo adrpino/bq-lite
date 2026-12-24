@@ -191,6 +191,19 @@ fn try_parse_special_keyword_expr(p: &mut Parser, upper: &str) -> BqResult<Optio
     }
 }
 
+const IN_CAST: &str = "Parameterized types are not allowed in CAST expressions.";
+const IN_LITERAL: &str = "Parameterized types are not supported in literal value construction";
+
+/// A type without length, precision or scale.
+fn parse_plain_type(p: &mut Parser, message: &str) -> BqResult<DataTypeAst> {
+    let start = p.current_span();
+    let ty = parse_data_type(p)?;
+    if ty.has_type_params() {
+        return Err(BqError::query(message).with_span(start));
+    }
+    Ok(ty)
+}
+
 fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
     p.advance();
     p.expect(&TokenKind::LParen, "'('")?;
@@ -200,7 +213,7 @@ fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
             p.advance();
         }
         p.expect_kw("AS")?;
-        let ty = parse_data_type(p)?;
+        let ty = parse_plain_type(p, IN_CAST)?;
         let is_exact_num = matches!(
             ty,
             DataTypeAst::Numeric { .. } | DataTypeAst::BigNumeric { .. }
@@ -219,7 +232,7 @@ fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
     }
     let expr = parse_expr(p)?;
     p.expect_kw("AS")?;
-    let ty = parse_data_type(p)?;
+    let ty = parse_plain_type(p, IN_CAST)?;
     let (format, time_zone) = if p.eat_kw("FORMAT") {
         let fmt_expr = parse_expr(p)?;
         let tz_expr = if p.eat_kw("AT") {
@@ -305,7 +318,11 @@ fn parse_case(p: &mut Parser) -> BqResult<Expr> {
 fn parse_extract(p: &mut Parser) -> BqResult<Expr> {
     p.advance();
     p.expect(&TokenKind::LParen, "'('")?;
-    let part = p.parse_ident()?;
+    let mut part = p.parse_ident()?;
+    if part.value.eq_ignore_ascii_case("WEEK") && p.eat(&TokenKind::LParen) {
+        part.value = format!("WEEK({})", p.parse_ident()?.value);
+        p.expect(&TokenKind::RParen, "')'")?;
+    }
     p.expect_kw("FROM")?;
     let expr = parse_expr(p)?;
     let time_zone = if p.eat_kw("AT") {
@@ -363,7 +380,7 @@ fn try_parse_array_expr(p: &mut Parser) -> BqResult<Option<Expr>> {
         TokenKind::Lt => {
             p.advance();
             p.expect(&TokenKind::Lt, "'<'")?;
-            let elem_ty = parse_data_type(p)?;
+            let elem_ty = parse_plain_type(p, IN_LITERAL)?;
             p.expect_gt_angle()?;
             Ok(Some(parse_array_literal(p, Some(elem_ty))?))
         }
@@ -421,8 +438,7 @@ fn peek_delimited_raw_numeric_literal(p: &Parser) -> Option<(String, usize)> {
 
 fn try_parse_struct_expr(p: &mut Parser) -> BqResult<Option<Expr>> {
     let explicit_type = if matches!(p.peek_n(1).kind, TokenKind::Lt | TokenKind::Neq) {
-        let ty = parse_data_type(p)?;
-        Some(ty)
+        Some(parse_plain_type(p, IN_LITERAL)?)
     } else if matches!(p.peek_n(1).kind, TokenKind::LParen) {
         p.advance();
         None

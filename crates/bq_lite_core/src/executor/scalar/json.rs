@@ -4,13 +4,17 @@ use std::sync::Arc;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::error::{BqError, BqResult};
-use crate::types::BqValue;
+use crate::types::{json_to_text, BqStructFieldValue, BqValue};
 
-use super::json_fast::{extract_json_scalar_str, parse_json_path_cached};
+use super::json_fast::parse_json_path_cached;
 use super::json_path::{
     append_json_array_path, insert_json_array_path, remove_json_path, resolve_json_path,
-    resolve_json_query_path, set_json_path, write_bq_json_string,
+    resolve_json_query_path, set_json_path,
 };
+use super::json_raw::{
+    find_json, fits_in_double, parse_json_document, parse_json_input, RawJson, WideNumbers,
+};
+use super::json_text::to_json_text;
 
 pub(super) const JSON_FUNCTIONS: &[&str] = &[
     "BOOL",
@@ -24,7 +28,6 @@ pub(super) const JSON_FUNCTIONS: &[&str] = &[
     "JSON_EXTRACT_SCALAR",
     "JSON_EXTRACT_STRING_ARRAY",
     "JSON_FLATTEN",
-    "JSON_KEYS",
     "JSON_OBJECT",
     "JSON_QUERY",
     "JSON_QUERY_ARRAY",
@@ -58,89 +61,12 @@ pub(super) fn eval_json_fn(name: &str, args: Vec<BqValue>) -> BqResult<Option<Bq
             args.iter().map(bq_to_json).collect(),
         ))))),
         "JSON_FLATTEN" => eval_json_flatten(&args).map(Some),
-        "JSON_KEYS" => eval_json_keys(&args).map(Some),
         "JSON_SET" | "JSON_REMOVE" | "JSON_ARRAY_INSERT" | "JSON_ARRAY_APPEND" => {
             eval_json_mutate(name, args).map(Some)
         }
         "INT64" | "FLOAT64" | "BOOL" | "STRING" => eval_json_typed_accessor(name, args).map(Some),
         _ => Ok(None),
     }
-}
-
-fn parse_json_first_key_wins(s: &str) -> BqResult<JsonValue> {
-    struct FirstKeyVal(JsonValue);
-
-    impl<'de> serde::Deserialize<'de> for FirstKeyVal {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct ValVisitor;
-
-            impl<'de> serde::de::Visitor<'de> for ValVisitor {
-                type Value = FirstKeyVal;
-
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("any valid JSON value")
-                }
-
-                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-                    Ok(FirstKeyVal(JsonValue::Bool(v)))
-                }
-
-                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-                    Ok(FirstKeyVal(JsonValue::from(v)))
-                }
-
-                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                    Ok(FirstKeyVal(JsonValue::from(v)))
-                }
-
-                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                    Ok(FirstKeyVal(
-                        serde_json::Number::from_f64(v).map_or(JsonValue::Null, JsonValue::Number),
-                    ))
-                }
-
-                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                    Ok(FirstKeyVal(JsonValue::String(v.to_owned())))
-                }
-
-                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                    Ok(FirstKeyVal(JsonValue::String(v)))
-                }
-
-                fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                    Ok(FirstKeyVal(JsonValue::Null))
-                }
-
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> Result<Self::Value, A::Error> {
-                    let mut out = Vec::new();
-                    while let Some(FirstKeyVal(v)) = seq.next_element()? {
-                        out.push(v);
-                    }
-                    Ok(FirstKeyVal(JsonValue::Array(out)))
-                }
-
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Self::Value, A::Error> {
-                    let mut out = Map::new();
-                    while let Some((k, FirstKeyVal(v))) = map.next_entry::<String, FirstKeyVal>()? {
-                        out.entry(k).or_insert(v);
-                    }
-                    Ok(FirstKeyVal(JsonValue::Object(out)))
-                }
-            }
-
-            deserializer.deserialize_any(ValVisitor)
-        }
-    }
-
-    serde_json::from_str::<FirstKeyVal>(s)
-        .map(|v| v.0)
-        .map_err(|e| BqError::semantic(format!("Invalid JSON: {e}")))
 }
 
 #[expect(
@@ -153,7 +79,21 @@ fn eval_parse_json(args: &[BqValue]) -> BqResult<BqValue> {
     };
     match first {
         BqValue::Null => Ok(BqValue::Null),
-        BqValue::String(s) => parse_json_first_key_wins(s).map(|v| BqValue::Json(Arc::new(v))),
+        BqValue::String(s) => {
+            let numbers = match args.get(1) {
+                Some(BqValue::String(mode)) if mode.eq_ignore_ascii_case("round") => {
+                    WideNumbers::Round
+                }
+                _ => WideNumbers::Exact,
+            };
+            parse_json_document(s, numbers)
+                .map(|v| BqValue::Json(Arc::new(v)))
+                .map_err(|e| {
+                    BqError::semantic(format!(
+                        "Invalid input: {e}; error in PARSE_JSON expression"
+                    ))
+                })
+        }
         _ => Err(BqError::query("PARSE_JSON expects STRING")),
     }
 }
@@ -162,7 +102,41 @@ fn eval_to_json(args: &[BqValue]) -> BqResult<BqValue> {
     let Some(first) = args.first() else {
         return Err(BqError::query("TO_JSON expects 1 or 2 arguments"));
     };
+    if matches!(args.get(1), Some(BqValue::Bool(true))) {
+        return Ok(BqValue::Json(Arc::new(bq_to_json(
+            &stringify_wide_numbers(first),
+        ))));
+    }
     Ok(BqValue::Json(Arc::new(bq_to_json(first))))
+}
+
+/// Turns numbers that a double cannot hold exactly into strings.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only numbers and the containers around them change"
+)]
+fn stringify_wide_numbers(val: &BqValue) -> BqValue {
+    match val {
+        BqValue::Int64(_) | BqValue::Numeric(_) | BqValue::BigNumeric(_) => {
+            let text = val.to_string();
+            if fits_in_double(&text) {
+                val.clone()
+            } else {
+                BqValue::String(text)
+            }
+        }
+        BqValue::Array(items) => BqValue::Array(items.iter().map(stringify_wide_numbers).collect()),
+        BqValue::Struct(fields) => BqValue::Struct(
+            fields
+                .iter()
+                .map(|f| BqStructFieldValue {
+                    name: f.name.clone(),
+                    value: stringify_wide_numbers(&f.value),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn eval_to_json_string(args: &[BqValue]) -> BqResult<BqValue> {
@@ -170,9 +144,7 @@ fn eval_to_json_string(args: &[BqValue]) -> BqResult<BqValue> {
         return Err(BqError::query("TO_JSON_STRING expects 1 or 2 arguments"));
     };
     let pretty = matches!(args.get(1), Some(BqValue::Bool(true)));
-    let mut out = String::new();
-    write_bq_json_string(first, pretty, 0, &mut out, &bq_to_json)?;
-    Ok(BqValue::String(out))
+    Ok(BqValue::String(to_json_text(first, pretty)))
 }
 
 fn bq_to_json(val: &BqValue) -> JsonValue {
@@ -187,7 +159,7 @@ fn extract_json_input(val: &BqValue) -> BqResult<Option<Cow<'_, JsonValue>>> {
     match val {
         BqValue::Null => Ok(None),
         BqValue::Json(j) => Ok(Some(Cow::Borrowed(j.as_ref()))),
-        BqValue::String(s) => parse_json_first_key_wins(s).map(|v| Some(Cow::Owned(v))),
+        BqValue::String(s) => parse_json_input(s).map(|v| Some(Cow::Owned(v))),
         _ => Err(BqError::query("JSON function expects JSON or STRING input")),
     }
 }
@@ -196,15 +168,22 @@ fn eval_json_query(args: Vec<BqValue>, legacy_brackets: bool) -> BqResult<BqValu
     let [doc_v, path_v]: [BqValue; 2] = args
         .try_into()
         .map_err(|_| BqError::query("JSON_QUERY expects 2 arguments"))?;
-    let Some(doc) = extract_json_input(&doc_v)? else {
-        return Ok(BqValue::Null);
-    };
     let BqValue::String(path) = path_v else {
         return if path_v.is_null() {
             Ok(BqValue::Null)
         } else {
             Err(BqError::query("JSONPath must be STRING"))
         };
+    };
+    if let BqValue::String(raw) = &doc_v {
+        if legacy_brackets || path.trim_start().starts_with('$') {
+            let segs = parse_json_path_cached(&path, legacy_brackets)?;
+            let found = find_json(raw, &segs).filter(|v| !v.is_null());
+            return Ok(found.map_or(BqValue::Null, |v| BqValue::String(v.to_text())));
+        }
+    }
+    let Some(doc) = extract_json_input(&doc_v)? else {
+        return Ok(BqValue::Null);
     };
     let Some(target) = resolve_json_query_path(doc.as_ref(), &path, legacy_brackets)? else {
         return Ok(BqValue::Null);
@@ -215,7 +194,7 @@ fn eval_json_query(args: Vec<BqValue>, legacy_brackets: bool) -> BqResult<BqValu
     )]
     match doc_v {
         BqValue::Json(_) => Ok(BqValue::Json(Arc::new(target))),
-        _ => Ok(BqValue::String(target.to_string())),
+        _ => Ok(BqValue::String(json_to_text(&target))),
     }
 }
 
@@ -231,7 +210,8 @@ pub(in crate::executor) fn eval_json_value_borrowed(
     }
     if let BqValue::String(raw) = doc_v {
         let segs = parse_json_path_cached(path, legacy_brackets)?;
-        return Ok(extract_json_scalar_str(raw, &segs)?.map_or(BqValue::Null, BqValue::String));
+        let found = find_json(raw, &segs).and_then(RawJson::into_scalar);
+        return Ok(found.map_or(BqValue::Null, BqValue::String));
     }
     let Some(doc) = extract_json_input(doc_v)? else {
         return Ok(BqValue::Null);
@@ -273,35 +253,69 @@ fn eval_json_array_query(
     let mut it = args.into_iter();
     let doc_v = it.next().unwrap_or(BqValue::Null);
     let path_v = it.next().unwrap_or_else(|| BqValue::String("$".to_owned()));
-    let Some(doc) = extract_json_input(&doc_v)? else {
-        return Ok(BqValue::Null);
-    };
     let BqValue::String(path) = path_v else {
         return Ok(BqValue::Null);
     };
-    let Some(JsonValue::Array(arr)) = resolve_json_path(doc.as_ref(), &path, legacy_brackets)?
+    if let BqValue::String(raw) = &doc_v {
+        let segs = parse_json_path_cached(&path, legacy_brackets)?;
+        let Some(RawJson::Array(items)) = find_json(raw, &segs) else {
+            return Ok(BqValue::Null);
+        };
+        return Ok(if scalar_only {
+            scalar_array(
+                items
+                    .into_iter()
+                    .map(|item| (item.is_null(), item.into_scalar())),
+            )
+        } else {
+            BqValue::Array(
+                items
+                    .iter()
+                    .map(|item| BqValue::String(item.to_text()))
+                    .collect(),
+            )
+        });
+    }
+    let Some(doc) = extract_json_input(&doc_v)? else {
+        return Ok(BqValue::Null);
+    };
+    let Some(JsonValue::Array(items)) = resolve_json_path(doc.as_ref(), &path, legacy_brackets)?
     else {
         return Ok(BqValue::Null);
     };
-    let items: Vec<BqValue> = arr
-        .iter()
-        .map(|el| {
-            if scalar_only {
-                json_scalar_to_string(el).map_or(BqValue::Null, BqValue::String)
-            } else if matches!(doc_v, BqValue::Json(_)) {
-                BqValue::Json(Arc::new(el.clone()))
-            } else {
-                BqValue::String(el.to_string())
-            }
+    Ok(if scalar_only {
+        scalar_array(
+            items
+                .iter()
+                .map(|item| (item.is_null(), json_scalar_to_string(item))),
+        )
+    } else {
+        BqValue::Array(
+            items
+                .iter()
+                .map(|item| BqValue::Json(Arc::new(item.clone())))
+                .collect(),
+        )
+    })
+}
+
+/// `NULL` when an element is an object or an array.
+fn scalar_array(items: impl Iterator<Item = (bool, Option<String>)>) -> BqValue {
+    items
+        .map(|(is_null, text)| {
+            text.map_or_else(
+                || is_null.then_some(BqValue::Null),
+                |text| Some(BqValue::String(text)),
+            )
         })
-        .collect();
-    Ok(BqValue::Array(items))
+        .collect::<Option<Vec<_>>>()
+        .map_or(BqValue::Null, BqValue::Array)
 }
 
 fn json_scalar_to_string(v: &JsonValue) -> Option<String> {
     match v {
         JsonValue::String(s) => Some(s.clone()),
-        JsonValue::Number(n) => Some(n.to_string()),
+        JsonValue::Number(_) => Some(json_to_text(v)),
         JsonValue::Bool(b) => Some(b.to_string()),
         JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => None,
     }
@@ -396,25 +410,6 @@ fn eval_json_object_arrays(keys_v: BqValue, vals_v: BqValue) -> BqResult<BqValue
         map.entry(key).or_insert_with(|| bq_to_json(&v));
     }
     Ok(BqValue::Json(Arc::new(JsonValue::Object(map))))
-}
-
-fn eval_json_keys(args: &[BqValue]) -> BqResult<BqValue> {
-    let Some(first) = args.first() else {
-        return Err(BqError::query("JSON_KEYS expects 1 argument"));
-    };
-    let BqValue::Json(j) = first else {
-        return if first.is_null() {
-            Ok(BqValue::Null)
-        } else {
-            Err(BqError::query("JSON_KEYS expects JSON"))
-        };
-    };
-    let JsonValue::Object(map) = &**j else {
-        return Ok(BqValue::Null);
-    };
-    Ok(BqValue::Array(
-        map.keys().map(|k| BqValue::String(k.clone())).collect(),
-    ))
 }
 
 fn eval_json_flatten(args: &[BqValue]) -> BqResult<BqValue> {
@@ -541,11 +536,9 @@ fn try_eval_string_temporal(args: &[BqValue]) -> BqResult<Option<BqValue>> {
         return Ok(Some(BqValue::Null));
     }
     match (first, args.get(1)) {
-        (BqValue::Date(d), None) => Ok(Some(BqValue::String(d.format("%Y-%m-%d").to_string()))),
-        (BqValue::Datetime(dt), None) => Ok(Some(BqValue::String(
-            dt.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
-        ))),
-        (BqValue::Time(t), None) => Ok(Some(BqValue::String(t.format("%H:%M:%S%.f").to_string()))),
+        (BqValue::Date(_) | BqValue::Datetime(_) | BqValue::Time(_), None) => {
+            Ok(Some(BqValue::String(first.to_string())))
+        }
         (BqValue::Timestamp(ts), None) => Ok(Some(BqValue::String(
             crate::types::current_default_tz().format_bq_timestamp_string(*ts),
         ))),

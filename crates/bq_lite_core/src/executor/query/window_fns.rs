@@ -58,6 +58,9 @@ pub(super) fn eval_window_partition(
         "NTILE" => eval_ntile(call, part.indices, ctx, out),
         "PERCENT_RANK" | "CUME_DIST" => eval_dist_family(&upper, part.indices, part.keys, out),
         "LAG" | "LEAD" => eval_lag_lead(&upper, call, part.indices, part.rows, ctx, out),
+        "PERCENTILE_CONT" | "PERCENTILE_DISC" => {
+            super::window_percentile::eval_percentile(&upper, call, spec, part, ctx, out)
+        }
         "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
             eval_value_fn(&upper, call, part, spec, ctx, out)
         }

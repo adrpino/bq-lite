@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use chrono::{
     DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset as _,
-    Timelike, Utc,
+    TimeZone as _, Timelike, Utc,
 };
 use chrono_tz::Tz;
 
@@ -94,31 +94,26 @@ impl BqTimezone {
     pub(crate) fn local_to_utc(self, dt: NaiveDateTime) -> BqResult<DateTime<Utc>> {
         match self {
             Self::Utc => Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc)),
-            Self::Iana(tz) => dt
-                .and_local_timezone(tz)
-                .earliest()
-                .map(|d| d.with_timezone(&Utc))
-                .ok_or_else(|| {
-                    BqError::semantic("Ambiguous or invalid local datetime for timezone")
-                }),
+            Self::Iana(tz) => {
+                if let Some(d) = dt.and_local_timezone(tz).earliest() {
+                    return Ok(d.with_timezone(&Utc));
+                }
+                // A local time skipped by a clock change keeps the offset from before the change.
+                let offset = tz
+                    .offset_from_utc_datetime(&(dt - Duration::days(1)))
+                    .fix()
+                    .local_minus_utc();
+                Ok(DateTime::from_naive_utc_and_offset(
+                    dt - Duration::seconds(i64::from(offset)),
+                    Utc,
+                ))
+            }
             Self::Fixed(off) => dt
                 .and_local_timezone(off)
                 .single()
                 .map(|d| d.with_timezone(&Utc))
                 .ok_or_else(|| BqError::semantic("Invalid local datetime for timezone offset")),
         }
-    }
-
-    pub(crate) fn format_timestamp(self, ts: DateTime<Utc>, fmt: &str) -> BqResult<String> {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        let res = match self {
-            Self::Utc => write!(out, "{}", ts.format(fmt)),
-            Self::Iana(tz) => write!(out, "{}", ts.with_timezone(&tz).format(fmt)),
-            Self::Fixed(off) => write!(out, "{}", ts.with_timezone(&off).format(fmt)),
-        };
-        res.map_err(|_| BqError::semantic(format!("Invalid temporal format string: '{fmt}'")))?;
-        Ok(out)
     }
 
     /// Formats a `TIMESTAMP` using `BigQuery`'s canonical string representation
@@ -139,7 +134,7 @@ impl BqTimezone {
         let h = abs / 3600;
         let m = (abs % 3600) / 60;
         let s = abs % 60;
-        let mut out = local.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+        let mut out = super::text_fmt::format_datetime_text(local, ' ');
         if s != 0 {
             let _ = write!(out, "{sign}{h:02}:{m:02}:{s:02}");
         } else if m != 0 {

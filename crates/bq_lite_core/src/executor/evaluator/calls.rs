@@ -8,7 +8,7 @@ use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::{BqStructFieldValue, BqType, BqValue};
 
 use super::lambda::infer_expr_col_name;
-use super::{coerce_to_expr_supertype_ref, eval_expr, eval_expr_ref};
+use super::{coerce_to_expr_supertype_ref, eval_expr, eval_expr_ref, is_float_literal_expr};
 
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -78,6 +78,9 @@ pub(super) fn eval_function_expr(
             (owned_fn_name.as_str(), owned_upper.as_str())
         }
     };
+    if let Some(val) = super::eval_static_call(upper, call, row, ctx)? {
+        return Ok(val);
+    }
     validate_json_extract_path(upper, call)?;
     if matches!(
         upper,
@@ -103,17 +106,7 @@ pub(super) fn eval_function_expr(
     if let Some(res) = try_eval_json_value_borrowed(upper, call, row, ctx) {
         return apply_safe_prefix(res, call.safe_prefix);
     }
-    let mut args = Vec::with_capacity(call.args.len());
-    for (idx, arg) in call.args.iter().enumerate() {
-        if is_date_part_arg_pos(upper, idx) {
-            if let Some(part_str) = extract_date_part_arg(&arg.expr) {
-                args.push(BqValue::String(part_str));
-                continue;
-            }
-        }
-        args.push(eval_expr_ref(&arg.expr, row, ctx)?);
-    }
-    validate_date_add_sub_interval_unit(upper, call, &args)?;
+    let args = super::eval_call_args(upper, call, row, ctx)?;
     let res = if is_scalar_registered(upper) {
         eval_scalar_builtin(upper, args, ctx).and_then(|opt| {
             opt.ok_or_else(|| {
@@ -203,29 +196,6 @@ fn eval_short_circuit_fn(
     }
 }
 
-pub(in crate::executor) fn validate_date_add_sub_interval_unit(
-    upper: &str,
-    call: &FunctionCall,
-    args: &[BqValue],
-) -> BqResult<()> {
-    if !matches!(upper, "DATE_ADD" | "DATE_SUB")
-        || matches!(args.first(), Some(BqValue::Datetime(_) | BqValue::Null))
-    {
-        return Ok(());
-    }
-    if let Some(Expr::Interval { unit, end_unit, .. }) = call.args.get(1).map(|a| &a.expr) {
-        for part in [Some(unit), end_unit.as_ref()].into_iter().flatten() {
-            let p = part.value.to_ascii_uppercase();
-            if !matches!(p.as_str(), "DAY" | "WEEK" | "MONTH" | "QUARTER" | "YEAR") {
-                return Err(BqError::query(format!(
-                    "{upper} does not support the {p} date part when the argument is DATE type"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(in crate::executor) fn is_date_part_arg_pos(upper_fn: &str, idx: usize) -> bool {
     matches!(
         (upper_fn, idx),
@@ -243,7 +213,7 @@ pub(in crate::executor) fn is_date_part_arg_pos(upper_fn: &str, idx: usize) -> b
     clippy::wildcard_enum_match_arm,
     reason = "Only Ident and WEEK(dow) function calls represent date parts"
 )]
-fn extract_date_part_arg(expr: &Expr) -> Option<String> {
+pub(super) fn extract_date_part_arg(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Ident(id) => Some(id.value.clone()),
         Expr::Function(fc)
@@ -380,6 +350,7 @@ fn eval_nullif_typed(
     };
     let a = eval_expr_ref(&a_arg.expr, row, ctx)?;
     let b = eval_expr_ref(&b_arg.expr, row, ctx)?;
+    super::reject_arrays("NULLIF", &a)?;
     let val = if a.is_null() || b.is_null() {
         a
     } else if super::values_equal(&a, &b)? {
@@ -390,15 +361,55 @@ fn eval_nullif_typed(
     coerce_to_expr_supertype_ref(val, &[&a_arg.expr, &b_arg.expr], row, ctx)
 }
 
+/// Declared return type, or the type of the body with the declared parameter types. A parameter of
+/// type `ANY TYPE` has the type of its argument.
 pub(in crate::executor) fn lookup_udf_return_type(
-    name: &crate::ast::ObjectName,
+    call: &FunctionCall,
+    row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> Option<BqType> {
-    let (_, routine) = resolve_routine_meta(name, ctx)?;
+    let (routine_ref, routine) = resolve_routine_meta(&call.name, ctx)?;
     let crate::catalog::RoutineMeta::Function(cf) = routine.as_ref() else {
         return None;
     };
-    cf.returns.as_ref().and_then(|rt| rt.to_bq_type().ok())
+    let declared = cf.returns.as_ref().and_then(|rt| rt.to_bq_type().ok());
+    let crate::ast::FunctionBody::Expr(body) = &cf.body else {
+        return declared;
+    };
+    if declared.is_some() {
+        return declared;
+    }
+    let _guard = ctx
+        .enter_frame(crate::executor::context::FrameKey::udf(&routine_ref))
+        .ok()?;
+    let bindings = cf
+        .params
+        .iter()
+        .enumerate()
+        .map(|(idx, param)| {
+            let declared = param.ty.to_bq_type().ok();
+            let ty = declared
+                .filter(|ty| *ty != BqType::UntypedNull)
+                .or_else(|| {
+                    call.args
+                        .get(idx)
+                        .map(|a| crate::executor::query::infer_expr_type_public(&a.expr, row, ctx))
+                });
+            crate::executor::context::RowBinding {
+                qualifier: None,
+                name: std::sync::Arc::from(param.name.value.as_str()),
+                ty: ty.unwrap_or(BqType::UntypedNull),
+                value: BqValue::Null,
+            }
+        })
+        .collect();
+    let ty = crate::executor::query::infer_expr_type_public(body, &EvalRow::new(bindings), ctx);
+    // An untyped NULL is an INT64.
+    Some(if matches!(ty, BqType::UntypedNull) {
+        BqType::Int64
+    } else {
+        ty
+    })
 }
 
 fn resolve_routine_meta(
@@ -583,7 +594,7 @@ pub(super) fn eval_array_literal(
     }
     let target_elem = match elem_type {
         Some(ast_ty) => ast_ty.to_bq_type()?,
-        None => infer_array_elem_type(&types, elements)?,
+        None => infer_array_elem_type(&mut types, elements)?,
     };
     if matches!(target_elem, BqType::Array(_)) {
         return Err(BqError::query("Arrays of arrays are not supported"));
@@ -615,17 +626,8 @@ pub(super) fn eval_array_literal(
     Ok(BqValue::Array(coerced))
 }
 
-fn is_float_literal_expr(el: &Expr) -> bool {
-    if matches!(el, Expr::Literal(crate::ast::Literal::Float(_))) {
-        return true;
-    }
-    if let Expr::Unary { expr: inner, .. } = el {
-        return matches!(inner.as_ref(), Expr::Literal(crate::ast::Literal::Float(_)));
-    }
-    false
-}
-
-fn infer_array_elem_type(types: &[BqType], elements: &[Expr]) -> BqResult<BqType> {
+fn infer_array_elem_type(types: &mut [BqType], elements: &[Expr]) -> BqResult<BqType> {
+    super::adapt_literal_types(elements.iter(), types);
     if let Ok(t) = common_supertype(types) {
         return Ok(t);
     }

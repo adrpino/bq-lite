@@ -10,7 +10,25 @@ use super::schema::resolve_struct_type_for_name;
 use super::type_infer::infer_expr_type;
 
 pub(super) fn build_proj_names(select: &Select) -> Vec<Option<Arc<str>>> {
+    let taken: Vec<String> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expr, alias } => alias
+                .as_ref()
+                .map(|a| a.value.clone())
+                .or_else(|| infer_expr_col_name(expr)),
+            SelectItem::Wildcard { .. } => None,
+        })
+        .collect();
     let mut anon_idx = 0_usize;
+    let mut next_free = || loop {
+        let name = format!("f{anon_idx}_");
+        anon_idx += 1;
+        if !taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+            return name;
+        }
+    };
     select
         .projection
         .iter()
@@ -20,11 +38,7 @@ pub(super) fn build_proj_names(select: &Select) -> Vec<Option<Arc<str>>> {
                     .as_ref()
                     .map(|a| a.value.clone())
                     .or_else(|| infer_expr_col_name(expr))
-                    .unwrap_or_else(|| {
-                        let n = format!("f{anon_idx}_");
-                        anon_idx += 1;
-                        n
-                    });
+                    .unwrap_or_else(&mut next_free);
                 Some(Arc::from(s))
             }
             SelectItem::Wildcard { .. } => None,

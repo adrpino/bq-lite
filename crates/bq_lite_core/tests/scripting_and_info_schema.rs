@@ -46,12 +46,12 @@ fn execute_immediate_procedures_and_transactions() {
 
     e.exec_script(
         r"
+        DECLARE ans INT64 DEFAULT 0;
+        DECLARE dyn INT64 DEFAULT 0;
         CREATE PROCEDURE ds.double_sum(IN x INT64, OUT res INT64)
         BEGIN
             SET res = x * 2;
         END;
-        DECLARE ans INT64 DEFAULT 0;
-        DECLARE dyn INT64 DEFAULT 0;
         CALL ds.double_sum(21, ans);
         EXECUTE IMMEDIATE 'SELECT @k + ?' INTO dyn USING 8 AS k, 2;
         INSERT INTO ds.log VALUES (ans), (dyn);

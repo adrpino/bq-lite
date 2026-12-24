@@ -114,7 +114,7 @@ fn issue_48_array_agg_top_k_tie_breaking_nulls_distinct_and_errors() {
         .exec(
             "SELECT g,
                     ARRAY_AGG(val IGNORE NULLS ORDER BY k1 DESC, k2 ASC LIMIT 1) AS top1,
-                    ARRAY_AGG(val RESPECT NULLS ORDER BY k1 DESC LIMIT 1) AS top1_null,
+                    TO_JSON_STRING(ARRAY_AGG(val RESPECT NULLS ORDER BY k1 DESC LIMIT 1)) AS top1_null,
                     ARRAY_AGG(val IGNORE NULLS ORDER BY k1 DESC LIMIT 2) AS top2,
                     ARRAY_AGG(val ORDER BY k1 DESC LIMIT 0) AS top0,
                     ARRAY_AGG(DISTINCT val IGNORE NULLS ORDER BY k1 DESC LIMIT 2) AS dist2
@@ -128,7 +128,7 @@ fn issue_48_array_agg_top_k_tie_breaking_nulls_distinct_and_errors() {
         r.rows[0][1],
         BqValue::Array(vec![BqValue::String("first_tie".to_owned())])
     );
-    assert_eq!(r.rows[0][2], BqValue::Array(vec![BqValue::Null]));
+    assert_eq!(r.rows[0][2], BqValue::String("[null]".to_owned()));
     assert_eq!(
         r.rows[0][3],
         BqValue::Array(vec![
@@ -177,7 +177,7 @@ fn issue_48_array_agg_heap_nan_and_empty_validation() {
     )
     .unwrap();
     let top3 = eng
-        .exec("SELECT g, ARRAY_AGG(x ORDER BY x ASC NULLS FIRST LIMIT 3) FROM ds.nums GROUP BY g ORDER BY g")
+        .exec("SELECT g, ARRAY_LENGTH(a), a[OFFSET(0)] FROM (SELECT g, ARRAY_AGG(x ORDER BY x ASC NULLS FIRST LIMIT 3) AS a FROM ds.nums GROUP BY g) ORDER BY g")
         .unwrap();
     let full3 = eng
         .exec(
@@ -185,11 +185,8 @@ fn issue_48_array_agg_heap_nan_and_empty_validation() {
         )
         .unwrap();
     for (r_top, r_full) in top3.rows.iter().zip(&full3.rows) {
-        let BqValue::Array(items) = &r_top[1] else {
-            panic!("expected ARRAY");
-        };
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0], r_full[1]);
+        assert_eq!(r_top[1], BqValue::Int64(3));
+        assert_eq!(r_top[2], r_full[1]);
     }
 }
 

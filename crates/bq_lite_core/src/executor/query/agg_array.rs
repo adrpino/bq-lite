@@ -135,7 +135,7 @@ impl ArrayAggAcc {
             Self::Collect(items) => {
                 let mut keys = Vec::with_capacity(spec.order_by.len());
                 for ob in spec.order_by {
-                    keys.push(eval_expr_ref(&ob.expr, row, ctx)?);
+                    keys.push(eval_sort_key(ob, row, ctx)?);
                 }
                 items.push((val, keys));
                 Ok(())
@@ -233,7 +233,7 @@ fn push_single_best_deferred(
     let Some(ob0) = spec.order_by.first() else {
         return Ok(());
     };
-    let k0 = eval_expr_ref(&ob0.expr, row, ctx)?;
+    let k0 = eval_sort_key(ob0, row, ctx)?;
     let take = match best {
         None => true,
         Some(cur) => compare_single_order_key(&k0, &cur.key0, ob0)? == Ordering::Less,
@@ -253,6 +253,12 @@ fn push_single_best_deferred(
     Ok(())
 }
 
+fn eval_sort_key(ob: &OrderByExpr, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
+    let key = eval_expr_ref(&ob.expr, row, ctx)?;
+    super::key_types::check_order_key(&key)?;
+    Ok(key)
+}
+
 fn push_single_best(
     best: &mut Option<Box<SingleBestEntry>>,
     order_by: &[OrderByExpr],
@@ -263,7 +269,7 @@ fn push_single_best(
     let Some(ob0) = order_by.first() else {
         return Ok(());
     };
-    let k0 = eval_expr_ref(&ob0.expr, row, ctx)?;
+    let k0 = eval_sort_key(ob0, row, ctx)?;
     if order_by.len() == 1 {
         let take = match best {
             None => true,
@@ -280,7 +286,7 @@ fn push_single_best(
     }
     let mut rest_keys = Vec::with_capacity(order_by.len().saturating_sub(1));
     for ob in order_by.iter().skip(1) {
-        rest_keys.push(eval_expr_ref(&ob.expr, row, ctx)?);
+        rest_keys.push(eval_sort_key(ob, row, ctx)?);
     }
     let take = match best {
         None => true,
@@ -324,7 +330,7 @@ fn push_top_k(
 ) -> BqResult<()> {
     let mut keys = Vec::with_capacity(order_by.len());
     for ob in order_by {
-        keys.push(eval_expr_ref(&ob.expr, row, ctx)?);
+        keys.push(eval_sort_key(ob, row, ctx)?);
     }
     let seq = tk.seq;
     tk.seq = seq.saturating_add(1);

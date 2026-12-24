@@ -216,16 +216,13 @@ fn milestone_g6_case_insensitive_dataset_storage_and_struct_null_eq() {
             "SELECT \
                (STRUCT(1, NULL) = STRUCT(1, NULL)) IS NULL AS s_null, \
                (STRUCT(1, NULL) = STRUCT(2, NULL)) AS s_false, \
-               ([1, NULL] = [1, NULL]) IS NULL AS a_null, \
-               ([1, NULL] = [2, NULL]) AS a_false, \
                (STRUCT(1, NULL) IS NOT DISTINCT FROM STRUCT(1, NULL)) AS s_dist",
         )
         .unwrap();
     assert_eq!(eq_qr.rows[0][0], BqValue::Bool(true));
     assert_eq!(eq_qr.rows[0][1], BqValue::Bool(false));
     assert_eq!(eq_qr.rows[0][2], BqValue::Bool(true));
-    assert_eq!(eq_qr.rows[0][3], BqValue::Bool(false));
-    assert_eq!(eq_qr.rows[0][4], BqValue::Bool(true));
+    assert!(eng.query("SELECT [1] = [1]").is_err());
 }
 
 #[test]

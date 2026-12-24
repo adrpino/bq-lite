@@ -53,7 +53,7 @@ fn parses_literals_identifiers_and_operators() {
 #[test]
 fn parses_expressions_joins_windows_ctes_and_pipe_syntax() {
     assert_all_parse(&[
-        "SELECT CAST(x AS INT64), SAFE_CAST(y AS NUMERIC(10, 2)), CAST(d AS STRING FORMAT 'YYYY-MM-DD')",
+        "SELECT CAST(x AS INT64), SAFE_CAST(y AS NUMERIC), CAST(d AS STRING FORMAT 'YYYY-MM-DD')",
         "SELECT CASE x WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'other' END",
         "SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END",
         "SELECT EXTRACT(DAY FROM d), EXTRACT(YEAR FROM ts)",
@@ -152,7 +152,7 @@ fn parses_dml_ddl_and_scripting_statements() {
         "EXECUTE IMMEDIATE 'SELECT @x + ?' INTO out_var USING 5 AS x, 10",
         "CALL ds.my_proc(1, @out)",
         "RAISE USING MESSAGE = 'boom'",
-        "RAISE",
+        "BEGIN SELECT 1; EXCEPTION WHEN ERROR THEN RAISE; END",
         "ASSERT 1 = 1 AS 'sanity'",
         "LEAVE",
         "ITERATE",

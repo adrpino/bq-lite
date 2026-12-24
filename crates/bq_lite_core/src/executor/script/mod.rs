@@ -1,27 +1,32 @@
 mod control;
+mod errors;
 mod observer;
+mod vars;
 
 use std::collections::BTreeMap;
 
 use chrono::Utc;
 
-use crate::ast::{DeclareStmt, SetStmt, Statement, TransactionStmt};
+use crate::ast::{DataTypeAst, Statement, TransactionStmt};
 use crate::catalog::Catalog;
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{ExecContext, ScriptBindings};
 use crate::executor::ddl::execute_ddl_with_bindings;
 use crate::executor::dml::execute_dml_with_bindings;
+use crate::executor::output::finish_query_result;
 use crate::executor::query::execute_query;
 use crate::executor::result::QueryResult;
 use crate::parser::SpannedStatement;
 use crate::storage::StorageEngine;
-use crate::types::coercion::coerce_value;
-use crate::types::BqValue;
+use crate::types::{BqType, BqValue};
 
 use control::{
-    eval_in_state, exec_assert, exec_begin_end, exec_call, exec_case_stmt, exec_execute_immediate,
-    exec_for_in, exec_if, exec_loop, exec_raise, exec_repeat, exec_while,
+    exec_assert, exec_begin_end, exec_call, exec_case_stmt, exec_execute_immediate, exec_for_in,
+    exec_if, exec_loop, exec_raise, exec_repeat, exec_while,
 };
+use errors::RaisedError;
+use vars::{exec_declare, exec_set};
+
 pub use observer::{
     classify_sql, is_child_job_statement, is_script_statement, is_script_stmts,
     statement_type_name, ScriptStackFrame, ScriptStatementEvent, ScriptStatementObserver,
@@ -38,6 +43,10 @@ pub(super) enum FlowSignal {
 #[derive(Default)]
 pub(in crate::executor) struct ScriptState<'obs> {
     pub vars: BTreeMap<String, BqValue>,
+    pub var_types: BTreeMap<String, BqType>,
+    pub var_params: BTreeMap<String, DataTypeAst>,
+    raised: Option<RaisedError>,
+    handling: Vec<RaisedError>,
     pub sys_vars: BTreeMap<String, BqValue>,
     pub params: BTreeMap<String, BqValue>,
     pub positional_params: Vec<BqValue>,
@@ -63,6 +72,7 @@ impl ScriptState<'_> {
             params: self.params.clone(),
             positional_params: self.positional_params.clone(),
             vars: self.vars.clone(),
+            var_types: self.var_types.clone(),
             sys_vars: self.sys_vars.clone(),
             outer_rows: Vec::new(),
             now: Utc::now(),
@@ -84,7 +94,7 @@ impl ScriptState<'_> {
 }
 
 pub(in crate::executor) fn execute_script_stmts(
-    stmts: &[Statement],
+    stmts: &[SpannedStatement],
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
 ) -> BqResult<QueryResult> {
@@ -92,7 +102,7 @@ pub(in crate::executor) fn execute_script_stmts(
 }
 
 pub(in crate::executor) fn execute_script_stmts_with_params(
-    stmts: &[Statement],
+    stmts: &[SpannedStatement],
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
     params: &BTreeMap<String, BqValue>,
@@ -108,8 +118,20 @@ pub(in crate::executor) fn execute_script_stmts_with_params(
     )
 }
 
+/// One statement, also after `CREATE TEMP FUNCTION`, is a query and not a script.
+fn is_script(stmts: &[SpannedStatement]) -> bool {
+    let mut rest = stmts
+        .iter()
+        .skip_while(|s| matches!(&s.stmt, Statement::CreateFunction(function) if function.temp));
+    match (rest.next(), rest.next()) {
+        (Some(only), None) => !is_child_job_statement(&only.stmt),
+        (None, _) => false,
+        _ => true,
+    }
+}
+
 pub(in crate::executor) fn execute_script_stmts_with_governance(
-    stmts: &[Statement],
+    stmts: &[SpannedStatement],
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
     params: &BTreeMap<String, BqValue>,
@@ -127,7 +149,12 @@ pub(in crate::executor) fn execute_script_stmts_with_governance(
         .insert("row_count".to_owned(), BqValue::Int64(0));
     let res = exec_block(stmts, catalog, storage, &mut state);
     rollback_open_txn(&mut state, catalog, storage);
-    let _ = res?;
+    if let Err(err) = res {
+        return Err(match state.raised.take() {
+            Some(raised) if is_script(stmts) => raised.into_script_error(),
+            _ => err,
+        });
+    }
     Ok(state.last_result)
 }
 
@@ -149,9 +176,14 @@ pub(in crate::executor) fn execute_spanned_script_with_observer(
     state
         .sys_vars
         .insert("row_count".to_owned(), BqValue::Int64(0));
-    let res = exec_block_spanned(stmts, catalog, storage, &mut state);
+    let res = exec_block(stmts, catalog, storage, &mut state);
     rollback_open_txn(&mut state, catalog, storage);
-    let _ = res?;
+    if let Err(err) = res {
+        return Err(match state.raised.take() {
+            Some(raised) if is_script(stmts) => raised.into_script_error(),
+            _ => err,
+        });
+    }
     Ok(state.last_result)
 }
 
@@ -166,7 +198,7 @@ pub(super) fn rollback_open_txn(
     }
 }
 
-pub(super) fn exec_block_spanned(
+pub(super) fn exec_block(
     stmts: &[SpannedStatement],
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
@@ -182,23 +214,11 @@ pub(super) fn exec_block_spanned(
             procedure_id: None,
         });
         let res = exec_single_stmt(&spanned.stmt, catalog, storage, state);
+        if let Err(err) = &res {
+            state.note_error(err, &spanned.stmt);
+        }
         state.current_frame = prev;
         let sig = res?;
-        if sig != FlowSignal::Normal {
-            return Ok(sig);
-        }
-    }
-    Ok(FlowSignal::Normal)
-}
-
-pub(super) fn exec_block(
-    stmts: &[Statement],
-    catalog: &mut Catalog,
-    storage: &mut StorageEngine,
-    state: &mut ScriptState<'_>,
-) -> BqResult<FlowSignal> {
-    for stmt in stmts {
-        let sig = exec_single_stmt(stmt, catalog, storage, state)?;
         if sig != FlowSignal::Normal {
             return Ok(sig);
         }
@@ -262,7 +282,7 @@ fn exec_single_stmt_body(
     }
     if let Statement::Query(q) = stmt {
         let ctx = state.make_ctx(catalog, storage);
-        let qr = execute_query(q, &ctx)?;
+        let qr = execute_query(q, &ctx).and_then(finish_query_result)?;
         let cnt = i64::try_from(qr.rows.len()).unwrap_or(i64::MAX);
         state
             .sys_vars
@@ -304,7 +324,7 @@ fn exec_single_stmt_body(
         Statement::Call(c) => exec_call(c, catalog, storage, state),
         Statement::Raise(r) => exec_raise(r, catalog, storage, state),
         Statement::Assert(a) => exec_assert(a, catalog, storage, state),
-        Statement::Transaction(tx) => Ok(exec_transaction(*tx, catalog, storage, state)),
+        Statement::Transaction(tx) => exec_transaction(*tx, catalog, storage, state),
         Statement::Break => Ok(FlowSignal::Break),
         Statement::Continue => Ok(FlowSignal::Continue),
         Statement::Return => Ok(FlowSignal::Return),
@@ -330,138 +350,34 @@ fn exec_single_stmt_body(
     }
 }
 
-fn exec_declare(
-    stmt: &DeclareStmt,
-    catalog: &Catalog,
-    storage: &StorageEngine,
-    state: &mut ScriptState<'_>,
-) -> BqResult<FlowSignal> {
-    let default_val = match &stmt.default_expr {
-        Some(e) => {
-            let v = eval_in_state(e, catalog, storage, state)?;
-            match &stmt.ty {
-                Some(ty) => coerce_value(v, &ty.to_bq_type()?)?,
-                None => v,
-            }
-        }
-        None => BqValue::Null,
-    };
-    for var in &stmt.vars {
-        let key = var.value.to_ascii_lowercase();
-        if state.vars.contains_key(&key) {
-            return Err(BqError::query(format!(
-                "Variable '{}' is already declared",
-                var.value
-            )));
-        }
-        state.vars.insert(key, default_val.clone());
-    }
-    Ok(FlowSignal::Normal)
-}
-
-fn exec_set(
-    stmt: &SetStmt,
-    catalog: &Catalog,
-    storage: &StorageEngine,
-    state: &mut ScriptState<'_>,
-) -> BqResult<FlowSignal> {
-    if !stmt.parenthesized && stmt.targets.len() == 1 {
-        let val = eval_in_state(&stmt.value, catalog, storage, state)?;
-        if let Some(first) = stmt.targets.first() {
-            if first.value.eq_ignore_ascii_case("@@time_zone") {
-                let BqValue::String(ref tz_s) = val else {
-                    return Err(BqError::query("@@time_zone must be a STRING"));
-                };
-                let parsed = crate::types::BqTimezone::parse(tz_s)?;
-                tz_s.trim()
-                    .clone_into(&mut state.governance.default_time_zone);
-                state.governance.default_tz = parsed;
-                let _ = crate::types::set_current_default_tz(parsed);
-                state.sys_vars.insert(
-                    "time_zone".to_owned(),
-                    BqValue::String(tz_s.trim().to_owned()),
-                );
-            } else if let Some(sys_name) = first.value.strip_prefix("@@") {
-                state.sys_vars.insert(sys_name.to_ascii_lowercase(), val);
-            } else {
-                state.vars.insert(first.value.to_ascii_lowercase(), val);
-            }
-        }
-        return Ok(FlowSignal::Normal);
-    }
-    if let crate::ast::Expr::Subquery(ref q) = stmt.value {
-        let ctx = state.make_ctx(catalog, storage);
-        let qr = execute_query(q, &ctx)?;
-        let Some(row) = qr.rows.into_iter().next() else {
-            for target in &stmt.targets {
-                state
-                    .vars
-                    .insert(target.value.to_ascii_lowercase(), BqValue::Null);
-            }
-            return Ok(FlowSignal::Normal);
-        };
-        if row.len() == 1 {
-            if let Some(BqValue::Struct(fields)) = row.first() {
-                if fields.len() == stmt.targets.len() {
-                    for (target, field) in stmt.targets.iter().zip(fields.iter()) {
-                        state
-                            .vars
-                            .insert(target.value.to_ascii_lowercase(), field.value.clone());
-                    }
-                    return Ok(FlowSignal::Normal);
-                }
-            }
-        }
-        if row.len() != stmt.targets.len() {
-            return Err(BqError::query("Multi-variable SET column count mismatch"));
-        }
-        for (target, val) in stmt.targets.iter().zip(row) {
-            state.vars.insert(target.value.to_ascii_lowercase(), val);
-        }
-        return Ok(FlowSignal::Normal);
-    }
-    let val = eval_in_state(&stmt.value, catalog, storage, state)?;
-    if let BqValue::Struct(fields) = val {
-        if fields.len() != stmt.targets.len() {
-            return Err(BqError::query("Multi-variable SET field count mismatch"));
-        }
-        for (target, field) in stmt.targets.iter().zip(fields) {
-            state
-                .vars
-                .insert(target.value.to_ascii_lowercase(), field.value);
-        }
-        return Ok(FlowSignal::Normal);
-    }
-    if stmt.targets.len() == 1 {
-        if let Some(first) = stmt.targets.first() {
-            state.vars.insert(first.value.to_ascii_lowercase(), val);
-        }
-        return Ok(FlowSignal::Normal);
-    }
-    Err(BqError::query(
-        "Multi-variable SET requires a STRUCT or subquery value",
-    ))
-}
-
 fn exec_transaction(
     tx: TransactionStmt,
     catalog: &mut Catalog,
     storage: &mut StorageEngine,
     state: &mut ScriptState<'_>,
-) -> FlowSignal {
-    match tx {
-        TransactionStmt::Begin => {
+) -> BqResult<FlowSignal> {
+    let open = state.txn_snapshot.take();
+    match (tx, open) {
+        (TransactionStmt::Begin, None) => {
             state.txn_snapshot = Some((catalog.clone(), storage.clone()));
         }
-        TransactionStmt::Commit => {
-            state.txn_snapshot = None;
+        (TransactionStmt::Begin, open) => {
+            state.txn_snapshot = open;
+            return Err(BqError::query(
+                "Cannot begin a nested transaction in an active transaction",
+            ));
         }
-        TransactionStmt::Rollback => {
-            if let Some((cat, st)) = state.txn_snapshot.take() {
-                *catalog = cat;
-                *storage = st;
-            }
+        (TransactionStmt::Commit, Some(_)) => {}
+        (TransactionStmt::Rollback, Some((cat, st))) => {
+            *catalog = cat;
+            *storage = st;
+        }
+        (TransactionStmt::Commit, None) => {
+            return Err(BqError::query("There is no active transaction to commit"));
+        }
+        (TransactionStmt::Rollback, None) => {
+            return Err(BqError::query("There is no active transaction to rollback"));
         }
     }
-    FlowSignal::Normal
+    Ok(FlowSignal::Normal)
 }

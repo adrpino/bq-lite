@@ -90,6 +90,32 @@ pub enum DataTypeAst {
 }
 
 impl DataTypeAst {
+    /// Whether the type has a length, precision or scale, also inside arrays and structs.
+    #[must_use]
+    pub fn has_type_params(&self) -> bool {
+        match self {
+            Self::Numeric { precision, .. } | Self::BigNumeric { precision, .. } => {
+                precision.is_some()
+            }
+            Self::String { max_len } | Self::Bytes { max_len } => max_len.is_some(),
+            Self::Array(inner) | Self::Range(inner) => inner.has_type_params(),
+            Self::Struct(fields) | Self::Table(fields) => {
+                fields.iter().any(|field| field.ty.has_type_params())
+            }
+            Self::Bool
+            | Self::Int64
+            | Self::Float64
+            | Self::Date
+            | Self::Datetime
+            | Self::Time
+            | Self::Timestamp
+            | Self::Interval
+            | Self::Json
+            | Self::Geography
+            | Self::AnyType => false,
+        }
+    }
+
     /// Converts AST type annotation into runtime [`BqType`].
     pub fn to_bq_type(&self) -> crate::error::BqResult<BqType> {
         match self {

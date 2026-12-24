@@ -24,6 +24,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 csv = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+icu_normalizer = "2"
 md-5 = { version = "0.11", default-features = false }
 num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = "0.1"

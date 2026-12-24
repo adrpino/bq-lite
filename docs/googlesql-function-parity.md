@@ -8,6 +8,8 @@ Every function listed as `implemented` in a table below must exist in the corres
 | Function | Status | Notes |
 |---|---|---|
 | `ABS` | `implemented` | Absolute value |
+| `ACOS` | `implemented` | Inverse cosine |
+| `ACOSH` | `implemented` | Inverse hyperbolic cosine |
 | `ADD_MONTHS` | `implemented` | Adds months to `DATE` or `DATETIME` preserving end-of-month |
 | `ARRAY_AVG` | `implemented` | Average of numeric or `INTERVAL` array elements |
 | `ARRAY_CONCAT` | `implemented` | Concatenates arrays |
@@ -29,6 +31,11 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `ARRAY_TO_STRING` | `implemented` | Joins array elements |
 | `ARRAY_TRANSFORM` | `implemented` | Maps array elements via lambda |
 | `ASCII` | `implemented` | ASCII code of first byte |
+| `ASIN` | `implemented` | Inverse sine |
+| `ASINH` | `implemented` | Inverse hyperbolic sine |
+| `ATAN` | `implemented` | Inverse tangent |
+| `ATAN2` | `implemented` | Inverse tangent of a quotient, with quadrant |
+| `ATANH` | `implemented` | Inverse hyperbolic tangent |
 | `BIT_COUNT` | `implemented` | Number of set bits in `INT64` or `BYTES` |
 | `BOOL` | `implemented` | Extracts `BOOL` from `JSON` |
 | `BYTE_LENGTH` | `implemented` | UTF-8 byte count |
@@ -41,6 +48,9 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `CODE_POINTS_TO_BYTES` | `implemented` | Converts `ARRAY<INT64>` byte code points to `BYTES` |
 | `CODE_POINTS_TO_STRING` | `implemented` | Converts `ARRAY<INT64>` Unicode code points to `STRING` |
 | `CONCAT` | `implemented` | `STRING` or `BYTES` concatenation |
+| `CONTAINS_SUBSTR` | `implemented` | Normalized, case-insensitive search in any value; `json_scope` |
+| `COS` | `implemented` | Cosine |
+| `COSH` | `implemented` | Hyperbolic cosine |
 | `COT` | `implemented` | Cotangent (`1 / TAN(x)`) |
 | `COTH` | `implemented` | Hyperbolic cotangent (`1 / TANH(x)`) |
 | `CSC` | `implemented` | Cosecant (`1 / SIN(x)`) |
@@ -50,20 +60,21 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `CURRENT_TIME` | `implemented` | Current UTC time |
 | `CURRENT_TIMESTAMP` | `implemented` | Current UTC timestamp |
 | `DATE` | `implemented` | `DATE` constructor |
-| `DATE_ADD` | `implemented` | Adds `INTERVAL` to `DATE` |
-| `DATE_BUCKET` | `implemented` | Buckets `DATE` by `INTERVAL` width |
-| `DATE_DIFF` | `implemented` | Difference between `DATE`s |
-| `DATE_FROM_UNIX_DATE` | `implemented` | Epoch days to `DATE` |
-| `DATE_SUB` | `implemented` | Subtracts `INTERVAL` from `DATE` |
-| `DATE_TRUNC` | `implemented` | Truncates `DATE` to part |
 | `DATETIME` | `implemented` | `DATETIME` constructor |
 | `DATETIME_ADD` | `implemented` | Adds `INTERVAL` to `DATETIME` |
 | `DATETIME_BUCKET` | `implemented` | Buckets `DATETIME` by `INTERVAL` width |
 | `DATETIME_DIFF` | `implemented` | Difference between `DATETIME`s |
 | `DATETIME_SUB` | `implemented` | Subtracts `INTERVAL` from `DATETIME` |
 | `DATETIME_TRUNC` | `implemented` | Truncates `DATETIME` to part |
+| `DATE_ADD` | `implemented` | Adds `INTERVAL` to `DATE` |
+| `DATE_BUCKET` | `implemented` | Buckets `DATE` by `INTERVAL` width |
+| `DATE_DIFF` | `implemented` | Difference between `DATE`s |
+| `DATE_FROM_UNIX_DATE` | `implemented` | Epoch days to `DATE` |
+| `DATE_SUB` | `implemented` | Subtracts `INTERVAL` from `DATE` |
+| `DATE_TRUNC` | `implemented` | Truncates `DATE` to part |
 | `DEGREES` | `implemented` | Converts radians to degrees |
 | `DIV` | `implemented` | Integer division |
+| `EDIT_DISTANCE` | `implemented` | Levenshtein distance; `max_distance` |
 | `ENDS_WITH` | `implemented` | Suffix check |
 | `ERROR` | `implemented` | Raises semantic error |
 | `EXP` | `implemented` | Exponential `e^x` |
@@ -75,6 +86,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `FORMAT_DATETIME` | `implemented` | Formats `DATETIME` |
 | `FORMAT_TIME` | `implemented` | Formats `TIME` |
 | `FORMAT_TIMESTAMP` | `implemented` | Formats `TIMESTAMP` |
+| `FROM_BASE32` | `implemented` | Decodes base32 to `BYTES` |
 | `FROM_BASE64` | `implemented` | Base64 decode to `BYTES` |
 | `FROM_HEX` | `implemented` | Hex decode to `BYTES` |
 | `GENERATE_ARRAY` | `implemented` | Integer sequence array |
@@ -83,13 +95,13 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `GENERATE_UUID` | `implemented` | Random UUID v4 |
 | `GREATEST` | `implemented` | Maximum of arguments |
 | `IEEE_DIVIDE` | `implemented` | IEEE-754 division |
-| `IS_INF` | `implemented` | Check for positive/negative infinity |
-| `IS_NAN` | `implemented` | Check for NaN |
 | `IF` | `implemented` | Conditional expression |
 | `IFNULL` | `implemented` | Null fallback |
 | `INITCAP` | `implemented` | Title case |
 | `INSTR` | `implemented` | Substring search |
 | `INT64` | `implemented` | Extracts `INT64` from `JSON` |
+| `IS_INF` | `implemented` | Check for positive/negative infinity |
+| `IS_NAN` | `implemented` | Check for NaN |
 | `JSON_ARRAY` | `implemented` | Builds `JSON` array |
 | `JSON_ARRAY_APPEND` | `implemented` | Appends values to JSON array at path |
 | `JSON_ARRAY_INSERT` | `implemented` | Inserts values into JSON array at path |
@@ -104,6 +116,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `JSON_QUERY_ARRAY` | `implemented` | JSON array fragment query |
 | `JSON_REMOVE` | `implemented` | Removes JSONPath targets |
 | `JSON_SET` | `implemented` | Sets JSONPath targets |
+| `JSON_STRIP_NULLS` | `implemented` | Removes JSON nulls; `include_arrays`, `remove_empty` |
 | `JSON_TYPE` | `implemented` | JSON value type name |
 | `JSON_VALUE` | `implemented` | JSON scalar extraction |
 | `JSON_VALUE_ARRAY` | `implemented` | JSON scalar array extraction |
@@ -111,6 +124,10 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `JUSTIFY_HOURS` | `implemented` | Normalizes 24-hour chunks into days |
 | `JUSTIFY_INTERVAL` | `implemented` | Normalizes hours, days, and months |
 | `LAST_DAY` | `implemented` | Last day of date part (`MONTH`, `YEAR`, `QUARTER`, `WEEK`, `ISOWEEK`, `ISOYEAR`) |
+| `LAX_BOOL` | `implemented` | JSON to `BOOL`, `NULL` when not convertible |
+| `LAX_FLOAT64` | `implemented` | JSON to `FLOAT64`, `NULL` when not convertible |
+| `LAX_INT64` | `implemented` | JSON to `INT64`, `NULL` when not convertible |
+| `LAX_STRING` | `implemented` | JSON to `STRING`, `NULL` when not convertible |
 | `LCASE` | `implemented` | Alias for `LOWER` |
 | `LEAST` | `implemented` | Minimum of arguments |
 | `LEFT` | `implemented` | Left prefix characters or bytes |
@@ -126,12 +143,16 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `MOD` | `implemented` | Integer modulo |
 | `MONTHS_BETWEEN` | `implemented` | Fractional months between two `DATE`/`DATETIME` values |
 | `NET.HOST` | `implemented` | Extracts host from URL |
+| `NET.IPV4_FROM_INT64` | `implemented` | `INT64` to IPv4 `BYTES` |
+| `NET.IPV4_TO_INT64` | `implemented` | IPv4 `BYTES` to `INT64` |
 | `NET.IP_FROM_STRING` | `implemented` | Parses IPv4/IPv6 string to `BYTES` |
 | `NET.IP_TO_STRING` | `implemented` | Formats IP `BYTES` as string |
 | `NET.PUBLIC_SUFFIX` | `implemented` | Extracts public suffix |
 | `NET.REG_DOMAIN` | `implemented` | Extracts registrable domain |
 | `NET.SAFE_IP_FROM_STRING` | `implemented` | Null-safe IP string parser |
 | `NEXT_DAY` | `implemented` | Next occurrence of named weekday after `DATE`/`DATETIME` |
+| `NORMALIZE` | `implemented` | Unicode `NFC`, `NFD`, `NFKC`, `NFKD` |
+| `NORMALIZE_AND_CASEFOLD` | `implemented` | Unicode normalization and case folding |
 | `NULLIF` | `implemented` | Returns `NULL` if equal |
 | `OCTET_LENGTH` | `implemented` | Byte length of `STRING` or `BYTES` |
 | `PARSE_BIGNUMERIC` | `implemented` | Parses formatted string into `BIGNUMERIC` |
@@ -182,10 +203,15 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `SHA256` | `implemented` | SHA-256 digest (`BYTES`) |
 | `SHA512` | `implemented` | SHA-512 digest (`BYTES`) |
 | `SIGN` | `implemented` | Sign (`-1`, `0`, `1`) |
+| `SIN` | `implemented` | Sine |
+| `SINH` | `implemented` | Hyperbolic sine |
 | `SOUNDEX` | `implemented` | American Soundex code |
 | `SPLIT` | `implemented` | Splits string into `ARRAY` |
 | `SPLIT_SUBSTR` | `implemented` | Substring of delimited segments |
 | `SQRT` | `implemented` | Square root |
+| `STARTS_WITH` | `implemented` | Prefix check |
+| `STRING` | `implemented` | Extracts `STRING` from `JSON` |
+| `STRPOS` | `implemented` | 1-based substring position |
 | `ST_ASTEXT` | `implemented` | Converts `GEOGRAPHY` to WKT |
 | `ST_CONTAINS` | `implemented` | Geography containment check |
 | `ST_DISTANCE` | `implemented` | Spherical distance in meters |
@@ -194,16 +220,11 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `ST_WITHIN` | `implemented` | Geography within check |
 | `ST_X` | `implemented` | Longitude coordinate of a `GEOGRAPHY` point |
 | `ST_Y` | `implemented` | Latitude coordinate of a `GEOGRAPHY` point |
-| `STARTS_WITH` | `implemented` | Prefix check |
-| `STRING` | `implemented` | Extracts `STRING` from `JSON` |
-| `STRPOS` | `implemented` | 1-based substring position |
 | `SUBSTR` | `implemented` | Substring |
 | `SUBSTRING` | `implemented` | Alias for `SUBSTR` |
+| `TAN` | `implemented` | Tangent |
+| `TANH` | `implemented` | Hyperbolic tangent |
 | `TIME` | `implemented` | `TIME` constructor |
-| `TIME_ADD` | `implemented` | Adds `INTERVAL` to `TIME` |
-| `TIME_DIFF` | `implemented` | Difference between `TIME`s |
-| `TIME_SUB` | `implemented` | Subtracts `INTERVAL` from `TIME` |
-| `TIME_TRUNC` | `implemented` | Truncates `TIME` to part |
 | `TIMESTAMP` | `implemented` | `TIMESTAMP` constructor |
 | `TIMESTAMP_ADD` | `implemented` | Adds `INTERVAL` to `TIMESTAMP` |
 | `TIMESTAMP_BUCKET` | `implemented` | Buckets `TIMESTAMP` by `INTERVAL` width |
@@ -213,6 +234,11 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `TIMESTAMP_SECONDS` | `implemented` | Seconds since epoch |
 | `TIMESTAMP_SUB` | `implemented` | Subtracts `INTERVAL` from `TIMESTAMP` |
 | `TIMESTAMP_TRUNC` | `implemented` | Truncates `TIMESTAMP` to part |
+| `TIME_ADD` | `implemented` | Adds `INTERVAL` to `TIME` |
+| `TIME_DIFF` | `implemented` | Difference between `TIME`s |
+| `TIME_SUB` | `implemented` | Subtracts `INTERVAL` from `TIME` |
+| `TIME_TRUNC` | `implemented` | Truncates `TIME` to part |
+| `TO_BASE32` | `implemented` | Encodes `BYTES` as base32 |
 | `TO_BASE64` | `implemented` | Encodes `BYTES` as base64 |
 | `TO_CODE_POINTS` | `implemented` | Converts `STRING`/`BYTES` to `ARRAY<INT64>` code points |
 | `TO_HEX` | `implemented` | Encodes `BYTES` as hex |
@@ -221,6 +247,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `TRANSLATE` | `implemented` | Character translation |
 | `TRIM` | `implemented` | Whitespace/char trim |
 | `TRUNC` | `implemented` | Truncates float/numeric |
+| `TYPEOF` | `implemented` | Type name of an expression |
 | `UCASE` | `implemented` | Alias for `UPPER` |
 | `UNICODE` | `implemented` | Unicode code point of first character |
 | `UNIX_DATE` | `implemented` | Days since 1970-01-01 |
@@ -236,6 +263,8 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `ANY_VALUE` | `implemented` | Supports `HAVING MAX` / `HAVING MIN` |
 | `APPROX_COUNT_DISTINCT` | `implemented` | Approximate distinct count |
 | `APPROX_QUANTILES` | `implemented` | Approximate quantile array (`NULL` on empty input) |
+| `APPROX_TOP_COUNT` | `implemented` | Most frequent values with their count; the order of ties is not defined |
+| `APPROX_TOP_SUM` | `implemented` | Values with the largest sum of weights |
 | `ARRAY_AGG` | `implemented` | Supports `DISTINCT`, `IGNORE NULLS`, `ORDER BY`, `LIMIT` |
 | `ARRAY_CONCAT_AGG` | `implemented` | Concatenates arrays across group (`ORDER BY`, `LIMIT`) |
 | `AVG` | `implemented` | Numeric and `INTERVAL` average |
@@ -247,18 +276,24 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `COUNTIF` | `implemented` | Conditional count |
 | `COVAR_POP` | `implemented` | Population covariance |
 | `COVAR_SAMP` | `implemented` | Sample covariance |
+| `HLL_COUNT.EXTRACT` | `implemented` | Scalar: estimate of one sketch |
+| `HLL_COUNT.INIT` | `implemented` | Sketch in a `bq-lite` format, not readable by BigQuery |
+| `HLL_COUNT.MERGE` | `implemented` | Estimate of merged sketches |
+| `HLL_COUNT.MERGE_PARTIAL` | `implemented` | Merges sketches into one |
 | `LOGICAL_AND` | `implemented` | Boolean AND aggregate |
 | `LOGICAL_OR` | `implemented` | Boolean OR aggregate |
 | `MAX` | `implemented` | Maximum non-`NULL` value |
+| `MAX_BY` | `implemented` | Value at the maximum of another expression |
 | `MIN` | `implemented` | Minimum non-`NULL` value |
+| `MIN_BY` | `implemented` | Value at the minimum of another expression |
 | `STDDEV` | `implemented` | Sample standard deviation |
 | `STDDEV_POP` | `implemented` | Population standard deviation |
 | `STDDEV_SAMP` | `implemented` | Sample standard deviation |
 | `STRING_AGG` | `implemented` | Supports `DISTINCT` and `ORDER BY` |
 | `SUM` | `implemented` | Numeric sum with supertype promotion; `INT64`/`FLOAT64` overflow of finite inputs errors on aggregate, streaming, `GROUP BY` and window paths, infinite inputs propagate |
+| `VARIANCE` | `implemented` | Sample variance |
 | `VAR_POP` | `implemented` | Population variance |
 | `VAR_SAMP` | `implemented` | Sample variance |
-| `VARIANCE` | `implemented` | Sample variance |
 
 ## Window Functions
 
@@ -272,6 +307,8 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `LEAD` | `implemented` | Supports offset, default, and `IGNORE NULLS` |
 | `NTH_VALUE` | `implemented` | Supports `IGNORE/RESPECT NULLS` and frames |
 | `NTILE` | `implemented` | Bucket partitioning |
+| `PERCENTILE_CONT` | `implemented` | Interpolated percentile over a partition |
+| `PERCENTILE_DISC` | `implemented` | Discrete percentile over a partition |
 | `PERCENT_RANK` | `implemented` | Relative peer rank |
 | `RANK` | `implemented` | Ranking with gaps |
 | `ROW_NUMBER` | `implemented` | Sequential 1-based row number |

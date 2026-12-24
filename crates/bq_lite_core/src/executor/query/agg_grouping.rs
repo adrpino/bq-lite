@@ -558,7 +558,7 @@ pub(super) fn attach_grouped_order_by(
         }
         if evaluated_all {
             let col_arc: std::sync::Arc<str> = std::sync::Arc::from(col_name.as_str());
-            let _ = EvalRow::append_column_batch(src_rows, &col_arc, vals);
+            let _ = EvalRow::append_column_batch(src_rows, &col_arc, vals, &BqType::UntypedNull);
             rewritten.push(OrderByExpr {
                 expr: Expr::Ident(Ident::unquoted(col_name)),
                 asc: ob.asc,

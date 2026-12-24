@@ -6,11 +6,13 @@ mod evaluator;
 #[cfg(feature = "js-udf")]
 mod js_udf;
 mod metadata;
+mod output;
 mod query;
 mod query_plan;
 mod query_plan_builder;
 mod result;
 mod row;
+mod row_restriction;
 mod row_schema;
 mod scalar;
 mod script;

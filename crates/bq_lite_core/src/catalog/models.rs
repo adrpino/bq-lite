@@ -4,7 +4,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{CreateFunctionStmt, CreateProcedureStmt, Expr, Query};
+use crate::ast::{CreateFunctionStmt, CreateProcedureStmt, DataTypeAst, Expr, Query};
 use crate::types::{BqType, BqValue};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -16,6 +16,9 @@ pub struct ColumnSchema {
     pub description: Option<String>,
     #[serde(default)]
     pub policy_tag: Option<String>,
+    /// The declared type when it has a length, precision or scale.
+    #[serde(default)]
+    pub type_params: Option<DataTypeAst>,
 }
 
 impl ColumnSchema {
@@ -28,6 +31,7 @@ impl ColumnSchema {
             default_expr: None,
             description: None,
             policy_tag: None,
+            type_params: None,
         }
     }
 }

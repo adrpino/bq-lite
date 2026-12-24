@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BqError, BqResult};
 
+use super::text_fmt::{format_datetime_text, format_float64, format_time_text, json_to_text};
 use super::{BqBigNumeric, BqNumeric, BqType, RangeElementType, StructField};
 
 /// `BigQuery` `INTERVAL` value (months, days, microseconds).
@@ -210,35 +211,24 @@ impl fmt::Display for BqValue {
             Self::Null => f.write_str("NULL"),
             Self::Bool(v) => write!(f, "{v}"),
             Self::Int64(v) => write!(f, "{v}"),
-            Self::Float64(v) => fmt_float64(f, *v),
+            Self::Float64(v) if *v == 0.0 => f.write_str("0"),
+            Self::Float64(v) => f.write_str(&format_float64(*v)),
             Self::Numeric(v) => write!(f, "{v}"),
             Self::BigNumeric(v) => write!(f, "{v}"),
             Self::String(v) | Self::Geography(v) => f.write_str(v),
             Self::Bytes(v) => f.write_str(&BASE64.encode(v)),
             Self::Date(v) => write!(f, "{}", v.format("%Y-%m-%d")),
-            Self::Datetime(v) => write!(f, "{}", v.format("%Y-%m-%d %H:%M:%S%.f")),
-            Self::Time(v) => write!(f, "{}", v.format("%H:%M:%S%.f")),
-            Self::Timestamp(v) => write!(f, "{}", v.format("%Y-%m-%d %H:%M:%S%.f UTC")),
+            Self::Datetime(v) => f.write_str(&format_datetime_text(*v, ' ')),
+            Self::Time(v) => f.write_str(&format_time_text(*v)),
+            Self::Timestamp(v) => {
+                write!(f, "{}+00", format_datetime_text(v.naive_utc(), ' '))
+            }
             Self::Interval(v) => write!(f, "{v}"),
-            Self::Json(v) => write!(f, "{v}"),
+            Self::Json(v) => f.write_str(&json_to_text(v)),
             Self::Range(v) => write!(f, "{v}"),
             Self::Array(items) => fmt_array(f, items),
             Self::Struct(fields) => fmt_struct(f, fields),
         }
-    }
-}
-
-fn fmt_float64(f: &mut fmt::Formatter<'_>, v: f64) -> fmt::Result {
-    if v.is_nan() {
-        f.write_str("NaN")
-    } else if v.is_infinite() {
-        f.write_str(if v.is_sign_positive() {
-            "Infinity"
-        } else {
-            "-Infinity"
-        })
-    } else {
-        write!(f, "{v}")
     }
 }
 

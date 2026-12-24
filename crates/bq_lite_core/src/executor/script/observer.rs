@@ -1,4 +1,4 @@
-use crate::ast::{CreateTableKind, DropObjectKind, FunctionKind, Statement};
+use crate::ast::{CreateTableKind, DropObjectKind, FunctionKind, Statement, StatementSpan};
 use crate::error::BqError;
 use crate::executor::result::QueryResult;
 use crate::parser::parse_script;
@@ -12,6 +12,18 @@ pub struct ScriptStackFrame {
     pub end_column: usize,
     pub text: String,
     pub procedure_id: Option<String>,
+}
+
+impl ScriptStackFrame {
+    pub(super) fn statement(&self) -> StatementSpan {
+        StatementSpan {
+            start_line: self.start_line,
+            start_column: self.start_column,
+            end_line: self.end_line,
+            end_column: self.end_column,
+            text: self.text.clone(),
+        }
+    }
 }
 
 /// Metadata emitted when a script statement starts executing.

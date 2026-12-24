@@ -235,7 +235,7 @@ fn milestone_k_boa_js_udf_full_es_features_and_sandboxing() {
          CREATE FUNCTION kboa.sum_even(nums ARRAY<INT64>) RETURNS INT64 LANGUAGE js AS r\"\"\"
            let total = 0;
            for (const n of nums.filter(x => x % 2 === 0)) {
-             total += n;
+             total += Number(n);
            }
            return total;
          \"\"\";

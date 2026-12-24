@@ -1,5 +1,5 @@
 use crate::ast::Expr;
-use crate::error::BqResult;
+use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::types::BqValue;
 
@@ -13,6 +13,15 @@ pub(super) fn eval_case_expr(
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let op_val = operand.map(|e| eval_expr_ref(e, row, ctx)).transpose()?;
+    if let Some(op) = op_val
+        .as_ref()
+        .filter(|v| super::reject_arrays("CASE", v).is_err())
+    {
+        return Err(BqError::query(format!(
+            "Argument 1 to CASE must support equality; Type {} does not",
+            op.infer_type()?
+        )));
+    }
     let mut chosen: Option<BqValue> = None;
     for branch in whens {
         let cond = eval_expr_ref(&branch.condition, row, ctx)?;
@@ -149,13 +158,22 @@ pub(in crate::executor) fn coerce_to_expr_supertype(
     if !val.is_null() && exprs.iter().all(|e| expr_literal_matches_value(&val, e)) {
         return Ok(val);
     }
-    let tys: Vec<crate::types::BqType> = exprs
+    let mut tys: Vec<crate::types::BqType> = exprs
         .iter()
         .map(|e| crate::executor::query::infer_expr_type_public(e, row, ctx))
         .collect();
+    super::adapt_literal_types(exprs.iter().copied(), &mut tys);
     let super_ty = crate::types::coercion::common_supertype(&tys)?;
     if val.is_null() {
         return Ok(val);
+    }
+    if matches!(val, BqValue::Float64(_))
+        && matches!(
+            super_ty,
+            crate::types::BqType::Numeric | crate::types::BqType::BigNumeric
+        )
+    {
+        return super::cast_float_literal(val, &super_ty);
     }
     let val_ty = val.infer_type()?;
     if !matches!(super_ty, crate::types::BqType::UntypedNull)

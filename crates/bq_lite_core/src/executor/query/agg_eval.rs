@@ -486,6 +486,7 @@ fn eval_grouped_binary(
     }
     let l = eval_grouped_expr(left, bucket, keys, ctx)?;
     let r = eval_grouped_expr(right, bucket, keys, ctx)?;
+    let (l, r) = crate::executor::evaluator::adapt_literal_operands(left, right, l, r)?;
     eval_binary(op, l, r)
 }
 
@@ -540,9 +541,16 @@ fn eval_grouped_fn(
                 continue;
             }
         }
+        if let Some(mode) = crate::executor::evaluator::normalization_mode(&upper, idx, &a.expr) {
+            args.push(mode);
+            continue;
+        }
         args.push(eval_grouped_expr(&a.expr, bucket, keys, ctx)?);
     }
-    crate::executor::evaluator::validate_date_add_sub_interval_unit(&upper, call, &args)?;
+    crate::executor::evaluator::arrange_args(&upper, call, &mut args)?;
+    if let ("HLL_COUNT.EXTRACT", [sketch]) = (upper.as_str(), args.as_slice()) {
+        return super::eval_hll_extract(sketch);
+    }
     match crate::executor::scalar::eval_scalar_builtin(&name, args, ctx) {
         Ok(Some(val)) => {
             if upper == "NULLIF" {

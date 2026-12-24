@@ -112,7 +112,7 @@ pub fn export_csv(columns: &[ColumnSchema], rows: &[Vec<BqValue>]) -> BqResult<V
                 if v.is_null() {
                     String::new()
                 } else {
-                    v.to_string()
+                    super::cell_text::export_text(v)
                 }
             })
             .collect();
@@ -271,6 +271,6 @@ fn bq_to_ndjson_cell(val: &BqValue) -> JsonValue {
         | BqValue::Time(_)
         | BqValue::Timestamp(_)
         | BqValue::Interval(_)
-        | BqValue::Range(_) => JsonValue::String(val.to_string()),
+        | BqValue::Range(_) => JsonValue::String(super::cell_text::export_text(val)),
     }
 }

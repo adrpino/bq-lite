@@ -26,7 +26,7 @@ fn milestone_k_boa_all_types_and_error_paths() {
            return [typeof n, typeof bn, dt, tm, iv, rg, big, arr.join('-')].join('|');
          \"\"\";
          CREATE FUNCTION kjs2.ret_arr() RETURNS ARRAY<INT64> LANGUAGE js AS r\"\"\"
-           return [10, 20, null];
+           return [10, 20, 30];
          \"\"\";
          CREATE FUNCTION kjs2.ret_bigint() RETURNS INT64 LANGUAGE js AS r\"\"\"
            return 42n;
@@ -64,7 +64,7 @@ fn milestone_k_boa_all_types_and_error_paths() {
     assert_eq!(qr.rows[0][0], BqValue::Bytes(b"BC".to_vec()));
     assert!(qr.rows[0][1].to_string().contains("\"added\":true"));
     assert_eq!(qr.rows[0][2].to_string(), "2026-03-15");
-    assert_eq!(qr.rows[0][3].to_string(), "2026-03-15 00:00:01 UTC");
+    assert_eq!(qr.rows[0][3].to_string(), "2026-03-15 00:00:01+00");
     assert_eq!(qr.rows[0][5], BqValue::Int64(42));
     assert_eq!(qr.rows[0][6], BqValue::Null);
     assert!(qr.rows[0][7].to_string().contains("9007199254740999|x-y"));
@@ -79,7 +79,7 @@ fn milestone_k_scalar_format_json_array_datetime_geo_and_net() {
     let qr = eng
         .query(
             "SELECT
-               FORMAT('%d|%i|%u|%f|%g|%s|%t|%T|%p|%%', 42, -7, 9, 3.14, 1.5, 'hi', [1,2], 'q', 1),
+               FORMAT('%d|%i|%d|%f|%g|%s|%t|%T|%p|%%', 42, -7, 9, 3.14, 1.5, 'hi', [1,2], 'q', JSON '1'),
                ARRAY_SLICE([10, 20, 30, 40], 1, 2),
                ARRAY_FIRST([10, 20]),
                ARRAY_LAST([10, 20]),

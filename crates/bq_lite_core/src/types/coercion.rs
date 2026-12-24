@@ -184,17 +184,28 @@ fn cast_to_int64(val: BqValue) -> BqResult<BqValue> {
         BqValue::Int64(n) => Ok(BqValue::Int64(n)),
         BqValue::Bool(b) => Ok(BqValue::Int64(i64::from(b))),
         BqValue::Float64(f) => float_to_int64(f),
-        BqValue::Numeric(n) => n
-            .to_string()
-            .split('.')
-            .next()
-            .unwrap_or("0")
-            .parse::<i64>()
-            .map(BqValue::Int64)
-            .map_err(|_| BqError::semantic("NUMERIC out of INT64 range")),
+        BqValue::Numeric(_) | BqValue::BigNumeric(_) => decimal_to_int64(&val),
         BqValue::String(s) => parse_i64_str(&s),
         other => unsupported_cast(&other, "INT64"),
     }
+}
+
+/// Rounds half away from zero, like the `FLOAT64` cast.
+fn decimal_to_int64(val: &BqValue) -> BqResult<BqValue> {
+    let text = val.to_string();
+    let (whole, frac) = text.split_once('.').unwrap_or((text.as_str(), ""));
+    let rounds_up = frac.as_bytes().first().is_some_and(|b| *b >= b'5');
+    let step = match (rounds_up, text.starts_with('-')) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => -1,
+    };
+    whole
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_add(step))
+        .map(BqValue::Int64)
+        .ok_or_else(|| BqError::semantic("NUMERIC out of INT64 range"))
 }
 
 fn parse_i64_str(s: &str) -> BqResult<BqValue> {
@@ -207,25 +218,25 @@ fn parse_i64_str(s: &str) -> BqResult<BqValue> {
     {
         return i64::from_str_radix(hex, 16)
             .map(BqValue::Int64)
-            .map_err(|_| BqError::semantic(format!("Bad int64 value: '{s}'")));
+            .map_err(|_| BqError::semantic(format!("Bad int64 value: {s}")));
     }
     if let Some(hex) = trimmed
         .strip_prefix("-0x")
         .or_else(|| trimmed.strip_prefix("-0X"))
     {
         let abs = u64::from_str_radix(hex, 16)
-            .map_err(|_| BqError::semantic(format!("Bad int64 value: '{s}'")))?;
+            .map_err(|_| BqError::semantic(format!("Bad int64 value: {s}")))?;
         if abs == (i64::MAX as u64) + 1 {
             return Ok(BqValue::Int64(i64::MIN));
         }
         let signed =
-            i64::try_from(abs).map_err(|_| BqError::semantic(format!("Bad int64 value: '{s}'")))?;
+            i64::try_from(abs).map_err(|_| BqError::semantic(format!("Bad int64 value: {s}")))?;
         return Ok(BqValue::Int64(-signed));
     }
     trimmed
         .parse::<i64>()
         .map(BqValue::Int64)
-        .map_err(|_| BqError::semantic(format!("Bad int64 value: '{s}'")))
+        .map_err(|_| BqError::semantic(format!("Bad int64 value: {s}")))
 }
 
 #[expect(
@@ -236,7 +247,7 @@ fn float_to_int64(f: f64) -> BqResult<BqValue> {
     if !f.is_finite() {
         return Err(BqError::semantic(format!("Cannot cast {f} to INT64")));
     }
-    let rounded = f.round_ties_even();
+    let rounded = f.round();
     let min_bound = -(2.0_f64.powi(63));
     let max_bound = 2.0_f64.powi(63);
     if rounded < min_bound || rounded >= max_bound {
@@ -265,7 +276,7 @@ fn cast_to_float64(val: BqValue) -> BqResult<BqValue> {
             .trim()
             .parse::<f64>()
             .map(BqValue::Float64)
-            .map_err(|_| BqError::semantic(format!("Bad double value: '{s}'"))),
+            .map_err(|_| BqError::semantic(format!("Bad double value: {s}"))),
         other => unsupported_cast(&other, "FLOAT64"),
     }
 }

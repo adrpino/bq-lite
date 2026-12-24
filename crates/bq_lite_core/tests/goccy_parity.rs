@@ -11,7 +11,7 @@ fn bq_timestamp_utc_and_microsecond_limit() {
         .unwrap();
     assert_eq!(
         qr.rows[0][0],
-        BqValue::String("2024-06-15 12:30:45.123456 UTC".to_owned())
+        BqValue::String("2024-06-15 12:30:45.123456+00".to_owned())
     );
 
     let err = eng
@@ -26,20 +26,24 @@ fn bq_timestamp_utc_and_microsecond_limit() {
 }
 
 #[test]
-fn bq_distinct_and_group_by_reject_array_and_json() {
+fn bq_distinct_and_group_by_take_arrays_and_reject_json() {
     let eng = Engine::new();
-    let err_distinct = eng
+    let distinct = eng
         .query("SELECT DISTINCT [1, 2] AS arr FROM UNNEST([1, 2]) AS x")
-        .unwrap_err();
-    assert_eq!(err_distinct.kind, BqErrorKind::Query);
+        .unwrap();
+    assert_eq!(distinct.rows.len(), 1);
 
     let err_json_distinct = eng
-        .query("SELECT DISTINCT PARSE_JSON('{\"a\":1}') AS j")
+        .query("SELECT DISTINCT j FROM (SELECT JSON '1' AS j)")
         .unwrap_err();
     assert_eq!(err_json_distinct.kind, BqErrorKind::Query);
 
-    let err_group = eng
+    let grouped = eng
         .query("SELECT arr, COUNT(*) FROM (SELECT [1, 2] AS arr) GROUP BY arr")
+        .unwrap();
+    assert_eq!(grouped.rows.len(), 1);
+    let err_group = eng
+        .query("SELECT j, COUNT(*) FROM (SELECT JSON '1' AS j) GROUP BY j")
         .unwrap_err();
     assert_eq!(err_group.kind, BqErrorKind::Query);
 }

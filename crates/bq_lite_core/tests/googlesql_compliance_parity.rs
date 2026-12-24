@@ -65,7 +65,7 @@ fn cast_format_json_and_range_parity() {
                 CAST(b'abc' AS STRING FORMAT 'base32'),
                 CAST('MFRGG===' AS BYTES FORMAT 'base32'),
                 CAST('-0x100' AS INT64),
-                SAFE_CAST(123456 AS STRING(5)),
+                CAST(NULL AS STRING),
                 CAST([1, NULL] AS JSON),
                 JSON_QUERY(JSON '{\"a\":[{\"b\":1},[{\"b\":2}]]}', 'lax recursive $.a.b'),
                 JSON_ARRAY_INSERT(JSON '{\"a\":[10,null]}', '$.a[1]', 'foo'),
@@ -91,7 +91,7 @@ fn cast_format_json_and_range_parity() {
     assert!(res.rows[0][11].is_null());
     assert!(res.rows[0][12].is_null());
 
-    assert!(e.query("SELECT CAST(123456 AS STRING(5))").is_err());
+    assert!(e.query("SELECT CAST(123456 AS STRING(10))").is_err());
     assert!(e
         .query("SELECT RANGE(DATE '2025-01-01', DATE '2025-01-01')")
         .is_err());
@@ -473,13 +473,13 @@ fn cast_format_validation_empty_defaults_and_parse_date_whitespace() {
 fn compliance_batch_numeric_overflow_stats_and_trig_parity() {
     let e = Engine::new();
 
-    // Exact NUMERIC / BIGNUMERIC literals + parameterized precision rounding/overflow + ARRAY type modifier
+    // Exact NUMERIC / BIGNUMERIC literals + type parameters rejected in CAST and literals
     let exact = e
         .query(
             "SELECT CAST(99999999999999999999999999999.999999999 AS NUMERIC),
                     CAST(1.234567890123456789 AS BIGNUMERIC)
                       IN UNNEST(ARRAY<BIGNUMERIC>[1, 2, 1.234567890123456789]),
-                    CAST(1.238 AS NUMERIC(10, 2))",
+                    ROUND(NUMERIC '1.238', 2)",
         )
         .unwrap();
     assert_eq!(

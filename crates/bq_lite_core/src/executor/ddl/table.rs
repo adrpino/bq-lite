@@ -4,15 +4,16 @@ use std::sync::Arc;
 use chrono::Utc;
 
 use crate::ast::{
-    AlterTableAction, AlterTableStmt, ColumnDef, CreateTableKind, CreateTableStmt, Expr,
-    OptionEntry,
+    AlterTableAction, AlterTableStmt, ColumnDef, CreateTableKind, CreateTableStmt, Expr, Literal,
+    OptionEntry, UnaryOp,
 };
 use crate::catalog::{ColumnSchema, TableKind, TableMeta, TableRef};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
+use crate::executor::output::{fit_column, reject_null_elements};
 use crate::executor::query::{execute_query, try_stream_query_rows};
-use crate::executor::result::QueryResult;
+use crate::executor::result::{QueryColumn, QueryResult};
 use crate::storage::{StorageEngine, TableSnapshot};
 use crate::types::coercion::coerce_value;
 use crate::types::BqValue;
@@ -223,6 +224,23 @@ fn exec_standard_create_table(
     Ok(QueryResult::empty())
 }
 
+fn inferred_columns(query_columns: &[QueryColumn]) -> BqResult<Vec<ColumnSchema>> {
+    let mut seen = std::collections::HashSet::new();
+    query_columns
+        .iter()
+        .map(|c| {
+            if seen.insert(c.name.to_ascii_lowercase()) {
+                Ok(ColumnSchema::new(&c.name, c.ty.clone()))
+            } else {
+                Err(BqError::query(format!(
+                    "CREATE TABLE has columns with duplicate name {}",
+                    c.name
+                )))
+            }
+        })
+        .collect()
+}
+
 fn materialize_ctas_snapshot(
     query: &crate::ast::Query,
     columns: &mut Vec<ColumnSchema>,
@@ -234,8 +252,17 @@ fn materialize_ctas_snapshot(
     let ctx = ExecContext::with_bindings(catalog, storage, bindings);
     let mut writer = storage.begin_chunk_writer(now);
     let explicit_cols = columns.clone();
+    // The column names are known only after the last row.
+    let mut null_element: Option<(usize, BqValue)> = None;
     let streamed_cols = try_stream_query_rows(query, &ctx, |row| {
         if explicit_cols.is_empty() {
+            if null_element.is_none() {
+                null_element = row
+                    .iter()
+                    .enumerate()
+                    .find(|(_, val)| reject_null_elements(val, "").is_err())
+                    .map(|(idx, val)| (idx, val.clone()));
+            }
             writer.push_row(row)
         } else {
             if explicit_cols.len() != row.len() {
@@ -244,17 +271,18 @@ fn materialize_ctas_snapshot(
             let coerced = row
                 .into_iter()
                 .zip(explicit_cols.iter())
-                .map(|(v, col)| coerce_value(v, &col.ty))
+                .map(|(v, col)| fit_column(col, coerce_value(v, &col.ty)?, true))
                 .collect::<BqResult<Vec<_>>>()?;
             writer.push_row(coerced)
         }
     })?;
     if let Some(q_cols) = streamed_cols {
         if columns.is_empty() {
-            *columns = q_cols
-                .iter()
-                .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
-                .collect();
+            *columns = inferred_columns(&q_cols)?;
+            if let Some((idx, val)) = &null_element {
+                let name = q_cols.get(*idx).map_or("", |c| c.name.as_str());
+                reject_null_elements(val, name)?;
+            }
         } else if columns.len() != q_cols.len() {
             return Err(BqError::query("CTAS column count mismatch"));
         }
@@ -262,12 +290,11 @@ fn materialize_ctas_snapshot(
     }
     let qr = execute_query(query, &ctx)?;
     if columns.is_empty() {
-        *columns = qr
-            .columns
-            .iter()
-            .map(|c| ColumnSchema::new(&c.name, c.ty.clone()))
-            .collect();
+        *columns = inferred_columns(&qr.columns)?;
         for row in qr.rows {
+            for (val, col) in row.iter().zip(columns.iter()) {
+                reject_null_elements(val, &col.name)?;
+            }
             writer.push_row(row)?;
         }
     } else {
@@ -278,7 +305,7 @@ fn materialize_ctas_snapshot(
             let coerced = row
                 .into_iter()
                 .zip(columns.iter())
-                .map(|(v, col)| coerce_value(v, &col.ty))
+                .map(|(v, col)| fit_column(col, coerce_value(v, &col.ty)?, true))
                 .collect::<BqResult<Vec<_>>>()?;
             writer.push_row(coerced)?;
         }
@@ -307,6 +334,11 @@ fn format_partition_expr(expr: &Expr) -> String {
                 .collect();
             format!("{fn_name}({})", args.join(", "))
         }
+        Expr::Literal(Literal::Int(n)) => n.to_string(),
+        Expr::Unary {
+            op: UnaryOp::Minus,
+            expr: inner,
+        } => format!("-{}", format_partition_expr(inner)),
         other => format!("{other:?}"),
     }
 }
@@ -596,6 +628,7 @@ fn alter_column_data_type(
     let new_ty = ty.to_bq_type()?;
     if let Some(col) = meta.columns.get_mut(idx) {
         col.ty = new_ty.clone();
+        col.type_params = ty.has_type_params().then(|| ty.clone());
     }
     for row in rows.iter_mut() {
         if let Some(slot) = row.get_mut(idx) {
@@ -616,7 +649,7 @@ fn column_def_to_schema(def: &ColumnDef) -> BqResult<ColumnSchema> {
         if opt.name.value.eq_ignore_ascii_case("policy_tag")
             || opt.name.value.eq_ignore_ascii_case("policy_tags")
         {
-            if let Expr::Literal(crate::ast::Literal::String(s)) = &opt.value {
+            if let Expr::Literal(Literal::String(s)) = &opt.value {
                 policy_tag = Some(s.clone());
             }
         }
@@ -628,6 +661,7 @@ fn column_def_to_schema(def: &ColumnDef) -> BqResult<ColumnSchema> {
         default_expr: def.default_expr.clone(),
         description: None,
         policy_tag,
+        type_params: def.ty.has_type_params().then(|| def.ty.clone()),
     })
 }
 

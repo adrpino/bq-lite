@@ -13,7 +13,7 @@ use super::ddl_table::{
 };
 use super::expr::parse_expr;
 use super::query::parse_query;
-use super::script::parse_block_statements;
+use super::script::parse_scope_statements;
 use super::token::TokenKind;
 use super::types::parse_data_type;
 
@@ -199,7 +199,7 @@ fn parse_create_procedure(p: &mut Parser, or_replace: bool) -> BqResult<CreatePr
     let params = parse_routine_params(p)?;
     let options = p.parse_options_clause()?;
     p.expect_kw("BEGIN")?;
-    let body = parse_block_statements(p, &["END"])?;
+    let body = parse_scope_statements(p, &["END"])?;
     p.expect_kw("END")?;
     Ok(CreateProcedureStmt {
         or_replace,

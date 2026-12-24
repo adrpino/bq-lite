@@ -23,7 +23,7 @@ async fn issue_25_use_int64_timestamp_jobs_and_sync_queries() {
         TIMESTAMP '2026-11-30 12:00:00+00' AS ts_whole, \
         TIMESTAMP '1969-12-31 23:59:59.500000+00' AS ts_neg, \
         CAST(NULL AS TIMESTAMP) AS ts_null, \
-        [TIMESTAMP '2026-11-30 12:00:00.123456+00', NULL] AS ts_arr, \
+        [TIMESTAMP '2026-11-30 12:00:00.123456+00'] AS ts_arr, \
         STRUCT(TIMESTAMP '2026-11-30 12:00:00.123456+00' AS inner_ts, \
                [TIMESTAMP '1970-01-01 00:00:01.000005+00'] AS inner_arr) AS ts_struct, \
         RANGE(TIMESTAMP '2026-11-30 12:00:00+00', TIMESTAMP '2026-11-30 12:00:01.5+00') AS ts_range";
@@ -72,7 +72,6 @@ async fn issue_25_use_int64_timestamp_jobs_and_sync_queries() {
     assert_eq!(cells[2]["v"], "-500000");
     assert_eq!(cells[3]["v"], JsonValue::Null);
     assert_eq!(cells[4]["v"][0]["v"], "1796040000123456");
-    assert_eq!(cells[4]["v"][1]["v"], JsonValue::Null);
     assert_eq!(cells[5]["v"]["f"][0]["v"], "1796040000123456");
     assert_eq!(cells[5]["v"]["f"][1]["v"][0]["v"], "1000005");
     assert_eq!(cells[6]["v"], "[1796040000000000, 1796040001500000)");

@@ -235,10 +235,15 @@ impl EvalRow {
         rows: &mut [Self],
         name: &Arc<str>,
         vals: Vec<BqValue>,
+        null_ty: &BqType,
     ) -> BqResult<()> {
         let mut cached: Option<(Arc<RowSchema>, BqType, Arc<RowSchema>)> = None;
         for (row, val) in rows.iter_mut().zip(vals) {
-            let ty = val.infer_type()?;
+            let ty = if val.is_null() {
+                null_ty.clone()
+            } else {
+                val.infer_type()?
+            };
             let new_schema = match &cached {
                 Some((base, cached_ty, ext))
                     if Arc::ptr_eq(base, &row.schema) && *cached_ty == ty =>

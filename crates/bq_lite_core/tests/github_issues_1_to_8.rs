@@ -18,13 +18,13 @@ fn issue_1_timestamp_hour_only_tz_offsets() {
         .unwrap();
 
     assert_eq!(qr.columns[0].ty, BqType::Timestamp);
-    assert_eq!(qr.rows[0][0].to_string(), "2026-01-02 03:04:05 UTC");
-    assert_eq!(qr.rows[0][1].to_string(), "2026-01-02 03:04:05.123 UTC");
-    assert_eq!(qr.rows[0][2].to_string(), "2026-01-02 08:04:05 UTC");
-    assert_eq!(qr.rows[0][3].to_string(), "2026-01-01 22:04:05 UTC");
-    assert_eq!(qr.rows[0][4].to_string(), "2026-01-02 03:04:05 UTC");
-    assert_eq!(qr.rows[0][5].to_string(), "2026-01-01 21:34:05 UTC");
-    assert_eq!(qr.rows[0][6].to_string(), "2026-01-02 03:04:05 UTC");
+    assert_eq!(qr.rows[0][0].to_string(), "2026-01-02 03:04:05+00");
+    assert_eq!(qr.rows[0][1].to_string(), "2026-01-02 03:04:05.123+00");
+    assert_eq!(qr.rows[0][2].to_string(), "2026-01-02 08:04:05+00");
+    assert_eq!(qr.rows[0][3].to_string(), "2026-01-01 22:04:05+00");
+    assert_eq!(qr.rows[0][4].to_string(), "2026-01-02 03:04:05+00");
+    assert_eq!(qr.rows[0][5].to_string(), "2026-01-01 21:34:05+00");
+    assert_eq!(qr.rows[0][6].to_string(), "2026-01-02 03:04:05+00");
     assert_eq!(qr.rows[0][7], BqValue::Null);
 
     let err = eng.query("SELECT TIMESTAMP 'bad+00'").unwrap_err();

@@ -312,10 +312,10 @@ fn eval_regexp_replace(args: Vec<BqValue>) -> BqResult<BqValue> {
     }
     match (val, pat, rep) {
         (BqValue::String(s), BqValue::String(p), BqValue::String(r)) => with_regex(&p, |re| {
-            super::string_bounds::regexp_replace_str_bounded(re, &s, &r).map(BqValue::String)
+            super::regex_rewrite::regexp_replace_str(re, &s, &r).map(BqValue::String)
         }),
         (BqValue::Bytes(b), BqValue::Bytes(p), BqValue::Bytes(r)) => with_bytes_regex(&p, |re| {
-            super::string_bounds::regexp_replace_bytes_bounded(re, &b, &r).map(BqValue::Bytes)
+            super::regex_rewrite::regexp_replace_bytes(re, &b, &r).map(BqValue::Bytes)
         }),
         _ => Err(BqError::query(
             "REGEXP_REPLACE expects STRING or BYTES arguments",

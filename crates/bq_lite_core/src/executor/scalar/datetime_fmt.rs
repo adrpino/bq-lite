@@ -1,9 +1,13 @@
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime};
 
 use crate::error::{BqError, BqResult};
-use crate::types::{current_default_tz, validate_bq_date, BqInterval, BqTimezone, BqValue};
+use crate::types::{
+    current_default_tz, validate_bq_date, validate_bq_datetime, BqInterval, BqTimezone, BqValue,
+};
 
 use super::datetime_calc::{add_interval_to_date, coerce_date_arg};
+use super::strftime::{format_elements, FormatParts};
+use super::strptime::{parse_elements, Parsed};
 
 pub(super) fn eval_format_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue> {
     if args.len() < 2 || args.len() > 3 {
@@ -24,30 +28,25 @@ pub(super) fn eval_format_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue
         Some(_) => return Err(BqError::query(format!("{name} timezone must be STRING"))),
         None => None,
     };
-    let formatted = match (name, val) {
-        ("FORMAT_DATE", BqValue::Date(d)) => format_chrono_display(d.format(&fmt), name, &fmt)?,
-        ("FORMAT_DATE" | "FORMAT_DATETIME", BqValue::Datetime(dt)) => {
-            format_chrono_display(dt.format(&fmt), name, &fmt)?
+    let parts = |date, time, offset| FormatParts { date, time, offset };
+    let (local, parts) = match (name, val) {
+        ("FORMAT_DATE", BqValue::Date(d)) => (
+            d.and_hms_opt(0, 0, 0).unwrap_or_default(),
+            parts(true, false, None),
+        ),
+        ("FORMAT_DATE" | "FORMAT_DATETIME", BqValue::Datetime(dt)) => (dt, parts(true, true, None)),
+        ("FORMAT_TIME", BqValue::Time(t)) => (
+            NaiveDateTime::new(NaiveDate::default(), t),
+            parts(false, true, None),
+        ),
+        ("FORMAT_DATETIME" | "FORMAT_TIMESTAMP", BqValue::Timestamp(ts)) => {
+            let local = tz.unwrap_or_else(current_default_tz).utc_to_local(ts);
+            let offset = (local - ts.naive_utc()).num_seconds();
+            (local, parts(true, true, i32::try_from(offset).ok()))
         }
-        ("FORMAT_TIME", BqValue::Time(t)) => format_chrono_display(t.format(&fmt), name, &fmt)?,
-        ("FORMAT_DATETIME" | "FORMAT_TIMESTAMP", BqValue::Timestamp(ts)) => tz
-            .unwrap_or_else(current_default_tz)
-            .format_timestamp(ts, &fmt)?,
         _ => return Err(BqError::query(format!("Invalid argument type for {name}"))),
     };
-    Ok(BqValue::String(formatted))
-}
-
-fn format_chrono_display(
-    display: impl std::fmt::Display,
-    name: &str,
-    fmt: &str,
-) -> BqResult<String> {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    write!(out, "{display}")
-        .map_err(|_| BqError::semantic(format!("{name}: invalid format string '{fmt}'")))?;
-    Ok(out)
+    Ok(BqValue::String(format_elements(&fmt, local, parts)))
 }
 
 pub(super) fn eval_parse_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue> {
@@ -69,88 +68,21 @@ pub(super) fn eval_parse_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue>
         Some(_) => return Err(BqError::query(format!("{name} timezone must be STRING"))),
         None => None,
     };
-    match name {
-        "PARSE_DATE" => parse_date_fmt(&s, &fmt)
-            .and_then(validate_bq_date)
-            .map(BqValue::Date),
-        "PARSE_DATETIME" => NaiveDateTime::parse_from_str(&s, &fmt)
-            .map(BqValue::Datetime)
-            .map_err(|e| BqError::semantic(format!("Failed to parse DATETIME: {e}"))),
-        "PARSE_TIME" => NaiveTime::parse_from_str(&s, &fmt)
-            .map(BqValue::Time)
-            .map_err(|e| BqError::semantic(format!("Failed to parse TIME: {e}"))),
-        "PARSE_TIMESTAMP" => parse_timestamp_fmt(&s, &fmt, tz).map(BqValue::Timestamp),
-        _ => Err(BqError::internal("unexpected parse fn")),
+    let type_name = name.trim_start_matches("PARSE_");
+    let (local, zone) = match parse_elements(&fmt, &s, type_name)? {
+        Parsed::Epoch(ts) => return Ok(BqValue::Timestamp(ts)),
+        Parsed::Local(local, zone) => (local, zone),
+    };
+    match type_name {
+        "DATE" => validate_bq_date(local.date()).map(BqValue::Date),
+        "DATETIME" => validate_bq_datetime(local).map(BqValue::Datetime),
+        "TIME" => Ok(BqValue::Time(local.time())),
+        _ => zone
+            .or(tz)
+            .unwrap_or_else(current_default_tz)
+            .local_to_utc(local)
+            .map(BqValue::Timestamp),
     }
-}
-
-fn parse_date_fmt(s: &str, fmt: &str) -> BqResult<NaiveDate> {
-    if !fmt.chars().any(char::is_whitespace)
-        && !fmt.contains("%c")
-        && !fmt.contains("%x")
-        && !fmt.contains("%r")
-        && !fmt.contains("%b")
-        && !fmt.contains("%B")
-        && s.chars().any(char::is_whitespace)
-    {
-        return Err(BqError::semantic(format!(
-            "Failed to parse DATE '{s}' with format '{fmt}'"
-        )));
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
-        return Ok(d);
-    }
-    // GoogleSQL defaults omitted weekday to Monday for %W and Sunday for %U.
-    if fmt.contains("%W") && !fmt.contains("%w") && !fmt.contains("%u") && !fmt.contains("%a") {
-        if let Ok(d) = NaiveDate::parse_from_str(&format!("{s} 1"), &format!("{fmt} %u")) {
-            return Ok(d);
-        }
-    }
-    if fmt.contains("%U") && !fmt.contains("%w") && !fmt.contains("%u") && !fmt.contains("%a") {
-        if let Ok(d) = NaiveDate::parse_from_str(&format!("{s} 0"), &format!("{fmt} %w")) {
-            return Ok(d);
-        }
-    }
-    Err(BqError::semantic(format!(
-        "Failed to parse DATE '{s}' with format '{fmt}'"
-    )))
-}
-
-fn parse_timestamp_fmt(s: &str, fmt: &str, tz: Option<BqTimezone>) -> BqResult<DateTime<Utc>> {
-    if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
-        return Ok(dt.with_timezone(&Utc));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-        return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
-        let ndt = d.and_hms_opt(0, 0, 0).unwrap_or_default();
-        return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
-    }
-    if fmt == "%y" {
-        if let Ok(y2) = s.trim().parse::<i32>() {
-            if (0..=99).contains(&y2) {
-                let year = if y2 <= 68 { 2000 + y2 } else { 1900 + y2 };
-                if let Some(ndt) =
-                    NaiveDate::from_ymd_opt(year, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0))
-                {
-                    return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
-                }
-            }
-        }
-    }
-    if fmt == "%Y" {
-        if let Ok(year) = s.trim().parse::<i32>() {
-            if let Some(ndt) =
-                NaiveDate::from_ymd_opt(year, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0))
-            {
-                return tz.unwrap_or_else(current_default_tz).local_to_utc(ndt);
-            }
-        }
-    }
-    Err(BqError::semantic(format!(
-        "Failed to parse TIMESTAMP '{s}' with format '{fmt}'"
-    )))
 }
 
 #[expect(
@@ -187,7 +119,7 @@ pub(super) fn eval_unix_epoch(args: Vec<BqValue>, div_micros: i64) -> BqResult<B
         return Ok(BqValue::Null);
     }
     match super::datetime_calc::coerce_timestamp_arg(arg)? {
-        BqValue::Timestamp(ts) => Ok(BqValue::Int64(ts.timestamp_micros() / div_micros)),
+        BqValue::Timestamp(ts) => Ok(BqValue::Int64(ts.timestamp_micros().div_euclid(div_micros))),
         _ => Err(BqError::query("UNIX_* expects TIMESTAMP")),
     }
 }

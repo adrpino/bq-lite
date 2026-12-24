@@ -179,7 +179,7 @@ fn tier1_extract_at_time_zone_intervals_buckets_and_time_fns() {
     assert_eq!(qr.columns[2].ty, BqType::Interval);
     assert_eq!(qr.columns[3].ty, BqType::Interval);
     assert_eq!(qr.rows[0][6].to_string(), "2026-01-08");
-    assert_eq!(qr.rows[0][7].to_string(), "2026-01-01 00:30:00 UTC");
+    assert_eq!(qr.rows[0][7].to_string(), "2026-01-01 00:30:00+00");
     assert_eq!(qr.rows[0][8].to_string(), "11:15:00");
     assert_eq!(qr.rows[0][9].to_string(), "10:35:00");
     assert_eq!(qr.rows[0][10], BqValue::Int64(150));

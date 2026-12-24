@@ -70,7 +70,7 @@ async fn issue_151_interval_query_param_typed_and_arithmetic(
     .await?;
     assert_eq!(status, StatusCode::OK, "{resp}");
     assert_eq!(resp["schema"]["fields"][0]["type"], "DATETIME");
-    assert_eq!(resp["rows"][0]["f"][0]["v"], "2026-02-01T00:00:00.000000");
+    assert_eq!(resp["rows"][0]["f"][0]["v"], "2026-02-01T00:00:00");
 
     Ok(())
 }

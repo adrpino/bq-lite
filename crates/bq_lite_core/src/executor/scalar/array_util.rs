@@ -15,7 +15,6 @@ pub(super) const ARRAY_UTIL_FUNCTIONS: &[&str] = &[
     "ARRAY_TRANSFORM",
     "COALESCE",
     "ERROR",
-    "GENERATE_ARRAY",
     "GENERATE_UUID",
     "IF",
     "IFNULL",
@@ -41,7 +40,6 @@ pub(super) fn eval_array_util_fn(name: &str, args: Vec<BqValue>) -> BqResult<Opt
         "ARRAY_FIRST" => eval_array_first_last(args, true).map(Some),
         "ARRAY_LAST" => eval_array_first_last(args, false).map(Some),
         "ARRAY_SLICE" => eval_array_slice(args).map(Some),
-        "GENERATE_ARRAY" => eval_generate_array(args).map(Some),
         _ => Ok(None),
     }
 }
@@ -50,7 +48,11 @@ fn eval_error_fn(args: Vec<BqValue>) -> BqResult<Option<BqValue>> {
     let [msg]: [BqValue; 1] = args
         .try_into()
         .map_err(|_| BqError::query("ERROR expects 1 argument"))?;
-    Err(BqError::semantic(msg.to_string()))
+    Err(BqError::semantic(if msg.is_null() {
+        "Input to ERROR function must not be NULL".to_owned()
+    } else {
+        msg.to_string()
+    }))
 }
 
 fn eval_ifnull(args: Vec<BqValue>) -> BqResult<BqValue> {
@@ -64,6 +66,7 @@ fn eval_nullif(args: Vec<BqValue>) -> BqResult<BqValue> {
     let [a, b]: [BqValue; 2] = args
         .try_into()
         .map_err(|_| BqError::query("NULLIF expects 2 arguments"))?;
+    crate::executor::evaluator::reject_arrays("NULLIF", &a)?;
     if a.is_null() || b.is_null() {
         return Ok(a);
     }
@@ -246,50 +249,3 @@ fn eval_array_slice(args: Vec<BqValue>) -> BqResult<BqValue> {
 }
 
 pub(super) const MAX_GENERATED_ARRAY_LEN: usize = 10_000_000;
-
-fn eval_generate_array(args: Vec<BqValue>) -> BqResult<BqValue> {
-    if args.len() < 2 || args.len() > 3 {
-        return Err(BqError::query("GENERATE_ARRAY expects 2 or 3 arguments"));
-    }
-    let mut it = args.into_iter();
-    let start_v = it.next().unwrap_or(BqValue::Null);
-    let end_v = it.next().unwrap_or(BqValue::Null);
-    let step_v = it.next();
-    if start_v.is_null() || end_v.is_null() || step_v.as_ref().is_some_and(BqValue::is_null) {
-        return Ok(BqValue::Null);
-    }
-    let (BqValue::Int64(start), BqValue::Int64(end)) = (start_v, end_v) else {
-        return Err(BqError::query("GENERATE_ARRAY expects INT64 bounds"));
-    };
-    let step = match step_v {
-        Some(BqValue::Int64(s)) => s,
-        None => 1,
-        _ => return Err(BqError::query("GENERATE_ARRAY step must be INT64")),
-    };
-    if step == 0 {
-        return Err(BqError::semantic("GENERATE_ARRAY step cannot be 0"));
-    }
-    if (step > 0 && start > end) || (step < 0 && start < end) {
-        return Ok(BqValue::Array(Vec::new()));
-    }
-    let span = i128::from(end) - i128::from(start);
-    let count = (span / i128::from(step)) + 1;
-    let len = usize::try_from(count)
-        .ok()
-        .filter(|&n| n <= MAX_GENERATED_ARRAY_LEN)
-        .ok_or_else(|| {
-            BqError::semantic(format!(
-                "GENERATE_ARRAY result exceeds maximum length of {MAX_GENERATED_ARRAY_LEN} elements"
-            ))
-        })?;
-    let mut out = Vec::with_capacity(len);
-    let mut cur = start;
-    while (step > 0 && cur <= end) || (step < 0 && cur >= end) {
-        out.push(BqValue::Int64(cur));
-        match cur.checked_add(step) {
-            Some(next) => cur = next,
-            None => break,
-        }
-    }
-    Ok(BqValue::Array(out))
-}
