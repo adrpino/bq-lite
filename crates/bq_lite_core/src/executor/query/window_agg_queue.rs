@@ -176,12 +176,13 @@ fn push_min_max_deque(
             break;
         };
         let ord = compare_values(v, back_v)?;
-        let drop_back = if is_min {
-            matches!(ord, Some(Ordering::Less | Ordering::Equal))
+        // Equal values can differ (30 days and 1 month): the first one is the result.
+        let better = if is_min {
+            Ordering::Less
         } else {
-            matches!(ord, Some(Ordering::Greater | Ordering::Equal))
+            Ordering::Greater
         };
-        if drop_back {
+        if ord == Some(better) {
             let _ = deque.pop_back();
         } else {
             break;

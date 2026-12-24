@@ -5,8 +5,8 @@
     "skipped": 0
   },
   "aggregation_distinct_queries.test": {
-    "passed": 103,
-    "failed": 0,
+    "passed": 102,
+    "failed": 1,
     "skipped": 55
   },
   "aggregation_having_modifier_queries.test": {
@@ -165,8 +165,8 @@
     "skipped": 3
   },
   "arithmetic_functions.test": {
-    "passed": 22,
-    "failed": 1,
+    "passed": 23,
+    "failed": 0,
     "skipped": 2
   },
   "array_aggregation.test": {
@@ -190,8 +190,8 @@
     "skipped": 31
   },
   "array_joins.test": {
-    "passed": 27,
-    "failed": 0,
+    "passed": 13,
+    "failed": 14,
     "skipped": 0
   },
   "array_of_arrays.test": {
@@ -200,8 +200,8 @@
     "skipped": 15
   },
   "array_queries.test": {
-    "passed": 4,
-    "failed": 16,
+    "passed": 0,
+    "failed": 20,
     "skipped": 44
   },
   "bytes.test": {
@@ -225,8 +225,8 @@
     "skipped": 18
   },
   "cast_function.test": {
-    "passed": 115,
-    "failed": 1,
+    "passed": 110,
+    "failed": 6,
     "skipped": 75
   },
   "cast_function_to_json.test": {
@@ -240,8 +240,8 @@
     "skipped": 16
   },
   "comparison_functions.test": {
-    "passed": 82,
-    "failed": 1,
+    "passed": 79,
+    "failed": 4,
     "skipped": 33
   },
   "concat_function.test": {
@@ -280,13 +280,13 @@
     "skipped": 0
   },
   "dml_update.test": {
-    "passed": 65,
-    "failed": 2,
+    "passed": 64,
+    "failed": 3,
     "skipped": 25
   },
   "dml_update_struct.test": {
-    "passed": 49,
-    "failed": 0,
+    "passed": 45,
+    "failed": 4,
     "skipped": 6
   },
   "except_intersect_queries.test": {
@@ -330,8 +330,8 @@
     "skipped": 0
   },
   "in_queries.test": {
-    "passed": 106,
-    "failed": 6,
+    "passed": 105,
+    "failed": 7,
     "skipped": 5
   },
   "interval.test": {
@@ -360,8 +360,8 @@
     "skipped": 43
   },
   "logical_functions.test": {
-    "passed": 57,
-    "failed": 2,
+    "passed": 59,
+    "failed": 0,
     "skipped": 0
   },
   "math_functions.test": {
@@ -370,8 +370,8 @@
     "skipped": 12
   },
   "numeric.test": {
-    "passed": 8,
-    "failed": 0,
+    "passed": 7,
+    "failed": 1,
     "skipped": 1
   },
   "numeric_aggregation_queries.test": {

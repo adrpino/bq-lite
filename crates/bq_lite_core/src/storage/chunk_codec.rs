@@ -196,6 +196,10 @@ mod tests {
                 BqValue::Time(t),
                 BqValue::Timestamp(ts),
                 BqValue::Interval(BqInterval::new(1, 2, -3_000_000)),
+                BqValue::Interval(BqInterval {
+                    nanos: -7,
+                    ..BqInterval::new(1, 2, -3_000_000)
+                }),
                 BqValue::Json(Arc::new(serde_json::json!({"k": [1, true, null]}))),
                 BqValue::Geography("POINT(1 2)".to_owned()),
                 BqValue::Range(Box::new(BqRange {

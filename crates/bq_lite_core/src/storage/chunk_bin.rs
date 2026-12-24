@@ -31,6 +31,8 @@ const TAG_GEOGRAPHY: u8 = 14;
 const TAG_RANGE: u8 = 15;
 const TAG_ARRAY: u8 = 16;
 const TAG_STRUCT: u8 = 17;
+/// `TAG_INTERVAL` followed by the nanoseconds after the last whole microsecond.
+const TAG_INTERVAL_NANOS: u8 = 18;
 
 pub(super) fn encode_row_chunk_bin(chunk: &RowChunk) -> BqResult<Vec<u8>> {
     let est_cap = chunk.rows.len().saturating_mul(64).clamp(64, 512 * 1024);
@@ -137,10 +139,17 @@ fn encode_value(buf: &mut Vec<u8>, val: &BqValue, depth: usize) -> BqResult<()> 
             write_timestamp(buf, *ts);
         }
         BqValue::Interval(iv) => {
-            buf.push(TAG_INTERVAL);
+            buf.push(if iv.nanos == 0 {
+                TAG_INTERVAL
+            } else {
+                TAG_INTERVAL_NANOS
+            });
             buf.extend_from_slice(&iv.months.to_le_bytes());
             buf.extend_from_slice(&iv.days.to_le_bytes());
             buf.extend_from_slice(&iv.micros.to_le_bytes());
+            if iv.nanos != 0 {
+                buf.extend_from_slice(&iv.nanos.to_le_bytes());
+            }
         }
         BqValue::Json(j) => encode_json(buf, j)?,
         BqValue::Geography(g) => {
@@ -256,6 +265,14 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(arr))
     }
 
+    fn read_i16(&mut self) -> BqResult<i16> {
+        let b = self.read_bytes(2)?;
+        let arr: [u8; 2] = b
+            .try_into()
+            .map_err(|_| BqError::internal("Failed to decode i16"))?;
+        Ok(i16::from_le_bytes(arr))
+    }
+
     fn read_i32(&mut self) -> BqResult<i32> {
         let b = self.read_bytes(4)?;
         let arr: [u8; 4] = b
@@ -315,7 +332,8 @@ fn decode_value(r: &mut Reader<'_>, depth: usize) -> BqResult<BqValue> {
             "RowChunk value exceeds maximum nesting depth",
         ));
     }
-    match r.read_u8()? {
+    let tag = r.read_u8()?;
+    match tag {
         TAG_NULL => Ok(BqValue::Null),
         TAG_BOOL => Ok(BqValue::Bool(r.read_u8()? != 0)),
         TAG_INT64 => Ok(BqValue::Int64(r.read_i64()?)),
@@ -356,11 +374,15 @@ fn decode_value(r: &mut Reader<'_>, depth: usize) -> BqResult<BqValue> {
             Ok(BqValue::Time(t))
         }
         TAG_TIMESTAMP => Ok(BqValue::Timestamp(r.read_timestamp()?)),
-        TAG_INTERVAL => {
+        TAG_INTERVAL | TAG_INTERVAL_NANOS => {
             let months = r.read_i32()?;
             let days = r.read_i32()?;
             let micros = r.read_i64()?;
-            Ok(BqValue::Interval(BqInterval::new(months, days, micros)))
+            let mut interval = BqInterval::new(months, days, micros);
+            if tag == TAG_INTERVAL_NANOS {
+                interval.nanos = r.read_i16()?;
+            }
+            Ok(BqValue::Interval(interval))
         }
         TAG_JSON => {
             let len = r.read_len()?;
