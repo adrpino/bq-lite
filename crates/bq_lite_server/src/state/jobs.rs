@@ -40,7 +40,7 @@ impl JobInfoProvider for ServerJobProvider {
                 start_time: j.started_at,
                 end_time: j.ended_at,
                 total_bytes_processed: i64::try_from(j.total_bytes_processed).unwrap_or(i64::MAX),
-                error_message: j.error.as_ref().map(|e| e.located_message()),
+                error_message: j.error.as_ref().map(BqError::located_message),
             })
             .collect()
     }
@@ -284,7 +284,7 @@ impl PersistedJobRecord {
             started_at: j.started_at,
             ended_at: j.ended_at,
             error_reason: j.error.as_ref().map(|e| e.api_reason().to_owned()),
-            error_message: j.error.as_ref().map(|e| e.located_message()),
+            error_message: j.error.as_ref().map(BqError::located_message),
             total_bytes_processed: j.total_bytes_processed,
             query: j.query.as_deref().map(truncate_persisted_query),
             configuration: cfg,
