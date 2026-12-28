@@ -70,13 +70,11 @@ fn error_site(expr: &Expr, error: &BqError) -> Option<ErrorSite> {
 }
 
 /// Keeps the innermost expression: the outer ones see an error that is marked already.
-pub(in crate::executor) fn mark_site<T>(expr: &Expr, result: BqResult<T>) -> BqResult<T> {
-    result.map_err(|mut error| {
-        if error.site.is_none() && error.span.is_none() {
-            error.site = error_site(expr, &error);
-        }
-        error
-    })
+#[cold]
+pub(super) fn mark_error(expr: &Expr, error: &mut BqError) {
+    if error.site.is_none() && error.span.is_none() {
+        error.site = error_site(expr, error);
+    }
 }
 
 /// Finds the position of the error in the query.

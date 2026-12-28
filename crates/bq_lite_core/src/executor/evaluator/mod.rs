@@ -91,7 +91,12 @@ pub(super) fn eval_expr_ref(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    error_site::mark_site(expr, eval_expr_node(expr, row, ctx))
+    // Runs for every expression of every row, so the result must not be moved.
+    let mut result = eval_expr_node(expr, row, ctx);
+    if let Err(error) = &mut result {
+        error_site::mark_error(expr, error);
+    }
+    result
 }
 
 #[expect(
