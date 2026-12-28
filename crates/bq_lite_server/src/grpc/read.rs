@@ -395,18 +395,18 @@ async fn handle_read_rows(
 
 pub(super) fn bq_err_to_status(err: &BqError) -> Box<Status> {
     let s = match err.kind {
-        bq_lite_core::BqErrorKind::NotFound => Status::not_found(err.message.clone()),
-        bq_lite_core::BqErrorKind::AlreadyExists => Status::already_exists(err.message.clone()),
-        bq_lite_core::BqErrorKind::Stopped => Status::cancelled(err.message.clone()),
+        bq_lite_core::BqErrorKind::NotFound => Status::not_found(err.located_message()),
+        bq_lite_core::BqErrorKind::AlreadyExists => Status::already_exists(err.located_message()),
+        bq_lite_core::BqErrorKind::Stopped => Status::cancelled(err.located_message()),
         bq_lite_core::BqErrorKind::PermissionDenied => {
-            Status::permission_denied(err.message.clone())
+            Status::permission_denied(err.located_message())
         }
-        bq_lite_core::BqErrorKind::Unimplemented => Status::unimplemented(err.message.clone()),
+        bq_lite_core::BqErrorKind::Unimplemented => Status::unimplemented(err.located_message()),
         bq_lite_core::BqErrorKind::InvalidArgument
         | bq_lite_core::BqErrorKind::Syntax
         | bq_lite_core::BqErrorKind::Query
-        | bq_lite_core::BqErrorKind::Semantic => Status::invalid_argument(err.message.clone()),
-        bq_lite_core::BqErrorKind::Internal => Status::internal(err.message.clone()),
+        | bq_lite_core::BqErrorKind::Semantic => Status::invalid_argument(err.located_message()),
+        bq_lite_core::BqErrorKind::Internal => Status::internal(err.located_message()),
     };
     Box::new(s)
 }

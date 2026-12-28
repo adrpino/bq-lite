@@ -1,7 +1,7 @@
 use crate::ast::{DataTypeAst, Expr, Ident, Literal, ObjectName, StructFieldExpr, WhenBranch};
 use crate::error::{BqError, BqResult, SourceSpan};
 
-use super::cursor::Parser;
+use super::cursor::{Parser, IN_CAST};
 use super::expr::parse_expr;
 use super::expr_postfix::{parse_function_call, parse_paren_or_lambda};
 use super::query::parse_query;
@@ -191,22 +191,26 @@ fn try_parse_special_keyword_expr(p: &mut Parser, upper: &str) -> BqResult<Optio
     }
 }
 
-const IN_CAST: &str = "Parameterized types are not allowed in CAST expressions.";
 const IN_LITERAL: &str = "Parameterized types are not supported in literal value construction";
 
 /// A type without length, precision or scale.
 fn parse_plain_type(p: &mut Parser, message: &str) -> BqResult<DataTypeAst> {
-    let start = p.current_span();
+    let start = p.save_pos();
     let ty = parse_data_type(p)?;
     if ty.has_type_params() {
-        return Err(BqError::query(message).with_span(start));
+        let params = (start..p.save_pos())
+            .find(|&pos| p.kind_at(pos) == Some(&TokenKind::LParen))
+            .unwrap_or(start);
+        p.defer(message, p.span_at(params));
     }
     Ok(ty)
 }
 
 fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
+    let start = p.save_pos();
     p.advance();
     p.expect(&TokenKind::LParen, "'('")?;
+    let operand = p.save_pos();
     if let Some((signed_raw, advance_count)) = peek_cast_raw_numeric_literal(p) {
         let saved = p.save_pos();
         for _ in 0..advance_count {
@@ -233,6 +237,7 @@ fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
     let expr = parse_expr(p)?;
     p.expect_kw("AS")?;
     let ty = parse_plain_type(p, IN_CAST)?;
+    let format_start = p.save_pos();
     let (format, time_zone) = if p.eat_kw("FORMAT") {
         let fmt_expr = parse_expr(p)?;
         let tz_expr = if p.eat_kw("AT") {
@@ -247,13 +252,15 @@ fn parse_cast(p: &mut Parser, safe: bool) -> BqResult<Expr> {
         (None, None)
     };
     p.expect(&TokenKind::RParen, "')'")?;
-    Ok(Expr::Cast {
+    let cast = Expr::Cast {
         expr: Box::new(expr),
         ty,
         safe,
         format,
         time_zone,
-    })
+    };
+    p.record(&cast, start, &[operand, format_start]);
+    Ok(cast)
 }
 
 fn peek_raw_numeric_before(
@@ -289,6 +296,7 @@ fn peek_cast_raw_numeric_literal(p: &Parser) -> Option<(String, usize)> {
 }
 
 fn parse_case(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     p.advance();
     let operand = if p.is_kw("WHEN") {
         None
@@ -308,16 +316,20 @@ fn parse_case(p: &mut Parser) -> BqResult<Expr> {
         None
     };
     p.expect_kw("END")?;
-    Ok(Expr::Case {
+    let case = Expr::Case {
         operand,
         whens,
         else_result,
-    })
+    };
+    p.record(&case, start, &[start + 1]);
+    Ok(case)
 }
 
 fn parse_extract(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     p.advance();
     p.expect(&TokenKind::LParen, "'('")?;
+    let part_start = p.save_pos();
     let mut part = p.parse_ident()?;
     if part.value.eq_ignore_ascii_case("WEEK") && p.eat(&TokenKind::LParen) {
         part.value = format!("WEEK({})", p.parse_ident()?.value);
@@ -333,11 +345,13 @@ fn parse_extract(p: &mut Parser) -> BqResult<Expr> {
         None
     };
     p.expect(&TokenKind::RParen, "')'")?;
-    Ok(Expr::Extract {
+    let extract = Expr::Extract {
         part,
         expr: Box::new(expr),
         time_zone,
-    })
+    };
+    p.record(&extract, start, &[part_start]);
+    Ok(extract)
 }
 
 fn parse_interval(p: &mut Parser) -> BqResult<Expr> {

@@ -380,8 +380,8 @@
     "skipped": 4
   },
   "returning.test": {
-    "passed": 9,
-    "failed": 19,
+    "passed": 1,
+    "failed": 27,
     "skipped": 0
   },
   "rollup.test": {

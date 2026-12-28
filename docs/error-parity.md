@@ -15,3 +15,9 @@ Every `BqErrorKind` variant in `crates/bq_lite_core/src/error.rs` must appear in
 | `Stopped` | `499` | `stopped` | `CANCELLED` | `false` | Job execution cancelled by user request |
 | `Unimplemented` | `501` | `notImplemented` | `UNIMPLEMENTED` | `false` | Valid BigQuery syntax/feature not yet implemented |
 | `Internal` | `500` | `internalError` | `INTERNAL` | `false` | Unexpected internal storage or serialization failure |
+
+## Error positions
+
+- Errors found while analyzing a query end with ` at [line:column]`. Errors of single queries that depend on row values have no position.
+- Errors inside scripts always have a position in the script.
+- `BEGIN ... EXCEPTION WHEN ERROR` catches errors of statements that parse but are not valid, such as `DELETE` without `WHERE` or `NULL + 1`. Syntax errors are reported before the script runs. Transaction errors cannot be caught.

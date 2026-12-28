@@ -7,6 +7,7 @@ use crate::error::{BqError, BqResult};
 use super::cursor::Parser;
 use super::expr::parse_expr;
 use super::query::{parse_optional_alias, parse_query};
+use super::site::SiteKind;
 use super::token::TokenKind;
 
 pub(super) fn parse_from_list(p: &mut Parser) -> BqResult<Vec<TableWithJoins>> {
@@ -48,10 +49,8 @@ pub(super) fn parse_table_with_joins(p: &mut Parser) -> BqResult<TableWithJoins>
                     .and_then(|rest| rest.split_whitespace().next())
                     .filter(|_| !is_unnest)
                     .unwrap_or("UNNEST expression");
-                return Err(BqError::query(format!(
-                    "Array scan is not allowed with {join} JOIN: {scanned}"
-                ))
-                .with_span(start));
+                let message = format!("Array scan is not allowed with {join} JOIN: {scanned}");
+                p.defer(message, start);
             }
             let constraint = parse_join_constraint(p, kind)?;
             joins.push(Join {
@@ -129,7 +128,13 @@ pub(super) fn parse_join_constraint(p: &mut Parser, kind: JoinKind) -> BqResult<
     }
     if p.eat_kw("USING") {
         p.expect(&TokenKind::LParen, "'('")?;
-        let cols = p.parse_comma_list(Parser::parse_ident)?;
+        let cols = p.parse_comma_list(|p| {
+            let start = p.save_pos();
+            let col = p.parse_ident()?;
+            let name = col.value.to_ascii_uppercase();
+            p.record_kind(SiteKind::UsingColumn(name), start, &[]);
+            Ok(col)
+        })?;
         p.expect(&TokenKind::RParen, "')'")?;
         return Ok(JoinConstraint::Using(cols));
     }

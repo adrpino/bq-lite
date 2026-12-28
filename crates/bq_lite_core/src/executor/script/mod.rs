@@ -328,6 +328,7 @@ fn exec_single_stmt_body(
         Statement::Break => Ok(FlowSignal::Break),
         Statement::Continue => Ok(FlowSignal::Continue),
         Statement::Return => Ok(FlowSignal::Return),
+        Statement::Invalid(invalid) => Err(invalid.to_error()),
         Statement::Query(_)
         | Statement::Insert(_)
         | Statement::Update(_)

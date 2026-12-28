@@ -1,12 +1,10 @@
 use super::coerce::{coerce_dml_value, DmlCoerceCtx};
-use crate::ast::{ArrayAccessKind, DmlReturning, Expr, Select, UpdatePathStep};
+use crate::ast::{ArrayAccessKind, Expr, UpdatePathStep};
 use crate::catalog::TableMeta;
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowBinding};
 use crate::executor::evaluator::eval_expr;
 use crate::executor::output::fit_column;
-use crate::executor::query::{infer_select_columns_public, project_eval_rows_public};
-use crate::executor::result::{QueryColumn, QueryResult};
 use crate::types::{BqType, BqValue};
 
 pub(super) fn is_default_sentinel(expr: &Expr) -> bool {
@@ -313,66 +311,6 @@ pub(super) fn check_assert_rows_modified(
         )));
     }
     Ok(())
-}
-
-pub(super) fn build_returning_result(
-    schema_row: &EvalRow,
-    eval_rows: &[EvalRow],
-    returning: &DmlReturning,
-    action_label: &str,
-    ctx: &ExecContext<'_>,
-) -> BqResult<QueryResult> {
-    let actions = vec![action_label; eval_rows.len()];
-    build_returning_result_with_actions(schema_row, eval_rows, returning, &actions, ctx)
-}
-
-pub(super) fn build_returning_result_with_actions(
-    schema_row: &EvalRow,
-    eval_rows: &[EvalRow],
-    returning: &DmlReturning,
-    actions: &[&str],
-    ctx: &ExecContext<'_>,
-) -> BqResult<QueryResult> {
-    let dummy_sel = Select {
-        distinct: false,
-        as_kind: None,
-        projection: returning.items.clone(),
-        from: Vec::new(),
-        where_clause: None,
-        group_by: None,
-        having: None,
-        qualify: None,
-        window: Vec::new(),
-    };
-    let projected = project_eval_rows_public(&dummy_sel, eval_rows, ctx)?;
-    let mut cols = if projected.is_empty() {
-        infer_select_columns_public(&dummy_sel, schema_row, ctx)
-    } else {
-        projected
-            .first()
-            .map(|r| {
-                r.schema
-                    .cols
-                    .iter()
-                    .map(|c| QueryColumn::new(c.name.as_ref().to_owned(), c.ty.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut out_rows: Vec<Vec<BqValue>> = projected.into_iter().map(|r| r.values).collect();
-    if let Some(ref opt_alias) = returning.with_action {
-        let col_name = opt_alias
-            .as_ref()
-            .map_or_else(|| "ACTION".to_owned(), |id| id.value.clone());
-        cols.push(QueryColumn::new(col_name, BqType::String));
-        for (idx, row) in out_rows.iter_mut().enumerate() {
-            let label = actions.get(idx).copied().unwrap_or("");
-            row.push(BqValue::String(label.to_owned()));
-        }
-    }
-    let mut qr = QueryResult::new(cols, out_rows);
-    qr.rows_affected = u64::try_from(qr.rows.len()).unwrap_or(u64::MAX);
-    Ok(qr)
 }
 
 pub(super) fn schema_eval_row(meta: &TableMeta, qual: &str) -> EvalRow {

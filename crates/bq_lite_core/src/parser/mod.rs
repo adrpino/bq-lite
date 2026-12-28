@@ -5,6 +5,7 @@ mod dml;
 mod expr;
 mod expr_postfix;
 mod expr_primary;
+mod interval_arg;
 mod lexer;
 mod lexer_strings;
 mod null_operand;
@@ -16,7 +17,7 @@ pub(crate) mod site;
 mod token;
 mod types;
 
-use crate::ast::{Expr, Query, Statement};
+use crate::ast::{Expr, InvalidStmt, Query, Statement};
 pub use crate::ast::{SpannedStatement, StatementSpan};
 use crate::error::{BqError, BqResult};
 
@@ -70,12 +71,26 @@ pub fn parse_script_with_spans(sql: &str) -> BqResult<Vec<SpannedStatement>> {
             ));
         }
     }
+    if let [SpannedStatement {
+        stmt: Statement::Invalid(invalid),
+        ..
+    }] = stmts.as_slice()
+    {
+        return Err(invalid.to_error());
+    }
     Ok(stmts)
 }
 
+/// A statement with an error that is not a syntax error becomes [`Statement::Invalid`], so that
+/// the statements before it run and an exception handler can catch it.
 fn parse_spanned_statement(p: &mut Parser) -> BqResult<SpannedStatement> {
     let start = p.current_span();
-    let stmt = parse_single_statement(p)?;
+    let outer = p.take_deferred();
+    let parsed = parse_single_statement(p)?;
+    let stmt = p
+        .take_deferred()
+        .map_or(parsed, |error| Statement::Invalid(InvalidStmt::new(&error)));
+    p.set_deferred(outer);
     let (end_line, end_column) = offset_to_line_col(p.source_text(), p.prev_end_offset());
     let text = p.slice_from(start.offset).unwrap_or_default();
     Ok(SpannedStatement {
@@ -110,7 +125,7 @@ pub fn parse_statement(sql: &str) -> BqResult<Statement> {
             p.current_span(),
         ));
     }
-    Ok(stmt)
+    p.finish(stmt)
 }
 
 /// Parses a standalone `GoogleSQL` query (`SELECT`, `WITH`, `FROM`, or parenthesized query).
@@ -125,7 +140,7 @@ pub fn parse_query(sql: &str) -> BqResult<Query> {
             p.current_span(),
         ));
     }
-    Ok(q)
+    p.finish(q)
 }
 
 /// Parses a standalone `GoogleSQL` expression.
@@ -139,7 +154,7 @@ pub fn parse_expr(sql: &str) -> BqResult<Expr> {
             p.current_span(),
         ));
     }
-    Ok(expr)
+    p.finish(expr)
 }
 
 fn parse_single_statement(p: &mut Parser) -> BqResult<Statement> {

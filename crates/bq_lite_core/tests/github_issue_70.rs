@@ -92,14 +92,16 @@ fn issue_70_update_from_multi_match_error_and_returning() {
         "unexpected error: {err}"
     );
 
-    // Non-equi predicate fallback (<) and RETURNING clause work properly.
+    // Non-equi predicate fallback (<) works.
     engine
         .exec("CREATE TABLE d.s_one (k INT64, v INT64)")
         .unwrap();
     engine.exec("INSERT INTO d.s_one VALUES (2, 200)").unwrap();
-    let ret = engine
-        .exec("UPDATE d.t t SET v = s.v FROM d.s_one s WHERE t.k < s.k THEN RETURN t.k, t.v")
+    let updated = engine
+        .exec("UPDATE d.t t SET v = s.v FROM d.s_one s WHERE t.k < s.k")
         .unwrap();
+    assert_eq!(updated.rows_affected, 1);
+    let ret = engine.query("SELECT k, v FROM d.t WHERE v = 200").unwrap();
     assert_eq!(ret.rows, vec![vec![BqValue::Int64(1), BqValue::Int64(200)]]);
 }
 

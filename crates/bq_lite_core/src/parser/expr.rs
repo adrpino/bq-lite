@@ -41,8 +41,9 @@ fn parse_and(p: &mut Parser) -> BqResult<Expr> {
 fn parse_not(p: &mut Parser) -> BqResult<Expr> {
     let operator = p.current_span();
     if p.eat_kw("NOT") {
+        let start = p.save_pos();
         let inner = parse_not(p)?;
-        reject_null_operands(p, operator, &[&inner])?;
+        reject_null_operands(p, operator, &[(&inner, start)]);
         return Ok(Expr::Unary {
             op: UnaryOp::Not,
             expr: Box::new(inner),
@@ -52,23 +53,27 @@ fn parse_not(p: &mut Parser) -> BqResult<Expr> {
 }
 
 fn parse_comparison(p: &mut Parser) -> BqResult<Expr> {
-    let expr = parse_bitor(p)?;
+    let start = p.save_pos();
+    let left = parse_bitor(p)?;
     let operator = p.current_span();
-    if let Some(op) = try_eat_cmp_op(p) {
+    let operator_start = p.save_pos();
+    let expr = if let Some(op) = try_eat_cmp_op(p) {
+        let right_start = p.save_pos();
         let right = parse_bitor(p)?;
-        reject_null_operands(p, operator, &[&expr, &right])?;
-        return Ok(Expr::Binary {
-            left: Box::new(expr),
+        reject_null_operands(p, operator, &[(&left, start), (&right, right_start)]);
+        Expr::Binary {
+            left: Box::new(left),
             op,
             right: Box::new(right),
-        });
-    }
-    if p.eat_kw("IS") {
-        return parse_is_rhs(p, expr);
-    }
-    if let Some(next) = try_parse_negated_predicate(p, expr.clone())? {
-        return Ok(next);
-    }
+        }
+    } else if p.eat_kw("IS") {
+        parse_is_rhs(p, left)?
+    } else if let Some(next) = try_parse_negated_predicate(p, left.clone(), start)? {
+        next
+    } else {
+        return Ok(left);
+    };
+    p.record(&expr, start, &[operator_start]);
     Ok(expr)
 }
 
@@ -172,7 +177,7 @@ fn parse_is_rhs(p: &mut Parser, left: Expr) -> BqResult<Expr> {
     })
 }
 
-fn try_parse_negated_predicate(p: &mut Parser, left: Expr) -> BqResult<Option<Expr>> {
+fn try_parse_negated_predicate(p: &mut Parser, left: Expr, start: usize) -> BqResult<Option<Expr>> {
     let negated = if p.is_kw("NOT")
         && (p.is_kw_n(1, "IN") || p.is_kw_n(1, "BETWEEN") || p.is_kw_n(1, "LIKE"))
     {
@@ -216,8 +221,9 @@ fn try_parse_negated_predicate(p: &mut Parser, left: Expr) -> BqResult<Option<Ex
                 target,
             }));
         }
+        let pattern_start = p.save_pos();
         let pattern = parse_bitor(p)?;
-        reject_null_operands(p, operator, &[&left, &pattern])?;
+        reject_null_operands(p, operator, &[(&left, start), (&pattern, pattern_start)]);
         return Ok(Some(Expr::Like {
             expr: Box::new(left),
             negated,
@@ -256,57 +262,67 @@ fn parse_in_target(p: &mut Parser) -> BqResult<InTarget> {
 }
 
 fn parse_bitor(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     let mut left = parse_bitxor(p)?;
     loop {
         let operator = p.current_span();
         if !p.eat(&TokenKind::Pipe) {
             return Ok(left);
         }
+        let right_start = p.save_pos();
         let right = parse_bitxor(p)?;
-        reject_null_operands(p, operator, &[&left, &right])?;
+        reject_null_operands(p, operator, &[(&left, start), (&right, right_start)]);
         left = Expr::Binary {
             left: Box::new(left),
             op: BinaryOp::BitOr,
             right: Box::new(right),
         };
+        p.record(&left, start, &[]);
     }
 }
 
 fn parse_bitxor(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     let mut left = parse_bitand(p)?;
     loop {
         let operator = p.current_span();
         if !p.eat(&TokenKind::Caret) {
             return Ok(left);
         }
+        let right_start = p.save_pos();
         let right = parse_bitand(p)?;
-        reject_null_operands(p, operator, &[&left, &right])?;
+        reject_null_operands(p, operator, &[(&left, start), (&right, right_start)]);
         left = Expr::Binary {
             left: Box::new(left),
             op: BinaryOp::BitXor,
             right: Box::new(right),
         };
+        p.record(&left, start, &[]);
     }
 }
 
 fn parse_bitand(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     let mut left = parse_shift(p)?;
     loop {
         let operator = p.current_span();
         if !p.eat(&TokenKind::Amp) {
             return Ok(left);
         }
+        let right_start = p.save_pos();
         let right = parse_shift(p)?;
-        reject_null_operands(p, operator, &[&left, &right])?;
+        reject_null_operands(p, operator, &[(&left, start), (&right, right_start)]);
         left = Expr::Binary {
             left: Box::new(left),
             op: BinaryOp::BitAnd,
             right: Box::new(right),
         };
+        p.record(&left, start, &[]);
     }
 }
 
 fn parse_shift(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     let mut left = parse_add(p)?;
     loop {
         let op = if p.eat(&TokenKind::ShiftLeft) {
@@ -322,10 +338,12 @@ fn parse_shift(p: &mut Parser) -> BqResult<Expr> {
             op,
             right: Box::new(right),
         };
+        p.record(&left, start, &[]);
     }
 }
 
 fn parse_add(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     let mut left = parse_mul(p)?;
     loop {
         let operator = p.current_span();
@@ -338,17 +356,20 @@ fn parse_add(p: &mut Parser) -> BqResult<Expr> {
         } else {
             return Ok(left);
         };
+        let right_start = p.save_pos();
         let right = parse_mul(p)?;
-        reject_null_operands(p, operator, &[&left, &right])?;
+        reject_null_operands(p, operator, &[(&left, start), (&right, right_start)]);
         left = Expr::Binary {
             left: Box::new(left),
             op,
             right: Box::new(right),
         };
+        p.record(&left, start, &[]);
     }
 }
 
 fn parse_mul(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     let mut left = parse_unary(p)?;
     loop {
         let operator = p.current_span();
@@ -359,13 +380,15 @@ fn parse_mul(p: &mut Parser) -> BqResult<Expr> {
         } else {
             return Ok(left);
         };
+        let right_start = p.save_pos();
         let right = parse_unary(p)?;
-        reject_null_operands(p, operator, &[&left, &right])?;
+        reject_null_operands(p, operator, &[(&left, start), (&right, right_start)]);
         left = Expr::Binary {
             left: Box::new(left),
             op,
             right: Box::new(right),
         };
+        p.record(&left, start, &[]);
     }
 }
 
@@ -378,8 +401,9 @@ fn parse_unary(p: &mut Parser) -> BqResult<Expr> {
                 return Ok(Expr::Literal(crate::ast::Literal::Int(i64::MIN)));
             }
         }
+        let start = p.save_pos();
         let inner = parse_unary(p)?;
-        reject_null_operands(p, operator, &[&inner])?;
+        reject_null_operands(p, operator, &[(&inner, start)]);
         return Ok(Expr::Unary {
             op: UnaryOp::Minus,
             expr: Box::new(inner),
@@ -393,8 +417,9 @@ fn parse_unary(p: &mut Parser) -> BqResult<Expr> {
         None
     };
     if let Some(op) = op {
+        let start = p.save_pos();
         let inner = parse_unary(p)?;
-        reject_null_operands(p, operator, &[&inner])?;
+        reject_null_operands(p, operator, &[(&inner, start)]);
         return Ok(Expr::Unary {
             op,
             expr: Box::new(inner),

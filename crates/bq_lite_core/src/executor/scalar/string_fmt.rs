@@ -1,5 +1,5 @@
 use crate::error::{BqError, BqResult};
-use crate::types::BqValue;
+use crate::types::{BqType, BqValue};
 
 use super::format_value::format_value_with_spec;
 
@@ -14,6 +14,14 @@ pub(super) fn output_too_long<T>() -> BqResult<T> {
 }
 
 pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
+    eval_format_typed(args, &[])
+}
+
+/// `null_types` holds the types of the arguments, which a NULL value does not know itself.
+pub(in crate::executor) fn eval_format_typed(
+    args: Vec<BqValue>,
+    null_types: &[BqType],
+) -> BqResult<BqValue> {
     let mut it = args.into_iter();
     let fmt_val = it
         .next()
@@ -62,7 +70,14 @@ pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
             .ok_or_else(|| BqError::query("Not enough arguments for FORMAT string"))?;
         arg_idx += 1;
         let remaining = MAX_FORMAT_OUTPUT_LEN.saturating_sub(out_chars);
-        check_specifier(spec.kind, val, arg_idx + 1, &fmt_str)?;
+        let ty = if val.is_null() {
+            null_types.get(arg_idx).cloned()
+        } else {
+            Some(val.infer_type()?)
+        };
+        if let Some(ty) = ty {
+            check_specifier(spec.kind, &ty, arg_idx + 1, &fmt_str)?;
+        }
         if let Some((piece, piece_chars)) = format_value_with_spec(val, spec, remaining)? {
             out.push_str(&piece);
             out_chars += piece_chars;
@@ -85,18 +100,15 @@ pub(super) fn eval_format(args: Vec<BqValue>) -> BqResult<BqValue> {
 }
 
 /// Rejects unknown specifiers and arguments of the wrong type.
-fn check_specifier(kind: char, val: &BqValue, position: usize, fmt: &str) -> BqResult<()> {
+fn check_specifier(kind: char, ty: &BqType, position: usize, fmt: &str) -> BqResult<()> {
     let (expected, matches) = match kind {
         't' | 'T' => return Ok(()),
-        's' => ("STRING", matches!(val, BqValue::String(_))),
-        'p' | 'P' => ("JSON", matches!(val, BqValue::Json(_))),
-        'd' | 'i' | 'o' | 'x' | 'X' => ("INT64", matches!(val, BqValue::Int64(_))),
+        's' => ("STRING", matches!(ty, BqType::String)),
+        'p' | 'P' => ("JSON", matches!(ty, BqType::Json)),
+        'd' | 'i' | 'o' | 'x' | 'X' => ("INT64", matches!(ty, BqType::Int64)),
         'f' | 'F' | 'e' | 'E' | 'g' | 'G' => (
             "FLOAT64",
-            matches!(
-                val,
-                BqValue::Float64(_) | BqValue::Numeric(_) | BqValue::BigNumeric(_)
-            ),
+            matches!(ty, BqType::Float64 | BqType::Numeric | BqType::BigNumeric),
         ),
         other => {
             return Err(BqError::query(format!(
@@ -104,12 +116,11 @@ fn check_specifier(kind: char, val: &BqValue, position: usize, fmt: &str) -> BqR
             )))
         }
     };
-    if matches || val.is_null() {
+    if matches {
         return Ok(());
     }
     Err(BqError::query(format!(
-        "Invalid type for argument {position} to FORMAT; Expected {expected}; Got {}",
-        val.infer_type()?
+        "Invalid type for argument {position} to FORMAT; Expected {expected}; Got {ty}"
     )))
 }
 

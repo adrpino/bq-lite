@@ -12,8 +12,6 @@ pub(super) struct PkInsertOutcome {
     pub replaced_table: Option<Vec<Vec<BqValue>>>,
     /// When `replaced_table` is `None`, appends these rows directly via chunked storage.
     pub append_rows: Vec<Vec<BqValue>>,
-    /// Modified/inserted rows paired with their `THEN RETURN WITH ACTION` label.
-    pub modified: Vec<(Vec<BqValue>, &'static str)>,
     pub affected: u64,
 }
 
@@ -110,7 +108,6 @@ pub(super) fn apply_pk_insert(
     target_cols: &[Ident],
     existing_rows: Vec<Vec<BqValue>>,
     incoming: Vec<Vec<BqValue>>,
-    need_modified: bool,
 ) -> BqResult<PkInsertOutcome> {
     let pk_indices = resolve_pk_indices(meta);
     if pk_indices.is_empty() {
@@ -120,15 +117,9 @@ pub(super) fn apply_pk_insert(
             ));
         }
         let affected = u64::try_from(incoming.len()).unwrap_or(u64::MAX);
-        let modified = if need_modified {
-            incoming.iter().map(|r| (r.clone(), "INSERT")).collect()
-        } else {
-            Vec::new()
-        };
         return Ok(PkInsertOutcome {
             replaced_table: None,
             append_rows: incoming,
-            modified,
             affected,
         });
     }
@@ -138,8 +129,7 @@ pub(super) fn apply_pk_insert(
     let mut table_rows = existing_rows;
     table_rows.reserve(incoming.len());
     let mut pk_index = build_pk_index(&table_rows, &pk_indices);
-    let mut touched: Vec<(usize, &'static str)> = Vec::with_capacity(incoming.len());
-    let mut touched_set: HashSet<usize> = HashSet::with_capacity(incoming.len());
+    let mut touched: HashSet<usize> = HashSet::with_capacity(incoming.len());
     let mut mutated_existing = false;
 
     {
@@ -147,7 +137,6 @@ pub(super) fn apply_pk_insert(
             table_rows: &mut table_rows,
             pk_index: &mut pk_index,
             touched: &mut touched,
-            touched_set: &mut touched_set,
             mutated_existing: &mut mutated_existing,
         };
         for new_row in incoming {
@@ -158,33 +147,22 @@ pub(super) fn apply_pk_insert(
     Ok(finalize_pk_insert(
         table_rows,
         existing_len,
-        &touched,
+        touched.len(),
         mutated_existing,
-        need_modified,
     ))
 }
 
 fn finalize_pk_insert(
     mut table_rows: Vec<Vec<BqValue>>,
     existing_len: usize,
-    touched: &[(usize, &'static str)],
+    touched: usize,
     mutated_existing: bool,
-    need_modified: bool,
 ) -> PkInsertOutcome {
-    let affected = u64::try_from(touched.len()).unwrap_or(u64::MAX);
-    let modified = if need_modified {
-        touched
-            .iter()
-            .filter_map(|&(idx, act)| table_rows.get(idx).map(|r| (r.clone(), act)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let affected = u64::try_from(touched).unwrap_or(u64::MAX);
     if mutated_existing {
         PkInsertOutcome {
             replaced_table: Some(table_rows),
             append_rows: Vec::new(),
-            modified,
             affected,
         }
     } else {
@@ -192,7 +170,6 @@ fn finalize_pk_insert(
         PkInsertOutcome {
             replaced_table: None,
             append_rows,
-            modified,
             affected,
         }
     }
@@ -201,8 +178,7 @@ fn finalize_pk_insert(
 struct PkRowMut<'a> {
     table_rows: &'a mut Vec<Vec<BqValue>>,
     pk_index: &'a mut HashMap<u64, PkBucket>,
-    touched: &'a mut Vec<(usize, &'static str)>,
-    touched_set: &'a mut HashSet<usize>,
+    touched: &'a mut HashSet<usize>,
     mutated_existing: &'a mut bool,
 }
 
@@ -225,9 +201,7 @@ fn apply_single_pk_row(
                 *slot = new_row;
             }
             *state.mutated_existing = true;
-            if state.touched_set.insert(idx) {
-                state.touched.push((idx, "REPLACE"));
-            }
+            state.touched.insert(idx);
             Ok(())
         }
         (InsertMode::Update, Some(idx)) => {
@@ -239,18 +213,14 @@ fn apply_single_pk_row(
                 }
             }
             *state.mutated_existing = true;
-            if state.touched_set.insert(idx) {
-                state.touched.push((idx, "UPDATE"));
-            }
+            state.touched.insert(idx);
             Ok(())
         }
         (_, None) => {
             let idx = state.table_rows.len();
             state.table_rows.push(new_row);
             insert_pk_bucket(state.pk_index, hash, idx);
-            if state.touched_set.insert(idx) {
-                state.touched.push((idx, "INSERT"));
-            }
+            state.touched.insert(idx);
             Ok(())
         }
     }

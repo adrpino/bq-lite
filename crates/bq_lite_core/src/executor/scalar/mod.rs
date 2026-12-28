@@ -20,6 +20,7 @@ mod json_text;
 mod math_decimal;
 mod math_extra;
 mod math_hash;
+mod public_suffix;
 mod range_geo_net;
 mod regex_fn;
 mod regex_rewrite;
@@ -47,10 +48,11 @@ pub(in crate::executor) use float_digits::{
 };
 pub(in crate::executor) use interval::{
     avg_intervals, eval_date_plus_days, eval_temporal_interval_arith, extract_interval_part,
-    interval_div_f64, interval_div_i64, interval_neg, sum_intervals,
+    interval_div_i64, interval_neg, sum_intervals,
 };
 pub(in crate::executor) use json::eval_json_value_borrowed;
 pub(in crate::executor) use json_raw::{parse_json_document, WideNumbers};
+pub(in crate::executor) use string_fmt::eval_format_typed;
 pub(in crate::executor) use text_extra::type_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

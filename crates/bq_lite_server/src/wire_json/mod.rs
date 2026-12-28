@@ -24,9 +24,9 @@ pub fn bq_error_response(err: &BqError) -> Response {
     let body = json!({
         "error": {
             "code": err.http_status(),
-            "message": err.message,
+            "message": err.located_message(),
             "errors": [{
-                "message": err.message,
+                "message": err.located_message(),
                 "domain": "global",
                 "reason": err.api_reason(),
             }],

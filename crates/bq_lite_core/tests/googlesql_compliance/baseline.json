@@ -230,8 +230,8 @@
     "skipped": 75
   },
   "cast_function_to_json.test": {
-    "passed": 21,
-    "failed": 1,
+    "passed": 8,
+    "failed": 14,
     "skipped": 24
   },
   "civil_time.test": {
@@ -265,8 +265,8 @@
     "skipped": 1
   },
   "dml_delete.test": {
-    "passed": 23,
-    "failed": 1,
+    "passed": 20,
+    "failed": 4,
     "skipped": 4
   },
   "dml_insert.test": {
@@ -275,13 +275,13 @@
     "skipped": 15
   },
   "dml_returning.test": {
-    "passed": 35,
-    "failed": 0,
+    "passed": 5,
+    "failed": 30,
     "skipped": 0
   },
   "dml_update.test": {
-    "passed": 64,
-    "failed": 3,
+    "passed": 60,
+    "failed": 7,
     "skipped": 25
   },
   "dml_update_struct.test": {
@@ -335,8 +335,8 @@
     "skipped": 5
   },
   "interval.test": {
-    "passed": 53,
-    "failed": 2,
+    "passed": 51,
+    "failed": 4,
     "skipped": 17
   },
   "is_unknown.test": {

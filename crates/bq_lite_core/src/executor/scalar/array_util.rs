@@ -67,6 +67,9 @@ fn eval_nullif(args: Vec<BqValue>) -> BqResult<BqValue> {
         .try_into()
         .map_err(|_| BqError::query("NULLIF expects 2 arguments"))?;
     crate::executor::evaluator::reject_arrays("NULLIF", &a)?;
+    if matches!(a, BqValue::Interval(_)) {
+        return Err(BqError::query("Unsupported type in function NULL_IF"));
+    }
     if a.is_null() || b.is_null() {
         return Ok(a);
     }

@@ -277,7 +277,7 @@ fn execute_repl_sql(
                 render_table(&qr, out)?;
             }
         }
-        Err(err) => writeln!(out, "ERROR: {}", err.message)?,
+        Err(err) => writeln!(out, "ERROR: {}", err.located_message())?,
     }
     Ok(())
 }

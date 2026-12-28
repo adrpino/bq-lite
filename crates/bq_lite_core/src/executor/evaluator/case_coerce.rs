@@ -22,6 +22,11 @@ pub(super) fn eval_case_expr(
             op.infer_type()?
         )));
     }
+    if matches!(op_val, Some(BqValue::Interval(_))) {
+        return Err(BqError::query(
+            "Unsupported type in function CASE_WITH_VALUE",
+        ));
+    }
     let mut chosen: Option<BqValue> = None;
     for branch in whens {
         let cond = eval_expr_ref(&branch.condition, row, ctx)?;

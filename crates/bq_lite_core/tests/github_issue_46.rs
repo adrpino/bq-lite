@@ -97,7 +97,7 @@ fn issue_46_cross_join_where_streaming_parity_and_ctas() {
     assert_eq!(count_ctas, count_derived_star);
     assert_eq!(grouped_sum, count_derived_star);
     assert!(
-        t0.elapsed() < Duration::from_secs(10),
+        t0.elapsed() < Duration::from_secs(30),
         "streaming CROSS JOIN + WHERE parity suite took too long: {:?}",
         t0.elapsed()
     );

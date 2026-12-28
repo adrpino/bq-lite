@@ -143,6 +143,11 @@ pub(super) fn sum_collected_values(vals: Vec<BqValue>) -> BqResult<BqValue> {
         return crate::types::BqBigNumeric::sum_slice(&refs)
             .map(|v| BqValue::BigNumeric(Box::new(v)));
     }
+    if !matches!(supertype, BqType::Int64 | BqType::Float64) {
+        return Err(BqError::query(format!(
+            "No matching signature for aggregate function SUM\n  Argument types: {supertype}"
+        )));
+    }
     let mut acc = coerce_value(first.clone(), &supertype)?;
     for v in vals.into_iter().skip(1) {
         acc = crate::executor::evaluator::eval_binary(crate::ast::BinaryOp::Add, acc, v)?;

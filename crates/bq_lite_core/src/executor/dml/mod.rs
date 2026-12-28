@@ -12,7 +12,7 @@ use crate::ast::{
 };
 use crate::catalog::{Catalog, TableMeta};
 use crate::error::{BqError, BqResult};
-use crate::executor::context::{EvalRow, ExecContext, RowBinding, ScriptBindings};
+use crate::executor::context::{EvalRow, ExecContext, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
 use crate::executor::output::fit_column;
 use crate::executor::query::{eval_from_clause_public, execute_query, try_stream_query_rows};
@@ -21,8 +21,8 @@ use crate::storage::StorageEngine;
 use crate::types::BqValue;
 
 use assign::{
-    apply_assignment, build_returning_result, build_returning_result_with_actions,
-    check_assert_rows_modified, eval_update_val, is_default_sentinel, schema_eval_row, AssignCtx,
+    apply_assignment, check_assert_rows_modified, eval_update_val, is_default_sentinel,
+    schema_eval_row, AssignCtx,
 };
 use coerce::{coerce_dml_value, DmlCoerceCtx};
 use cow::CowSnapshotBuilder;
@@ -69,14 +69,7 @@ fn exec_insert(
         } else {
             storage.read_rows(&tref)
         };
-        let outcome = apply_pk_insert(
-            &meta,
-            stmt.mode,
-            &stmt.columns,
-            existing,
-            out,
-            stmt.returning.is_some(),
-        )?;
+        let outcome = apply_pk_insert(&meta, stmt.mode, &stmt.columns, existing, out)?;
         check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), outcome.affected, &ctx)?;
         outcome
     };
@@ -87,20 +80,7 @@ fn exec_insert(
         storage.insert_rows(&tref, outcome.append_rows)?;
     }
 
-    stmt.returning.as_ref().map_or_else(
-        || Ok(QueryResult::affected(outcome.affected)),
-        |returning| {
-            let ctx = ExecContext::with_bindings(catalog, storage, bindings);
-            let schema = schema_eval_row(&meta, &meta.name);
-            let eval_rows: Vec<EvalRow> = outcome
-                .modified
-                .iter()
-                .map(|(r, _)| row_to_eval(&meta, r, &meta.name))
-                .collect();
-            let actions: Vec<&str> = outcome.modified.iter().map(|(_, a)| *a).collect();
-            build_returning_result_with_actions(&schema, &eval_rows, returning, &actions, &ctx)
-        },
-    )
+    Ok(QueryResult::affected(outcome.affected))
 }
 
 fn try_exec_streaming_insert(
@@ -114,10 +94,7 @@ fn try_exec_streaming_insert(
     let InsertSource::Query(q) = &stmt.source else {
         return Ok(None);
     };
-    if !meta.primary_key.is_empty()
-        || stmt.returning.is_some()
-        || !matches!(stmt.mode, InsertMode::Default)
-    {
+    if !meta.primary_key.is_empty() || !matches!(stmt.mode, InsertMode::Default) {
         return Ok(None);
     }
     let streamed = {
@@ -341,7 +318,6 @@ struct UpdateChunkState<'a> {
     stmt: &'a UpdateStmt,
     meta: &'a TableMeta,
     target_schema_row: &'a EvalRow,
-    from_rows: &'a [EvalRow],
     matcher: Option<&'a DmlJoinMatcher<'a>>,
     ctx: &'a ExecContext<'a>,
 }
@@ -349,7 +325,6 @@ struct UpdateChunkState<'a> {
 fn process_update_chunk(
     chunk: &crate::storage::RowChunk,
     state: &UpdateChunkState<'_>,
-    returned_evals: &mut Vec<EvalRow>,
     affected: &mut u64,
 ) -> BqResult<Option<Vec<Vec<BqValue>>>> {
     let mut modified_rows: Option<Vec<Vec<BqValue>>> = None;
@@ -368,7 +343,7 @@ fn process_update_chunk(
             };
             is_match.then(|| (0, base_eval.clone()))
         };
-        if let Some((s_idx, eval_row)) = hit {
+        if let Some((_, eval_row)) = hit {
             let mut updated = base_eval.values;
             let mut actx = AssignCtx::new(&eval_row, state.ctx);
             for assign in &state.stmt.assignments {
@@ -387,16 +362,6 @@ fn process_update_chunk(
                     Some(&assign.value),
                     &mut actx,
                 )?;
-            }
-            if state.stmt.returning.is_some() {
-                let mut ret_row = EvalRow::from_schema(
-                    Arc::clone(&state.target_schema_row.schema),
-                    updated.clone(),
-                );
-                if let (Some(m), Some(frow)) = (state.matcher, state.from_rows.get(s_idx)) {
-                    ret_row = m.combine(&ret_row, frow);
-                }
-                returned_evals.push(ret_row);
             }
             let buf = modified_rows.get_or_insert_with(|| {
                 let mut v = Vec::with_capacity(chunk.rows.len());
@@ -426,7 +391,7 @@ fn exec_update(
         .map_or_else(|| meta.name.clone(), |a| a.value.clone());
     let has_from = !stmt.from.is_empty();
 
-    let (new_snapshot, returned_evals, affected) = {
+    let (new_snapshot, affected) = {
         let store = storage.chunk_store();
         let base_snap = storage.current_snapshot(&tref);
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
@@ -450,19 +415,15 @@ fn exec_update(
             stmt,
             meta: &meta,
             target_schema_row: &target_schema_row,
-            from_rows: &from_rows,
             matcher: matcher.as_ref(),
             ctx: &ctx,
         };
         let mut builder = CowSnapshotBuilder::new(Arc::clone(&store));
-        let mut returned_evals = Vec::new();
         let mut affected = 0_u64;
 
         for handle in base_snap.chunks {
             let chunk = store.get_chunk(handle.id)?;
-            if let Some(updated_rows) =
-                process_update_chunk(&chunk, &state, &mut returned_evals, &mut affected)?
-            {
+            if let Some(updated_rows) = process_update_chunk(&chunk, &state, &mut affected)? {
                 builder.write_chunk_rows(updated_rows, chunk.ingested_at)?;
             } else {
                 builder.keep_handle(handle);
@@ -473,20 +434,13 @@ fn exec_update(
         }
         check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), affected, &ctx)?;
         let snap = (affected > 0).then(|| builder.finish());
-        (snap, returned_evals, affected)
+        (snap, affected)
     };
     if let Some(snap) = new_snapshot {
         storage.replace_table_snapshot(&tref, snap);
     }
 
-    stmt.returning.as_ref().map_or_else(
-        || Ok(QueryResult::affected(affected)),
-        |returning| {
-            let ctx = ExecContext::with_bindings(catalog, storage, bindings);
-            let schema = schema_eval_row(&meta, &qual);
-            build_returning_result(&schema, &returned_evals, returning, "UPDATE", &ctx)
-        },
-    )
+    Ok(QueryResult::affected(affected))
 }
 
 struct DeleteChunkState<'a> {
@@ -499,7 +453,6 @@ struct DeleteChunkState<'a> {
 fn process_delete_chunk(
     chunk: &crate::storage::RowChunk,
     state: &DeleteChunkState<'_>,
-    deleted_evals: &mut Vec<EvalRow>,
     affected: &mut u64,
 ) -> BqResult<Option<Vec<Vec<BqValue>>>> {
     let mut kept_rows: Option<Vec<Vec<BqValue>>> = None;
@@ -517,9 +470,6 @@ fn process_delete_chunk(
             },
         };
         if match_del {
-            if state.stmt.returning.is_some() {
-                deleted_evals.push(eval_row);
-            }
             let _ = kept_rows.get_or_insert_with(|| {
                 let mut v = Vec::with_capacity(chunk.rows.len());
                 v.extend_from_slice(chunk.rows.get(..idx).unwrap_or(&[]));
@@ -547,7 +497,7 @@ fn exec_delete(
         .map_or_else(|| meta.name.clone(), |a| a.value.clone());
     let has_using = !stmt.using.is_empty();
 
-    let (new_snapshot, deleted_evals, affected) = {
+    let (new_snapshot, affected) = {
         let store = storage.chunk_store();
         let base_snap = storage.current_snapshot(&tref);
         let ctx = ExecContext::with_bindings(catalog, storage, bindings);
@@ -574,14 +524,11 @@ fn exec_delete(
             ctx: &ctx,
         };
         let mut builder = CowSnapshotBuilder::new(Arc::clone(&store));
-        let mut deleted_evals = Vec::new();
         let mut affected = 0_u64;
 
         for handle in base_snap.chunks {
             let chunk = store.get_chunk(handle.id)?;
-            if let Some(kept_rows) =
-                process_delete_chunk(&chunk, &state, &mut deleted_evals, &mut affected)?
-            {
+            if let Some(kept_rows) = process_delete_chunk(&chunk, &state, &mut affected)? {
                 builder.write_chunk_rows(kept_rows, chunk.ingested_at)?;
             } else {
                 builder.keep_handle(handle);
@@ -589,20 +536,13 @@ fn exec_delete(
         }
         check_assert_rows_modified(stmt.assert_rows_modified.as_ref(), affected, &ctx)?;
         let snap = (affected > 0).then(|| builder.finish());
-        (snap, deleted_evals, affected)
+        (snap, affected)
     };
     if let Some(snap) = new_snapshot {
         storage.replace_table_snapshot(&tref, snap);
     }
 
-    stmt.returning.as_ref().map_or_else(
-        || Ok(QueryResult::affected(affected)),
-        |returning| {
-            let ctx = ExecContext::with_bindings(catalog, storage, bindings);
-            let schema = schema_eval_row(&meta, &qual);
-            build_returning_result(&schema, &deleted_evals, returning, "DELETE", &ctx)
-        },
-    )
+    Ok(QueryResult::affected(affected))
 }
 
 fn exec_truncate(
@@ -615,20 +555,4 @@ fn exec_truncate(
     let count = u64::try_from(storage.row_count(&tref)).unwrap_or(u64::MAX);
     storage.replace_rows(&tref, Vec::new());
     Ok(QueryResult::affected(count))
-}
-
-fn row_to_eval(meta: &TableMeta, row: &[BqValue], qual: &str) -> EvalRow {
-    let qual_arc: Option<Arc<str>> = Some(Arc::from(qual));
-    EvalRow::new(
-        meta.columns
-            .iter()
-            .zip(row)
-            .map(|(col, val)| RowBinding {
-                qualifier: qual_arc.clone(),
-                name: Arc::from(col.name.as_str()),
-                ty: col.ty.clone(),
-                value: val.clone(),
-            })
-            .collect(),
-    )
 }

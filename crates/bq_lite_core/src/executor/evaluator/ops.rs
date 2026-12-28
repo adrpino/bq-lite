@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crate::ast::{BinaryOp, IsTest, UnaryOp};
 use crate::error::{BqError, BqResult};
 use crate::types::coercion::{coerce_value, common_supertype};
-use crate::types::BqValue;
+use crate::types::{BqType, BqValue};
 
 use super::bitwise::eval_bitwise;
 
@@ -248,6 +248,42 @@ fn eval_concat(left: BqValue, right: BqValue) -> BqResult<BqValue> {
     }
 }
 
+#[expect(
+    clippy::unnecessary_box_returns,
+    reason = "BqResult uses Box<BqError> directly"
+)]
+pub(in crate::executor) fn no_operator_signature(
+    op: BinaryOp,
+    left: &BqValue,
+    right: &BqValue,
+) -> Box<BqError> {
+    let name = |val: &BqValue| {
+        val.infer_type()
+            .map_or_else(|_| "INT64".to_owned(), |ty| ty.to_string())
+    };
+    BqError::query(format!(
+        "No matching signature for operator {}\n  Argument types: {}, {}",
+        operator_text(op),
+        name(left),
+        name(right)
+    ))
+}
+
+/// `INTERVAL` can only be multiplied or divided by `INT64`, also when the value is NULL.
+pub(super) fn check_interval_factor(op: BinaryOp, factor: &BqType) -> BqResult<()> {
+    let is_fraction = matches!(
+        factor,
+        BqType::Float64 | BqType::Numeric | BqType::BigNumeric
+    );
+    if is_fraction && matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+        return Err(BqError::query(format!(
+            "No matching signature for operator {}\n  Argument types: INTERVAL, {factor}",
+            operator_text(op)
+        )));
+    }
+    Ok(())
+}
+
 fn eval_arith(op: BinaryOp, left: BqValue, right: BqValue) -> BqResult<BqValue> {
     if op == BinaryOp::Div {
         return eval_div(left, right);
@@ -309,12 +345,7 @@ fn eval_numeric_arith(op: BinaryOp, l: BqValue, r: BqValue) -> BqResult<BqValue>
             BinaryOp::Mul => a.checked_mul(&b).map(|v| BqValue::BigNumeric(Box::new(v))),
             _ => a.checked_div(&b).map(|v| BqValue::BigNumeric(Box::new(v))),
         },
-        (l, r) => Err(BqError::query(format!(
-            "No matching signature for operator {}\n  Argument types: {}, {}",
-            operator_text(op),
-            l.infer_type()?,
-            r.infer_type()?
-        ))),
+        (l, r) => Err(no_operator_signature(op, &l, &r)),
     }
 }
 
@@ -322,33 +353,20 @@ fn eval_numeric_arith(op: BinaryOp, l: BqValue, r: BqValue) -> BqResult<BqValue>
     clippy::cast_precision_loss,
     reason = "GoogleSQL `/` on INT64 operands returns FLOAT64"
 )]
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Only INT64 and FLOAT64 are valid INTERVAL divisors"
-)]
 fn eval_div(left: BqValue, right: BqValue) -> BqResult<BqValue> {
-    if let BqValue::Interval(iv) = left {
-        return match right {
-            BqValue::Int64(k) => {
-                crate::executor::scalar::interval_div_i64(iv, k).map(BqValue::Interval)
-            }
-            BqValue::Float64(k) => {
-                crate::executor::scalar::interval_div_f64(iv, k).map(BqValue::Interval)
-            }
-            other => Err(BqError::query(format!(
-                "Cannot divide INTERVAL by {}",
-                other.infer_type()?
-            ))),
-        };
+    if let (BqValue::Interval(iv), BqValue::Int64(k)) = (&left, &right) {
+        return crate::executor::scalar::interval_div_i64(*iv, *k).map(BqValue::Interval);
+    }
+    if matches!(left, BqValue::Interval(_)) || matches!(right, BqValue::Interval(_)) {
+        return Err(no_operator_signature(BinaryOp::Div, &left, &right));
     }
     let lt = left.infer_type()?;
     let rt = right.infer_type()?;
-    let target =
-        if matches!(lt, crate::types::BqType::Int64) && matches!(rt, crate::types::BqType::Int64) {
-            crate::types::BqType::Float64
-        } else {
-            common_supertype(&[lt, rt])?
-        };
+    let target = if matches!(lt, BqType::Int64) && matches!(rt, BqType::Int64) {
+        BqType::Float64
+    } else {
+        common_supertype(&[lt, rt])?
+    };
     let l = coerce_value(left, &target)?;
     let r = coerce_value(right, &target)?;
     if is_zero(&r) {

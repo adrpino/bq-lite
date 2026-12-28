@@ -3,7 +3,8 @@
 use crate::ast::{Expr, FunctionCall};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{ExecContext, RowRef};
-use crate::types::BqValue;
+use crate::executor::query::infer_expr_type_public;
+use crate::types::{BqType, BqValue};
 
 /// Parameters that can be passed by name: position and default value.
 fn named_params(upper: &str) -> &'static [(&'static str, usize)] {
@@ -117,11 +118,7 @@ pub(in crate::executor) fn eval_static_call(
 ) -> BqResult<Option<BqValue>> {
     match (upper, call.args.as_slice()) {
         ("TYPEOF", [arg]) => {
-            let ty = crate::executor::query::infer_expr_type_public(
-                &arg.expr,
-                row.as_eval_row().as_ref(),
-                ctx,
-            );
+            let ty = infer_expr_type_public(&arg.expr, row.as_eval_row().as_ref(), ctx);
             Ok(Some(BqValue::String(crate::executor::scalar::type_name(
                 &ty,
             ))))
@@ -183,4 +180,24 @@ fn validate_date_add_sub_interval_unit(
         }
     }
     Ok(())
+}
+
+/// Types of the arguments of `FORMAT`. A literal NULL counts as `INT64`.
+pub(super) fn format_arg_types(
+    call: &FunctionCall,
+    row: RowRef<'_>,
+    ctx: &ExecContext<'_>,
+) -> Vec<BqType> {
+    let row = row.as_eval_row();
+    call.args
+        .iter()
+        .map(|arg| {
+            let ty = infer_expr_type_public(&arg.expr, row.as_ref(), ctx);
+            if ty == BqType::UntypedNull {
+                BqType::Int64
+            } else {
+                ty
+            }
+        })
+        .collect()
 }

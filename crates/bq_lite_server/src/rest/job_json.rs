@@ -11,7 +11,7 @@ pub(super) fn job_json(rec: &JobRecord) -> JsonValue {
         if let Some(obj) = status.as_object_mut() {
             obj.insert(
                 "errorResult".to_owned(),
-                json!({ "reason": err.api_reason(), "message": err.message }),
+                json!({ "reason": err.api_reason(), "message": err.located_message() }),
             );
         }
     }

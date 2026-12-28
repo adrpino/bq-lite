@@ -1,8 +1,9 @@
 use crate::ast::{Expr, FunctionCall, StructFieldExpr};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowRef};
+use crate::executor::query::infer_expr_type_public;
 use crate::executor::scalar::{
-    eval_json_value_borrowed, eval_scalar_builtin, is_scalar_registered,
+    eval_format_typed, eval_json_value_borrowed, eval_scalar_builtin, is_scalar_registered,
 };
 use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::{BqStructFieldValue, BqType, BqValue};
@@ -107,7 +108,10 @@ pub(super) fn eval_function_expr(
         return apply_safe_prefix(res, call.safe_prefix);
     }
     let args = super::eval_call_args(upper, call, row, ctx)?;
-    let res = if is_scalar_registered(upper) {
+    let res = if upper == "FORMAT" && args.iter().any(BqValue::is_null) {
+        let types = super::call_args::format_arg_types(call, row, ctx);
+        eval_format_typed(args, &types)
+    } else if is_scalar_registered(upper) {
         eval_scalar_builtin(upper, args, ctx).and_then(|opt| {
             opt.ok_or_else(|| {
                 BqError::unimplemented(format!("Function '{fn_name}' is not implemented"))
@@ -276,8 +280,8 @@ fn eval_range_call_typed(
     let end = eval_expr_ref(&e_arg.expr, row, ctx)?;
     if start.is_null() && end.is_null() {
         let owned = row.as_eval_row();
-        let t1 = crate::executor::query::infer_expr_type_public(&s_arg.expr, owned.as_ref(), ctx);
-        let t2 = crate::executor::query::infer_expr_type_public(&e_arg.expr, owned.as_ref(), ctx);
+        let t1 = infer_expr_type_public(&s_arg.expr, owned.as_ref(), ctx);
+        let t2 = infer_expr_type_public(&e_arg.expr, owned.as_ref(), ctx);
         let inferred = if matches!(t1, BqType::UntypedNull) {
             t2
         } else {
@@ -351,6 +355,9 @@ fn eval_nullif_typed(
     let a = eval_expr_ref(&a_arg.expr, row, ctx)?;
     let b = eval_expr_ref(&b_arg.expr, row, ctx)?;
     super::reject_arrays("NULLIF", &a)?;
+    if matches!(a, BqValue::Interval(_)) {
+        return Err(BqError::query("Unsupported type in function NULL_IF"));
+    }
     let val = if a.is_null() || b.is_null() {
         a
     } else if super::values_equal(&a, &b)? {
@@ -393,7 +400,7 @@ pub(in crate::executor) fn lookup_udf_return_type(
                 .or_else(|| {
                     call.args
                         .get(idx)
-                        .map(|a| crate::executor::query::infer_expr_type_public(&a.expr, row, ctx))
+                        .map(|a| infer_expr_type_public(&a.expr, row, ctx))
                 });
             crate::executor::context::RowBinding {
                 qualifier: None,
@@ -403,7 +410,7 @@ pub(in crate::executor) fn lookup_udf_return_type(
             }
         })
         .collect();
-    let ty = crate::executor::query::infer_expr_type_public(body, &EvalRow::new(bindings), ctx);
+    let ty = infer_expr_type_public(body, &EvalRow::new(bindings), ctx);
     // An untyped NULL is an INT64.
     Some(if matches!(ty, BqType::UntypedNull) {
         BqType::Int64

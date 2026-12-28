@@ -8,6 +8,7 @@ use super::cursor::Parser;
 use super::expr::parse_expr;
 use super::query::parse_query;
 use super::query_from::parse_optional_system_time;
+use super::site::SiteKind;
 use super::token::TokenKind;
 use super::types::parse_data_type;
 
@@ -52,6 +53,7 @@ pub(super) fn parse_create_table_kind(
     };
     let options = p.parse_options_clause()?;
     let as_query = if p.eat_kw("AS") {
+        p.record_next(SiteKind::CreateQuery);
         Some(Box::new(parse_query(p)?))
     } else {
         None

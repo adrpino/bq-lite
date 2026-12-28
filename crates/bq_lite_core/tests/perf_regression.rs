@@ -332,7 +332,7 @@ fn non_quadratic_pk_dml_guard() {
 }
 
 #[test]
-fn pk_dml_modes_and_returning_correctness() {
+fn pk_dml_modes_correctness() {
     let mut eng = Engine::new();
     let _ = eng
         .catalog_mut()
@@ -340,14 +340,11 @@ fn pk_dml_modes_and_returning_correctness() {
     eng.exec("CREATE TABLE perf.t_pk_modes (k1 INT64, k2 STRING, v INT64, PRIMARY KEY (k1, k2))")
         .unwrap();
 
-    // INSERT + THEN RETURN WITH ACTION on PK table
+    // INSERT on PK table
     let r1 = eng
-        .exec(
-            "INSERT INTO perf.t_pk_modes VALUES (1, 'a', 10), (2, 'b', 20) \
-             THEN RETURN WITH ACTION AS act k1, v",
-        )
+        .exec("INSERT INTO perf.t_pk_modes VALUES (1, 'a', 10), (2, 'b', 20)")
         .unwrap();
-    assert_eq!(r1.rows.len(), 2);
+    assert_eq!(r1.rows_affected, 2);
 
     // Duplicate PK rejected on default INSERT (both against existing and within same batch)
     assert!(eng
@@ -365,15 +362,15 @@ fn pk_dml_modes_and_returning_correctness() {
         .unwrap();
     assert_eq!(q_ign.rows[0][0], BqValue::Int64(10));
 
-    // INSERT REPLACE overwrites existing and returns action
+    // INSERT REPLACE overwrites existing
     let r_rep = eng
-        .exec(
-            "INSERT REPLACE INTO perf.t_pk_modes VALUES (2, 'b', 200) \
-             THEN RETURN WITH ACTION AS act k1, v",
-        )
+        .exec("INSERT REPLACE INTO perf.t_pk_modes VALUES (2, 'b', 200)")
         .unwrap();
-    assert_eq!(r_rep.rows.len(), 1);
-    assert_eq!(r_rep.rows[0][1], BqValue::Int64(200));
+    assert_eq!(r_rep.rows_affected, 1);
+    let q_rep = eng
+        .query("SELECT v FROM perf.t_pk_modes WHERE k1 = 2")
+        .unwrap();
+    assert_eq!(q_rep.rows, vec![vec![BqValue::Int64(200)]]);
 
     // INSERT UPDATE updates only targeted columns
     eng.exec("INSERT UPDATE INTO perf.t_pk_modes (k1, k2, v) VALUES (3, 'c', 300)")
@@ -388,16 +385,13 @@ fn pk_dml_modes_and_returning_correctness() {
         .exec("UPDATE perf.t_pk_modes SET k1 = 1, k2 = 'a' WHERE k1 = 2")
         .is_err());
 
-    // Non-PK table INSERT with and without THEN RETURN
+    // Non-PK table INSERT
     eng.exec("CREATE TABLE perf.t_nopk (id INT64, s STRING)")
         .unwrap();
     eng.exec("INSERT INTO perf.t_nopk VALUES (1, 'x'), (2, 'y')")
         .unwrap();
-    let r_nopk = eng
-        .exec("INSERT INTO perf.t_nopk VALUES (3, 'z') THEN RETURN id, s")
-        .unwrap();
-    assert_eq!(r_nopk.rows.len(), 1);
-    assert_eq!(r_nopk.rows[0][0], BqValue::Int64(3));
+    let r_nopk = eng.exec("INSERT INTO perf.t_nopk VALUES (3, 'z')").unwrap();
+    assert_eq!(r_nopk.rows_affected, 1);
 }
 
 #[test]

@@ -30,6 +30,7 @@ num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = "0.1"
 num-traits = "0.2"
 parking_lot = "0.12"
+psl = "2"
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
 redb = { version = "2.6", optional = true }
 regex = "1"

@@ -188,6 +188,10 @@ pub(super) fn exec_begin_end(
     let Some(raised) = state.raised.take() else {
         return Err(err);
     };
+    if raised.is_uncatchable() {
+        state.raised = Some(raised);
+        return Err(err);
+    }
     raised.publish(&mut state.sys_vars);
     state.handling.push(raised);
     let result = exec_block(handler, catalog, storage, state);

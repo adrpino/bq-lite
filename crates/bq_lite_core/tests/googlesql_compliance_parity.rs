@@ -8,7 +8,7 @@ fn interval_and_civil_time_parity() {
             "SELECT
                 CAST(CAST('P1Y2M3DT4H5M6.789S' AS INTERVAL) AS STRING),
                 CAST(INTERVAL '-20 30' MONTH TO DAY AS STRING),
-                CAST(INTERVAL 1 MONTH * 3.5 AS STRING),
+                CAST(INTERVAL 1 MONTH * 3 AS STRING),
                 CAST(INTERVAL 2 HOUR / 4 AS STRING),
                 INTERVAL 1 MONTH = INTERVAL 30 DAY,
                 EXTRACT(YEAR FROM JUSTIFY_INTERVAL(INTERVAL '1-2 -12 -40:5:6.789' YEAR TO SECOND)),
@@ -27,7 +27,7 @@ fn interval_and_civil_time_parity() {
         BqValue::String("1-2 3 4:5:6.789".to_owned())
     );
     assert_eq!(res.rows[0][1], BqValue::String("-1-8 30 0:0:0".to_owned()));
-    assert_eq!(res.rows[0][2], BqValue::String("0-3 15 0:0:0".to_owned()));
+    assert_eq!(res.rows[0][2], BqValue::String("0-3 0 0:0:0".to_owned()));
     assert_eq!(res.rows[0][3], BqValue::String("0-0 0 0:30:0".to_owned()));
     assert_eq!(res.rows[0][4], BqValue::Bool(true));
     assert_eq!(res.rows[0][5], BqValue::Int64(1));
@@ -54,6 +54,8 @@ fn interval_and_civil_time_parity() {
         .query("SELECT NEXT_DAY(DATE '2025-10-09', 'Moonday')")
         .is_err());
     assert!(e.query("SELECT CAST('P-' AS INTERVAL)").is_err());
+    assert!(e.query("SELECT INTERVAL 1 MONTH * 3.5").is_err());
+    assert!(e.query("SELECT INTERVAL 1 MONTH / 0.5").is_err());
 }
 
 #[test]
@@ -66,7 +68,7 @@ fn cast_format_json_and_range_parity() {
                 CAST('MFRGG===' AS BYTES FORMAT 'base32'),
                 CAST('-0x100' AS INT64),
                 CAST(NULL AS STRING),
-                CAST([1, NULL] AS JSON),
+                TO_JSON([1, NULL]),
                 JSON_QUERY(JSON '{\"a\":[{\"b\":1},[{\"b\":2}]]}', 'lax recursive $.a.b'),
                 JSON_ARRAY_INSERT(JSON '{\"a\":[10,null]}', '$.a[1]', 'foo'),
                 JSON_ARRAY_APPEND(JSON '{\"a\":[10]}', '$.a', 20),
@@ -92,6 +94,7 @@ fn cast_format_json_and_range_parity() {
     assert!(res.rows[0][12].is_null());
 
     assert!(e.query("SELECT CAST(123456 AS STRING(10))").is_err());
+    assert!(e.query("SELECT CAST([1, NULL] AS JSON)").is_err());
     assert!(e
         .query("SELECT RANGE(DATE '2025-01-01', DATE '2025-01-01')")
         .is_err());
@@ -323,7 +326,7 @@ fn grouping_sets_recursive_depth_pivot_constants_and_pk_dml_parity() {
 fn primary_key_dml_modes_and_safe_analytic_parity() {
     let mut e = Engine::new();
 
-    // PRIMARY KEY + INSERT OR IGNORE / REPLACE / UPDATE + THEN RETURN WITH ACTION + UPDATE PK error
+    // PRIMARY KEY + INSERT OR IGNORE / REPLACE / UPDATE + UPDATE PK error
     e.exec("CREATE SCHEMA pkds").unwrap();
     e.exec("CREATE TABLE pkds.kv (id INT64, v INT64, extra INT64, PRIMARY KEY (id))")
         .unwrap();
@@ -332,35 +335,24 @@ fn primary_key_dml_modes_and_safe_analytic_parity() {
     assert!(e.exec("INSERT INTO pkds.kv VALUES (1, 99, 999)").is_err());
 
     let ign = e
-        .exec("INSERT OR IGNORE INTO pkds.kv VALUES (1, 99, 999), (3, 30, 300) THEN RETURN WITH ACTION *")
+        .exec("INSERT OR IGNORE INTO pkds.kv VALUES (1, 99, 999), (3, 30, 300)")
         .unwrap();
     assert_eq!(ign.rows_affected, 1);
-    assert_eq!(ign.rows[0][3], BqValue::String("INSERT".to_owned()));
 
-    let upd = e
-        .exec("INSERT OR UPDATE INTO pkds.kv (id, v) VALUES (1, 55) THEN RETURN WITH ACTION *")
+    e.exec("INSERT OR UPDATE INTO pkds.kv (id, v) VALUES (1, 55)")
         .unwrap();
+    let upd = e.query("SELECT * FROM pkds.kv WHERE id = 1").unwrap();
     assert_eq!(
         upd.rows[0],
-        vec![
-            BqValue::Int64(1),
-            BqValue::Int64(55),
-            BqValue::Int64(100),
-            BqValue::String("UPDATE".to_owned()),
-        ]
+        vec![BqValue::Int64(1), BqValue::Int64(55), BqValue::Int64(100),]
     );
 
-    let rep = e
-        .exec("INSERT OR REPLACE INTO pkds.kv (id, v) VALUES (2, 77) THEN RETURN WITH ACTION *")
+    e.exec("INSERT OR REPLACE INTO pkds.kv (id, v) VALUES (2, 77)")
         .unwrap();
+    let rep = e.query("SELECT * FROM pkds.kv WHERE id = 2").unwrap();
     assert_eq!(
         rep.rows[0],
-        vec![
-            BqValue::Int64(2),
-            BqValue::Int64(77),
-            BqValue::Null,
-            BqValue::String("REPLACE".to_owned()),
-        ]
+        vec![BqValue::Int64(2), BqValue::Int64(77), BqValue::Null,]
     );
 
     // UPDATE causing duplicate PK must fail

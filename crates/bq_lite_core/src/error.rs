@@ -1,11 +1,13 @@
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Convenience result alias with boxed [`BqError`] to keep stack frames compact.
 pub type BqResult<T> = Result<T, Box<BqError>>;
 
 /// Byte offset and 1-based line/column span in a `GoogleSQL` query string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SourceSpan {
     pub offset: usize,
     pub line: usize,
@@ -125,6 +127,14 @@ impl BqErrorKind {
     }
 }
 
+/// The expression that raised an error, to find its position once the query has failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorSite {
+    pub(crate) key: u64,
+    /// The operator or operand to point to instead of the start.
+    pub(crate) part: Option<usize>,
+}
+
 /// Structured error returned by `bq_lite_core`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{}", self.format_display())]
@@ -132,6 +142,7 @@ pub struct BqError {
     pub kind: BqErrorKind,
     pub message: String,
     pub span: Option<SourceSpan>,
+    pub(crate) site: Option<ErrorSite>,
 }
 
 impl BqError {
@@ -141,6 +152,7 @@ impl BqError {
             kind,
             message: message.into(),
             span: None,
+            site: None,
         })
     }
 
@@ -150,6 +162,7 @@ impl BqError {
             kind: BqErrorKind::Syntax,
             message: message.into(),
             span: Some(span),
+            site: None,
         })
     }
 
@@ -202,6 +215,15 @@ impl BqError {
     pub const fn with_span(mut self: Box<Self>, span: SourceSpan) -> Box<Self> {
         self.span = Some(span);
         self
+    }
+
+    /// The message as `BigQuery` shows it, with the position in the query when there is one.
+    #[must_use]
+    pub fn located_message(&self) -> String {
+        self.span.map_or_else(
+            || self.message.clone(),
+            |span| format!("{} at {span}", self.message),
+        )
     }
 
     pub const fn http_status(&self) -> u16 {
