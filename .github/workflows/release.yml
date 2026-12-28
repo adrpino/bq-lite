@@ -228,6 +228,23 @@ jobs:
 
           gh release create "${{ needs.plan.outputs.tag }}" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
 
+  # Runs after the release is out, because GitHub often has no free macOS runner: if this job fails,
+  # only the macOS file is missing. Rerun it to add the file.
+  macos:
+    needs:
+      - plan
+      - host
+    if: ${{ always() && needs.host.result == 'success' }}
+    runs-on: "macos-15-intel"
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: ./.github/scripts/package-macos.sh
+      - run: gh release upload "${{ needs.plan.outputs.tag }}" target/distrib/*.tar.xz target/distrib/*.sha256 --clobber
+
   announce:
     needs:
       - plan
