@@ -25,6 +25,7 @@ mod range_geo_net;
 mod regex_fn;
 mod regex_rewrite;
 mod strftime;
+mod strftime_flags;
 mod string;
 mod string_bounds;
 mod string_fmt;

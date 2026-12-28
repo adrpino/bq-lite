@@ -85,7 +85,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `FORMAT_DATE` | `implemented` | Formats `DATE` |
 | `FORMAT_DATETIME` | `implemented` | Formats `DATETIME` |
 | `FORMAT_TIME` | `implemented` | Formats `TIME` |
-| `FORMAT_TIMESTAMP` | `implemented` | Formats `TIMESTAMP` |
+| `FORMAT_TIMESTAMP` | `implemented` | Formats `TIMESTAMP`, with the flags `-`, `_`, `0`, `^`, `#` and widths |
 | `FROM_BASE32` | `implemented` | Decodes base32 to `BYTES` |
 | `FROM_BASE64` | `implemented` | Base64 decode to `BYTES` |
 | `FROM_HEX` | `implemented` | Hex decode to `BYTES` |
@@ -226,7 +226,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `TANH` | `implemented` | Hyperbolic tangent |
 | `TIME` | `implemented` | `TIME` constructor |
 | `TIMESTAMP` | `implemented` | `TIMESTAMP` constructor |
-| `TIMESTAMP_ADD` | `implemented` | Adds `INTERVAL` to `TIMESTAMP` |
+| `TIMESTAMP_ADD` | `implemented` | Adds `INTERVAL` to `TIMESTAMP`; `DATE` and `DATETIME` arguments give a `DATETIME` |
 | `TIMESTAMP_BUCKET` | `implemented` | Buckets `TIMESTAMP` by `INTERVAL` width |
 | `TIMESTAMP_DIFF` | `implemented` | Difference between `TIMESTAMP`s |
 | `TIMESTAMP_MICROS` | `implemented` | Microseconds since epoch |
@@ -263,7 +263,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `ANY_VALUE` | `implemented` | Supports `HAVING MAX` / `HAVING MIN` |
 | `APPROX_COUNT_DISTINCT` | `implemented` | Approximate distinct count |
 | `APPROX_QUANTILES` | `implemented` | Approximate quantile array (`NULL` on empty input) |
-| `APPROX_TOP_COUNT` | `implemented` | Most frequent values with their count; the order of ties is not defined |
+| `APPROX_TOP_COUNT` | `implemented` | Most frequent values with their count; ties: highest value first without `GROUP BY`, first seen with it |
 | `APPROX_TOP_SUM` | `implemented` | Values with the largest sum of weights |
 | `ARRAY_AGG` | `implemented` | Supports `DISTINCT`, `IGNORE NULLS`, `ORDER BY`, `LIMIT` |
 | `ARRAY_CONCAT_AGG` | `implemented` | Concatenates arrays across group (`ORDER BY`, `LIMIT`) |

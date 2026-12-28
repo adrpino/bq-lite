@@ -3,6 +3,7 @@ mod call_args;
 mod calls;
 mod case_coerce;
 mod cast_fmt;
+mod cast_parse;
 mod cast_temporal;
 mod error_site;
 mod exists_decorr;
@@ -15,6 +16,7 @@ mod number_format;
 mod ops;
 mod scalar_decorr;
 mod scalar_decorr_index;
+mod static_check;
 mod subquery;
 mod subquery_cache;
 
@@ -36,6 +38,7 @@ pub(super) use ops::{
     values_distinct_eq, values_equal,
 };
 pub(in crate::executor) use ops::{no_operator_signature, reject_arrays};
+pub(in crate::executor) use static_check::{check_columns, check_select};
 pub(in crate::executor) use subquery::eval_like_quantified_values;
 use subquery::{
     eval_extract, eval_in_expr, eval_like_quantified_expr, eval_subscript, eval_with_expr,
@@ -77,8 +80,8 @@ pub(in crate::executor) use call_args::{
     arrange_args, eval_call_args, eval_static_call, normalization_mode,
 };
 pub(in crate::executor) use literal_types::{
-    adapt_literal_operands, adapt_literal_types, adapt_literal_values, cast_float_literal,
-    is_float_literal_expr,
+    adapt_literal_operands, adapt_literal_types, adapt_literal_values, cast_chosen_literal,
+    cast_float_literal, cast_float_text, is_float_literal_expr, long_float_text,
 };
 pub(in crate::executor) use literals::apply_type_params;
 
@@ -314,7 +317,12 @@ fn eval_interval_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let is_str_literal = matches!(value, Expr::Literal(crate::ast::Literal::String(_)))
+    let mut inner = value;
+    while let Expr::Grouped(grouped) = inner {
+        inner = grouped;
+    }
+    let is_str_literal = matches!(inner, Expr::Literal(crate::ast::Literal::String(_)))
+        || crate::parser::interval_arg::cast_text(inner).is_some()
         || matches!(value, Expr::Ident(id) if ctx.catalog.get_constant(&id.value).is_some());
     let val = eval_node(value, row, ctx)?;
     if val.is_null() {
@@ -323,7 +331,7 @@ fn eval_interval_expr(
     if let BqValue::String(s) = val {
         if !is_str_literal {
             return Err(BqError::query(
-                "Invalid interval literal. Expected INTERVAL keyword to be followed by string literal or integer expression",
+                "Invalid interval literal. Expected INTERVAL keyword to be followed by an INT64 expression or STRING literal",
             ));
         }
         let iv = crate::executor::scalar::parse_compound_interval(&s, unit, end_unit)?;
@@ -608,6 +616,9 @@ fn eval_cast_expr(
     let fmt_val = format.map(|f| eval_node(f, row, ctx)).transpose()?;
     let tz_val = time_zone.map(|z| eval_node(z, row, ctx)).transpose()?;
     reject_cast_to_json(expr, &val, ty, row, ctx)?;
+    if matches!(val, BqValue::Json(_)) && !matches!(ty, crate::ast::DataTypeAst::Json) {
+        return Err(static_check::invalid_json_cast(ty)?);
+    }
     match cast_fmt::eval_cast_with_format(val, ty, fmt_val, tz_val) {
         Ok(v) => Ok(v),
         Err(err) if safe && err.is_safe_suppressible() => Ok(BqValue::Null),

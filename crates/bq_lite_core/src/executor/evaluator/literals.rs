@@ -14,6 +14,10 @@ pub(super) fn eval_literal(lit: &Literal) -> BqResult<BqValue> {
         Literal::Bool(b) => Ok(BqValue::Bool(*b)),
         Literal::Int(n) => Ok(BqValue::Int64(*n)),
         Literal::Float(f) => Ok(BqValue::Float64(*f)),
+        Literal::LongFloat(s) => s
+            .parse()
+            .map(BqValue::Float64)
+            .map_err(|_| BqError::query(format!("Invalid FLOAT64 literal: {s}"))),
         Literal::Numeric(s) => s.parse::<BqNumeric>().map(BqValue::Numeric),
         Literal::BigNumeric(s) => s
             .parse::<BqBigNumeric>()

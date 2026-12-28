@@ -197,13 +197,12 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
         .strip_prefix(['P', 'p'])
         .ok_or_else(|| invalid_lit(raw))?;
     if body.is_empty() {
-        return Err(invalid_lit(raw));
+        let what = "At least one datetime part must be defined in the interval";
+        return Err(invalid_part(raw, what));
     }
     let bytes = body.as_bytes();
     let mut i = 0_usize;
     let mut in_time = false;
-    let mut saw_part = false;
-    let mut last_rank = 0_u8;
     let mut months: i128 = 0;
     let mut days: i128 = 0;
     let mut nanos: i128 = 0;
@@ -212,13 +211,10 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
         let b = bytes.get(i).copied().unwrap_or(0);
         if b == b'T' || b == b't' {
             if in_time {
-                return Err(invalid_lit(raw));
+                return Err(invalid_part(raw, "Unexpected duplicate time separator 'T'"));
             }
             in_time = true;
             i += 1;
-            if i == bytes.len() {
-                return Err(invalid_lit(raw));
-            }
             continue;
         }
         let part_start = i;
@@ -229,6 +225,15 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
         while bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
+        if i == digit_start {
+            let found = body.get(i..).and_then(|rest| rest.chars().next());
+            let what = match (found, digit_start > part_start) {
+                (None, _) => return Err(invalid_lit(raw)),
+                (Some(c), true) => format!("Expected number at '{c}'"),
+                (Some(c), false) => format!("Unexpected '{c}'"),
+            };
+            return Err(invalid_part(raw, &what));
+        }
         let mut has_dot = false;
         if bytes.get(i) == Some(&b'.') {
             has_dot = true;
@@ -237,27 +242,18 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
                 i += 1;
             }
         }
-        if i == digit_start || (has_dot && i == digit_start + 1) {
-            return Err(invalid_lit(raw));
-        }
         let num_str = body.get(part_start..i).unwrap_or("");
+        let portion = if in_time { "time" } else { "date" };
         let Some(&designator) = bytes.get(i) else {
-            return Err(invalid_lit(raw));
+            let what = format!("Unexpected end of input in the {portion} portion of interval");
+            return Err(invalid_part(raw, &what));
         };
         i += 1;
         let des = designator.to_ascii_uppercase();
-        let rank = iso_designator_rank(in_time, des, has_dot, raw)?;
-        if rank <= last_rank {
-            return Err(invalid_lit(raw));
-        }
-        last_rank = rank;
-        saw_part = true;
+        check_iso_designator(portion, des, has_dot, raw)?;
         let mut acc = (months, days, nanos);
         apply_iso_part(in_time, des, num_str, raw, &mut acc)?;
         (months, days, nanos) = acc;
-    }
-    if !saw_part {
-        return Err(invalid_lit(raw));
     }
     validate_interval(
         months.saturating_mul(outer_sign),
@@ -266,21 +262,21 @@ fn parse_iso8601_interval(trimmed: &str, raw: &str) -> BqResult<BqInterval> {
     )
 }
 
-fn iso_designator_rank(in_time: bool, des: u8, has_dot: bool, raw: &str) -> BqResult<u8> {
-    if has_dot && !(in_time && des == b'S') {
-        return Err(invalid_lit(raw));
+fn check_iso_designator(portion: &str, des: u8, has_dot: bool, raw: &str) -> BqResult<()> {
+    let is_time = portion == "time";
+    let allowed: &[u8] = if is_time { b"HMS" } else { b"YMWD" };
+    let letter = char::from(des);
+    if !allowed.contains(&des) {
+        let what = format!("Unexpected '{letter}' in the {portion} portion of interval");
+        return Err(invalid_part(raw, &what));
     }
-    let rank = match (in_time, des) {
-        (false, b'Y') => 1,
-        (false, b'M') => 2,
-        (false, b'W') => 3,
-        (false, b'D') => 4,
-        (true, b'H') => 5,
-        (true, b'M') => 6,
-        (true, b'S') => 7,
-        _ => return Err(invalid_lit(raw)),
-    };
-    Ok(rank)
+    if has_dot && des != b'S' {
+        let what = format!(
+            "Fractional values are only allowed for seconds part 'S', but were used for '{letter}'"
+        );
+        return Err(invalid_part(raw, &what));
+    }
+    Ok(())
 }
 
 fn apply_iso_part(
@@ -305,6 +301,14 @@ fn apply_iso_part(
         _ => return Err(invalid_lit(raw)),
     }
     Ok(())
+}
+
+#[expect(
+    clippy::unnecessary_box_returns,
+    reason = "BqResult uses Box<BqError> directly"
+)]
+fn invalid_part(raw: &str, what: &str) -> Box<BqError> {
+    BqError::semantic(format!("Invalid INTERVAL value '{raw}': {what}"))
 }
 
 fn has_inner_hyphen(s: &str) -> bool {
@@ -335,6 +339,7 @@ fn parse_signed_hms_nanos(s: &str, start: &str, end: &str, raw: &str) -> BqResul
         ("HOUR", "MINUTE", [h, m]) => parse_u128_digits(h, raw)?
             .saturating_mul(HOUR_NANOS)
             .saturating_add(parse_u128_digits(m, raw)?.saturating_mul(MINUTE_NANOS)),
+        (_, _, [_, .., sec]) if sec.starts_with('.') => return Err(invalid_lit(raw)),
         ("HOUR", "SECOND", [h, m, sec]) => parse_u128_digits(h, raw)?
             .saturating_mul(HOUR_NANOS)
             .saturating_add(parse_u128_digits(m, raw)?.saturating_mul(MINUTE_NANOS))

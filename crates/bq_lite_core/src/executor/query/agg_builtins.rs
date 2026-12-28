@@ -13,7 +13,7 @@ use super::agg_approx::{
     try_stream_sum, BivariateStatKind,
 };
 use super::agg_array::{build_array_agg_spec, ArrayAggAcc};
-use super::agg_top::{eval_approx_top, eval_extreme_by, eval_hll_agg};
+use super::agg_top::{eval_approx_top, eval_extreme_by, eval_hll_agg, TieOrder};
 use super::exec_util::{hash_single_value, RowSlice};
 use super::sort::sort_with_order_keys;
 
@@ -102,7 +102,9 @@ pub(super) fn eval_aggregate_call(
         "MIN" => eval_min_max(call, rows, ctx, true),
         "MAX" => eval_min_max(call, rows, ctx, false),
         "MAX_BY" | "MIN_BY" => eval_extreme_by(upper, call, rows, ctx),
-        "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => eval_approx_top(upper, call, rows, ctx),
+        "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => {
+            eval_approx_top(upper, call, rows, ctx, TieOrder::FirstSeen)
+        }
         "HLL_COUNT.INIT" | "HLL_COUNT.MERGE" | "HLL_COUNT.MERGE_PARTIAL" => {
             eval_hll_agg(upper, call, rows, ctx)
         }

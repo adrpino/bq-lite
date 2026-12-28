@@ -80,8 +80,8 @@ pub(super) fn coerce_dml_value(
         }
     }
     let is_decimal = matches!(target, BqType::Numeric | BqType::BigNumeric);
-    if is_decimal && expr.is_some_and(is_float_literal_expr) {
-        return cast_float_literal(val, target);
+    if let Some(literal) = expr.filter(|e| is_decimal && is_float_literal_expr(e)) {
+        return cast_float_literal(literal, val, target);
     }
     if let (BqValue::Struct(val_fields), BqType::Struct(target_fields)) = (&val, target) {
         if let Some(Expr::StructLiteral {

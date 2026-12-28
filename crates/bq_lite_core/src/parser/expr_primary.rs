@@ -87,6 +87,9 @@ pub(super) fn parse_primary(p: &mut Parser) -> BqResult<Expr> {
     }
 }
 
+/// `FLOAT64` keeps every decimal number with this many digits.
+const EXACT_FLOAT_DIGITS: usize = 15;
+
 fn parse_number_literal(s: &str, span: SourceSpan) -> BqResult<Expr> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         let val = i64::from_str_radix(hex, 16)
@@ -97,7 +100,14 @@ fn parse_number_literal(s: &str, span: SourceSpan) -> BqResult<Expr> {
         let val = s
             .parse::<f64>()
             .map_err(|_| BqError::syntax(format!("Invalid float literal '{s}'"), span))?;
-        return Ok(Expr::Literal(Literal::Float(val)));
+        let mantissa = s.split(['e', 'E']).next().unwrap_or(s);
+        let digits = mantissa.chars().filter(char::is_ascii_digit);
+        let is_exact = digits.skip_while(|c| *c == '0').count() <= EXACT_FLOAT_DIGITS;
+        return Ok(Expr::Literal(if is_exact {
+            Literal::Float(val)
+        } else {
+            Literal::LongFloat(s.to_owned())
+        }));
     }
     let val = s
         .parse::<i64>()
@@ -355,7 +365,9 @@ fn parse_extract(p: &mut Parser) -> BqResult<Expr> {
 }
 
 fn parse_interval(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     p.advance();
+    let value_start = p.save_pos();
     let value = parse_expr(p)?;
     let unit = p.parse_ident()?;
     let end_unit = if p.eat_kw("TO") {
@@ -363,11 +375,13 @@ fn parse_interval(p: &mut Parser) -> BqResult<Expr> {
     } else {
         None
     };
-    Ok(Expr::Interval {
+    let interval = Expr::Interval {
         value: Box::new(value),
         unit,
         end_unit,
-    })
+    };
+    p.record(&interval, start, &[value_start]);
+    Ok(interval)
 }
 
 fn parse_exists(p: &mut Parser) -> BqResult<Expr> {

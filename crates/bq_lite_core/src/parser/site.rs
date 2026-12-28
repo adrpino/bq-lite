@@ -155,6 +155,10 @@ fn subject(message: &str) -> Option<(SiteKind, Option<usize>)> {
             SiteKind::WindowOrderItem,
         ),
         ("WHERE clause should return type BOOL", SiteKind::Where),
+        (
+            "The argument to ARRAY_AGG must not be an array type",
+            SiteKind::Call("ARRAY_AGG".to_owned()),
+        ),
         ("MIN is not defined for ", SiteKind::Call("MIN".to_owned())),
         ("MAX is not defined for ", SiteKind::Call("MAX".to_owned())),
         ("Value has type ", SiteKind::InsertedValue),

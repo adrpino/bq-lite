@@ -490,6 +490,22 @@ fn eval_grouped_binary(
     eval_binary(op, l, r)
 }
 
+fn reject_nested_aggregates(call: &crate::ast::FunctionCall) -> BqResult<()> {
+    let args = call.args.iter().map(|a| &a.expr);
+    let order = call.order_by.iter().map(|o| &o.expr);
+    let having = call.having.iter().map(|(_, e)| e.as_ref());
+    if args
+        .chain(order)
+        .chain(having)
+        .any(super::agg::expr_has_aggregate)
+    {
+        return Err(BqError::query(
+            "Aggregations of aggregations are not allowed",
+        ));
+    }
+    Ok(())
+}
+
 fn eval_grouped_fn(
     call: &crate::ast::FunctionCall,
     bucket: RowSlice<'_>,
@@ -508,22 +524,16 @@ fn eval_grouped_fn(
         {
             return Ok(val.clone());
         }
-        let nested_agg = call
-            .args
-            .iter()
-            .any(|a| super::agg::expr_has_aggregate(&a.expr))
-            || call
-                .order_by
-                .iter()
-                .any(|o| super::agg::expr_has_aggregate(&o.expr))
-            || call
-                .having
-                .as_ref()
-                .is_some_and(|(_, e)| super::agg::expr_has_aggregate(e));
-        if nested_agg {
-            return Err(BqError::query(
-                "Aggregations of aggregations are not allowed",
-            ));
+        reject_nested_aggregates(call)?;
+        let is_whole_table = keys.active.is_empty() && keys.rolled_up.is_empty();
+        if is_whole_table && name.eq_ignore_ascii_case("APPROX_TOP_COUNT") {
+            return super::agg_top::eval_approx_top(
+                "APPROX_TOP_COUNT",
+                call,
+                bucket,
+                ctx,
+                super::agg_top::TieOrder::HighestValue,
+            );
         }
         return eval_aggregate_call(call, bucket, ctx);
     }

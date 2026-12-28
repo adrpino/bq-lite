@@ -5,7 +5,7 @@ mod dml;
 mod expr;
 mod expr_postfix;
 mod expr_primary;
-mod interval_arg;
+pub(crate) mod interval_arg;
 mod lexer;
 mod lexer_strings;
 mod null_operand;

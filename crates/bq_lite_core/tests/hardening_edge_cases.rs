@@ -607,10 +607,10 @@ fn issue_32_timestamp_functions_accept_date_and_datetime_arguments() {
         .unwrap();
     assert_eq!(qr.rows[0][0], BqValue::Int64(1));
     assert_eq!(qr.rows[0][1], BqValue::Int64(1));
-    assert_eq!(qr.rows[0][2].to_string(), "2026-01-02 00:00:00+00");
-    assert_eq!(qr.rows[0][3].to_string(), "2026-01-01 00:00:00+00");
-    assert_eq!(qr.rows[0][4].to_string(), "2026-01-01 00:00:00+00");
-    assert_eq!(qr.rows[0][5].to_string(), "2026-01-15 00:00:00+00");
-    assert_eq!(qr.rows[0][6].to_string(), "2026-01-01 03:00:00+00");
+    assert_eq!(qr.rows[0][2].to_string(), "2026-01-02 00:00:00");
+    assert_eq!(qr.rows[0][3].to_string(), "2026-01-01 00:00:00");
+    assert_eq!(qr.rows[0][4].to_string(), "2026-01-01 00:00:00");
+    assert_eq!(qr.rows[0][5].to_string(), "2026-01-15 00:00:00");
+    assert_eq!(qr.rows[0][6].to_string(), "2026-01-01 03:00:00");
     assert_eq!(qr.rows[0][7], BqValue::Int64(2));
 }

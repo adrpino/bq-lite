@@ -57,7 +57,18 @@ pub(super) fn eval_extreme_by(
 /// Distinct values with their weights, in the order they first appear.
 struct Weighted {
     value: BqValue,
+    count: i64,
+    /// Only for `APPROX_TOP_SUM`.
     weights: Vec<BqValue>,
+}
+
+/// Order of values with the same count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TieOrder {
+    /// With `GROUP BY`, and for `APPROX_TOP_SUM`.
+    FirstSeen,
+    /// Highest value first and NULL last: `APPROX_TOP_COUNT` over the whole table.
+    HighestValue,
 }
 
 pub(super) fn eval_approx_top(
@@ -65,6 +76,7 @@ pub(super) fn eval_approx_top(
     call: &FunctionCall,
     rows: RowSlice<'_>,
     ctx: &ExecContext<'_>,
+    ties: TieOrder,
 ) -> BqResult<BqValue> {
     let by_sum = name == "APPROX_TOP_SUM";
     let value_expr = arg_expr(name, call, 0)?;
@@ -89,7 +101,7 @@ pub(super) fn eval_approx_top(
         let weight = if by_sum {
             eval_expr(arg_expr(name, call, 1)?, row, ctx)?
         } else {
-            BqValue::Int64(1)
+            BqValue::Null
         };
         let slots = index.entry(hash_single_value(&value)).or_default();
         let mut found = None;
@@ -105,32 +117,73 @@ pub(super) fn eval_approx_top(
             slots.push(groups.len());
             groups.push(Weighted {
                 value,
+                count: 0,
                 weights: Vec::new(),
             });
             groups.len() - 1
         });
-        if let Some(group) = groups.get_mut(slot).filter(|_| !weight.is_null()) {
-            group.weights.push(weight);
+        if let Some(group) = groups.get_mut(slot) {
+            group.count += 1;
+            if !weight.is_null() {
+                group.weights.push(weight);
+            }
         }
     }
-    top_groups(groups, usize::try_from(limit).unwrap_or(usize::MAX), by_sum)
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    top_groups(groups, limit, by_sum, ties)
 }
 
-fn top_groups(groups: Vec<Weighted>, limit: usize, by_sum: bool) -> BqResult<BqValue> {
-    let mut totals = groups
-        .into_iter()
-        .map(|g| Ok((g.value, sum_collected_values(g.weights)?)))
-        .collect::<BqResult<Vec<_>>>()?;
-    let mut failed = None;
-    totals.sort_by(|(_, a), (_, b)| match (a.is_null(), b.is_null()) {
+/// Highest value first and NULL last.
+fn compare_descending(a: &BqValue, b: &BqValue, failed: &mut Option<Box<BqError>>) -> Ordering {
+    if let (BqValue::Int64(a), BqValue::Int64(b)) = (a, b) {
+        return b.cmp(a);
+    }
+    if let (BqValue::String(a), BqValue::String(b)) = (a, b) {
+        return b.cmp(a);
+    }
+    match (a.is_null(), b.is_null()) {
         (false, false) => compare_values(b, a)
             .unwrap_or_else(|e| {
-                failed = Some(e);
+                *failed = Some(e);
                 None
             })
             .unwrap_or(Ordering::Equal),
         (a_null, b_null) => a_null.cmp(&b_null),
-    });
+    }
+}
+
+fn top_groups(
+    groups: Vec<Weighted>,
+    limit: usize,
+    by_sum: bool,
+    ties: TieOrder,
+) -> BqResult<BqValue> {
+    let mut totals = groups
+        .into_iter()
+        .enumerate()
+        .map(|(seen, g)| {
+            let total = if by_sum {
+                sum_collected_values(g.weights)?
+            } else {
+                BqValue::Int64(g.count)
+            };
+            Ok((g.value, total, seen))
+        })
+        .collect::<BqResult<Vec<_>>>()?;
+    let mut failed = None;
+    let mut order = |a: &(BqValue, BqValue, usize), b: &(BqValue, BqValue, usize)| {
+        compare_descending(&a.1, &b.1, &mut failed)
+            .then_with(|| match ties {
+                TieOrder::FirstSeen => Ordering::Equal,
+                TieOrder::HighestValue => compare_descending(&a.0, &b.0, &mut failed),
+            })
+            .then(a.2.cmp(&b.2))
+    };
+    if limit < totals.len() {
+        totals.select_nth_unstable_by(limit, &mut order);
+        totals.truncate(limit);
+    }
+    totals.sort_unstable_by(&mut order);
     if let Some(e) = failed {
         return Err(e);
     }
@@ -142,8 +195,7 @@ fn top_groups(groups: Vec<Weighted>, limit: usize, by_sum: bool) -> BqResult<BqV
     Ok(BqValue::Array(
         totals
             .into_iter()
-            .take(limit)
-            .map(|(value, total)| {
+            .map(|(value, total, _)| {
                 BqValue::Struct(vec![field("value", value), field(total_name, total)])
             })
             .collect(),

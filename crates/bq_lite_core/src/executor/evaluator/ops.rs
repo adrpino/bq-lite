@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crate::ast::{BinaryOp, IsTest, UnaryOp};
 use crate::error::{BqError, BqResult};
 use crate::types::coercion::{coerce_value, common_supertype};
-use crate::types::{BqType, BqValue};
+use crate::types::{BqStructFieldValue, BqType, BqValue};
 
 use super::bitwise::eval_bitwise;
 
@@ -140,7 +140,7 @@ pub(in crate::executor) const fn operator_text(op: BinaryOp) -> &'static str {
     clippy::wildcard_enum_match_arm,
     reason = "Only the comparison operators have a name"
 )]
-const fn comparison_name(op: BinaryOp) -> Option<&'static str> {
+pub(in crate::executor) const fn comparison_name(op: BinaryOp) -> Option<&'static str> {
     match op {
         BinaryOp::Eq => Some("Equality"),
         BinaryOp::Neq => Some("Inequality"),
@@ -420,9 +420,10 @@ fn int64_arith(op: BinaryOp, a: i64, b: i64) -> BqResult<BqValue> {
 
 fn eval_cmp(op: BinaryOp, left: &BqValue, right: &BqValue) -> BqResult<BqValue> {
     if matches!(left, BqValue::Json(_)) || matches!(right, BqValue::Json(_)) {
-        return Err(BqError::query(
-            "Equality is not defined for arguments of type JSON",
-        ));
+        return Err(BqError::query(format!(
+            "{} is not defined for arguments of type JSON",
+            comparison_name(op).unwrap_or("Equality")
+        )));
     }
     if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
         return Ok(sql_values_equal(left, right)?.map_or(BqValue::Null, |eq| {
@@ -478,6 +479,34 @@ pub(in crate::executor) fn values_distinct_eq(a: &BqValue, b: &BqValue) -> BqRes
     }
 }
 
+enum FieldsEqual {
+    Known(Option<bool>),
+    /// Some pair has two types. The slow path converts them, or reports that they do not match.
+    NeedCommonType,
+}
+
+/// Compares the fields of two structs without copying them.
+fn compare_fields(left: &[BqStructFieldValue], right: &[BqStructFieldValue]) -> FieldsEqual {
+    if left.len() != right.len() {
+        return FieldsEqual::NeedCommonType;
+    }
+    let (mut saw_null, mut all_equal) = (false, true);
+    for (a, b) in left.iter().zip(right) {
+        if a.value.is_null() || b.value.is_null() {
+            saw_null = true;
+        } else if let Some(equal) = super::literals::try_fast_sql_equal(&a.value, &b.value) {
+            all_equal &= equal;
+        } else {
+            return FieldsEqual::NeedCommonType;
+        }
+    }
+    FieldsEqual::Known(if all_equal && saw_null {
+        None
+    } else {
+        Some(all_equal)
+    })
+}
+
 /// 3-valued SQL equality (`None` means `NULL` / unknown when a nested `ARRAY`/`STRUCT` element is `NULL`).
 #[expect(
     clippy::float_cmp,
@@ -489,6 +518,11 @@ pub(in crate::executor) fn sql_values_equal(a: &BqValue, b: &BqValue) -> BqResul
     }
     if let Some(eq) = super::literals::try_fast_sql_equal(a, b) {
         return Ok(Some(eq));
+    }
+    if let (BqValue::Struct(sa), BqValue::Struct(sb)) = (a, b) {
+        if let FieldsEqual::Known(result) = compare_fields(sa, sb) {
+            return Ok(result);
+        }
     }
     let supertype = common_supertype(&[a.infer_type()?, b.infer_type()?])?;
     let ca = coerce_value(a.clone(), &supertype)?;

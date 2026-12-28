@@ -21,3 +21,4 @@ Every `BqErrorKind` variant in `crates/bq_lite_core/src/error.rs` must appear in
 - Errors found while analyzing a query end with ` at [line:column]`. Errors of single queries that depend on row values have no position.
 - Errors inside scripts always have a position in the script.
 - `BEGIN ... EXCEPTION WHEN ERROR` catches errors of statements that parse but are not valid, such as `DELETE` without `WHERE` or `NULL + 1`. Syntax errors are reported before the script runs. Transaction errors cannot be caught.
+- Comparisons of `ARRAY` or `JSON` values, casts from `JSON` and nested arrays fail also where the query does not evaluate them, such as `FALSE AND [1] = [1]` or a table without rows. Other type errors, such as `FALSE AND 1 = 'a'`, are only reported when the expression is evaluated.

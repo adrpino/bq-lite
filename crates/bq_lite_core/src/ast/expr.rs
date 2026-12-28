@@ -8,6 +8,8 @@ pub enum Literal {
     Bool(bool),
     Int(i64),
     Float(f64),
+    /// A decimal literal with more digits than `FLOAT64` keeps, as written.
+    LongFloat(String),
     Numeric(String),
     BigNumeric(String),
     String(String),

@@ -4,6 +4,7 @@ use crate::ast::{Expr, Literal};
 use crate::error::{BqError, BqErrorKind, ErrorSite};
 use crate::executor::context::{ExecContext, RowRef};
 use crate::executor::query::any_child_expr;
+use crate::parser::interval_arg::cast_text;
 use crate::parser::site::site_key;
 
 use super::eval_node;
@@ -28,11 +29,19 @@ const LOCATED: &[(&str, Option<usize>)] = &[
     ("Invalid format specifier character ", None),
     ("EXTRACT from ", None),
     ("Argument 1 to CASE must support equality", Some(0)),
+    ("Arrays of arrays are not supported", None),
+    ("GREATEST is not defined for arguments", None),
+    ("LEAST is not defined for arguments", None),
     ("NULLIF is not defined for arguments", None),
     ("A valid date part name is required ", Some(0)),
     ("TIMESTAMP_ADD does not support the ", None),
     ("TIMESTAMP_SUB does not support the ", None),
+    ("TIMESTAMP_TRUNC does not support the ", None),
     ("Column name ", None),
+    ("Cannot construct array with element type ", None),
+    ("Cannot use array subquery with column of type ", None),
+    ("Invalid interval literal. ", Some(0)),
+    ("Interval value must be coercible to INT64 type", Some(0)),
 ];
 
 /// Errors of literals, which `BigQuery` also reads before it runs the query. The same messages have
@@ -44,12 +53,10 @@ const LOCATED_LITERALS: &[&str] = &[
 ];
 
 fn is_text_literal(expr: &Expr) -> bool {
-    let value = if let Expr::Interval { value, .. } = expr {
-        value
-    } else {
-        expr
+    let Expr::Interval { value, .. } = expr else {
+        return matches!(expr, Expr::Literal(Literal::String(_) | Literal::Json(_)));
     };
-    matches!(value, Expr::Literal(Literal::String(_) | Literal::Json(_)))
+    matches!(value.as_ref(), Expr::Literal(Literal::String(_))) || cast_text(value).is_some()
 }
 
 /// Where the message points to in the failed expression, if it has a position.
@@ -71,6 +78,26 @@ fn error_site(expr: &Expr, error: &BqError) -> Option<ErrorSite> {
         .iter()
         .find(|(start, _)| error.message.starts_with(start))
         .map(|(_, part)| site(*part))
+}
+
+/// The error with the position of `expr`.
+#[expect(
+    clippy::unnecessary_box_returns,
+    reason = "BqResult uses Box<BqError> directly"
+)]
+pub(in crate::executor) fn error_at(expr: &Expr, mut error: Box<BqError>) -> Box<BqError> {
+    error.site = Some(ErrorSite {
+        key: site_key(expr),
+        part: None,
+    });
+    error
+}
+
+/// Adds the position of `expr` to an error that has none.
+pub(super) fn mark_error(expr: &Expr, error: &mut BqError) {
+    if error.site.is_none() && error.span.is_none() {
+        error.site = error_site(expr, error);
+    }
 }
 
 /// Finds the innermost part of `expr` that fails with `error`, by evaluating the parts again.

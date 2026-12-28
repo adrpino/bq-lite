@@ -72,9 +72,7 @@ impl BqType {
     /// Constructs an `ARRAY<T>` type, enforcing `BigQuery`'s rule forbidding nested `ARRAY<ARRAY<T>>`.
     pub fn array(elem: Self) -> BqResult<Self> {
         if matches!(elem, Self::Array(_)) {
-            return Err(BqError::query(
-                "Arrays of arrays are not supported in BigQuery; wrap inner ARRAY in a STRUCT",
-            ));
+            return Err(BqError::query("Arrays of arrays are not supported"));
         }
         Ok(Self::Array(Box::new(elem)))
     }

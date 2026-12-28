@@ -1,6 +1,6 @@
 //! Functions such as `DATE_ADD` take an interval of one date part and a whole number.
 
-use crate::ast::{Expr, FunctionArg, Literal, ObjectName};
+use crate::ast::{DataTypeAst, Expr, FunctionArg, Literal, ObjectName};
 use crate::types::coercion::cast_value;
 use crate::types::{BqType, BqValue};
 
@@ -24,6 +24,27 @@ fn whole_number(text: &str) -> Option<i64> {
         Ok(BqValue::Int64(number)) => Some(number),
         _ => None,
     }
+}
+
+/// The text of `CAST('5' AS STRING)`, which counts as a constant.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Used by the executor to place errors"
+)]
+pub(crate) fn cast_text(expr: &Expr) -> Option<&str> {
+    let Expr::Cast {
+        expr: inner,
+        ty: DataTypeAst::String { .. },
+        format: None,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if let Expr::Literal(Literal::String(text)) = inner.as_ref() {
+        return Some(text);
+    }
+    cast_text(inner)
 }
 
 /// `starts` holds the position of the first token of every argument.
@@ -64,6 +85,15 @@ pub(super) fn check_interval_arg(
         return;
     }
     let value_span = p.span_at(keyword + 1);
+    if let Some(text) = cast_text(value) {
+        if let Some(number) = whole_number(text) {
+            **value = Expr::Literal(Literal::Int(number));
+        } else {
+            let message = format!("Could not cast \"{text}\" to type INT64");
+            p.defer(message, value_span);
+        }
+        return;
+    }
     match value.as_mut() {
         Expr::Literal(Literal::String(text)) => {
             if let Some(number) = whole_number(text) {
@@ -75,7 +105,12 @@ pub(super) fn check_interval_arg(
                 );
             }
         }
-        Expr::Literal(Literal::Float(_) | Literal::Numeric(_) | Literal::BigNumeric(_)) => {
+        Expr::Literal(
+            Literal::Float(_)
+            | Literal::LongFloat(_)
+            | Literal::Numeric(_)
+            | Literal::BigNumeric(_),
+        ) => {
             p.defer("Interval value must be coercible to INT64 type", value_span);
         }
         _ => {}
