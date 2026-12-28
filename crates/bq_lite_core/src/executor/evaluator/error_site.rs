@@ -1,7 +1,7 @@
 //! Marks the expression that raised an error, for the errors that `BigQuery` reports with a position.
 
 use crate::ast::{Expr, Literal};
-use crate::error::{BqError, BqErrorKind, BqResult, ErrorSite};
+use crate::error::{BqError, BqErrorKind, ErrorSite};
 use crate::parser::site::site_key;
 
 /// Messages of errors that `BigQuery` finds before it runs the query. Errors that depend on the
