@@ -559,7 +559,7 @@ fn issue_31_date_add_sub_reject_time_parts_on_date() {
         ),
         (
             "SELECT DATE_ADD(DATE '2026-01-01', MAKE_INTERVAL(hour => 1)) AS x",
-            "DATE",
+            "Expected INTERVAL expression",
         ),
     ] {
         let err = eng.query(sql).unwrap_err();

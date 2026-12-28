@@ -58,7 +58,7 @@ jobs:
 
       - name: Full workspace test suite (nextest + doctests)
         run: |
-          cargo nextest run --workspace --all-features
+          cargo nextest run --workspace --all-features --no-fail-fast
           cargo test --workspace --all-features --doc
 
   compliance:
