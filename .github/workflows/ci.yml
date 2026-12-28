@@ -80,3 +80,25 @@ jobs:
 
       - name: GoogleSQL compliance, analyzer and parser tests
         run: ./scripts/test-googlesql-compliance.sh
+
+  benchmarks:
+    name: Quality Gate — Benchmarks vs Base
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: benchmarks
+
+      - name: Build this PR and the base branch
+        run: ./.github/scripts/build-benches.sh "$GITHUB_BASE_REF" "$RUNNER_TEMP/benches"
+
+      - name: Compare benchmark times
+        run: python3 .github/scripts/compare_benches.py "$RUNNER_TEMP/benches/base" "$RUNNER_TEMP/benches/head"
