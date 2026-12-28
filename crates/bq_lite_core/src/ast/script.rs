@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::error::{BqError, SourceSpan};
+
 use super::{DataTypeAst, Expr, Ident, ObjectName, Statement};
 
 /// 1-based source location and trimmed SQL text for a parsed script statement.
@@ -136,4 +138,28 @@ pub enum TransactionStmt {
     Begin,
     Commit,
     Rollback,
+}
+
+/// A statement whose syntax is right but that `BigQuery` rejects before it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvalidStmt {
+    pub message: String,
+    pub span: Option<SourceSpan>,
+}
+
+impl InvalidStmt {
+    #[must_use]
+    pub fn new(error: &BqError) -> Self {
+        Self {
+            message: error.message.clone(),
+            span: error.span,
+        }
+    }
+
+    #[must_use]
+    pub fn to_error(&self) -> Box<BqError> {
+        let mut error = BqError::query(self.message.clone());
+        error.span = self.span;
+        error
+    }
 }

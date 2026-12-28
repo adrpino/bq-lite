@@ -19,8 +19,8 @@ pub use ddl::{
     TableConstraint,
 };
 pub use dml::{
-    DeleteStmt, DmlReturning, InsertMode, InsertSource, InsertStmt, MergeAction, MergeClause,
-    MergeConditionKind, MergeStmt, TruncateStmt, UpdateAssignment, UpdatePathStep, UpdateStmt,
+    DeleteStmt, InsertMode, InsertSource, InsertStmt, MergeAction, MergeClause, MergeConditionKind,
+    MergeStmt, TruncateStmt, UpdateAssignment, UpdatePathStep, UpdateStmt,
 };
 pub use expr::{
     ArrayAccessKind, BinaryOp, Expr, FunctionArg, FunctionCall, HavingKind, InTarget, IsTest,
@@ -34,7 +34,7 @@ pub use query::{
 };
 pub use script::{
     AssertStmt, BeginEndBlock, CallStmt, CaseStmt, CaseStmtBranch, DeclareStmt,
-    ExecuteImmediateStmt, ForInStmt, IfBranch, IfStmt, RaiseStmt, RepeatStmt, SetStmt,
+    ExecuteImmediateStmt, ForInStmt, IfBranch, IfStmt, InvalidStmt, RaiseStmt, RepeatStmt, SetStmt,
     SpannedStatement, StatementSpan, TransactionStmt, WhileStmt,
 };
 
@@ -76,4 +76,6 @@ pub enum Statement {
     Break,
     Continue,
     Return,
+    /// Fails when it runs, see [`InvalidStmt`].
+    Invalid(InvalidStmt),
 }

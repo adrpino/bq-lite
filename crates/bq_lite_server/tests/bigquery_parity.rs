@@ -1,8 +1,8 @@
 //! Replays queries whose answers were recorded on real `BigQuery`.
 //!
 //! `bigquery_parity/cases.jsonl` has one case per line: the SQL and either the schema and rows or
-//! the error message, without its position. `our_wording` marks errors that `bq-lite` reports in
-//! its own words.
+//! the error message. `position` is the `line:column` of the error, empty when `BigQuery` gives
+//! none. `our_wording` marks errors that `bq-lite` reports in its own words.
 
 use bq_lite_server::{build_router, ServerState};
 use reqwest::Client;
@@ -71,15 +71,26 @@ fn without_position(message: &str) -> String {
     out
 }
 
+/// `line:column` at the end of the message, or nothing.
+fn position(message: &str) -> &str {
+    message
+        .rsplit_once(" at [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map_or("", |(found, _)| found)
+}
+
 fn difference(case: &Value, body: &Value) -> Option<String> {
     let error = body.pointer("/error/message").and_then(Value::as_str);
     if let Some(want) = case.get("error").and_then(Value::as_str) {
         let Some(got) = error else {
             return Some(format!("expected the error {want:?}, got rows"));
         };
-        let own_wording = case.get("our_wording").is_some();
-        return (!own_wording && without_position(got) != want)
-            .then(|| format!("expected the error {want:?}, got {got:?}"));
+        if case.get("our_wording").is_some() {
+            return None;
+        }
+        let place = text(case, "position");
+        return (without_position(got) != want || position(got) != place)
+            .then(|| format!("expected the error {want:?} at {place:?}, got {got:?}"));
     }
     if let Some(got) = error {
         return Some(format!("unexpected error {got:?}"));

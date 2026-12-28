@@ -21,6 +21,7 @@ mod cte_refs;
 mod exec_util;
 pub(in crate::executor) use agg_top::eval_hll_extract;
 pub(in crate::executor) use exec_util::hash_row_cols;
+pub(in crate::executor) use qualify_alias::any_child_expr;
 mod from;
 mod from_unnest;
 mod governance;
@@ -68,7 +69,6 @@ use crate::executor::evaluator::eval_expr;
 use crate::executor::result::{QueryColumn, QueryResult};
 use crate::types::{BqType, BqValue};
 
-pub(in crate::executor) use self::project::project_eval_rows as project_eval_rows_public;
 pub(in crate::executor) use self::schema::{
     infer_query_columns as infer_query_columns_public,
     infer_select_columns as infer_select_columns_public,
@@ -94,7 +94,8 @@ use agg::{execute_grouped_select_with_order, select_uses_grouping};
 use cte::eval_with_clause;
 use from::eval_from_clause_with_filter;
 use pipe::execute_query_with_pipes;
-use project::{has_untyped_null, project_eval_rows};
+use project::has_untyped_null;
+pub(in crate::executor) use project::project_eval_rows;
 use schema::infer_select_columns;
 use set_ops::{execute_set_op, literal_columns};
 use sort::{

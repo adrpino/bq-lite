@@ -15,7 +15,7 @@ use super::ops::to_opt_bool;
 use super::scalar_decorr_index::{
     build_scalar_index, probe_multi_keys, probe_single_key, ScalarKeyIndex,
 };
-use super::{eval_expr, eval_expr_ref};
+use super::{eval_expr, eval_node};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SubqueryKind {
@@ -241,7 +241,7 @@ pub(super) fn try_build_correlated_scalar(
 impl CorrelatedScalarPlan {
     pub(super) fn probe(&self, outer_row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
         for pred in &self.outer_filters {
-            let val = eval_expr_ref(pred, outer_row, ctx)?;
+            let val = eval_node(pred, outer_row, ctx)?;
             if !matches!(to_opt_bool(&val)?, Some(true)) {
                 return Ok(self.empty_result.clone());
             }
@@ -250,7 +250,7 @@ impl CorrelatedScalarPlan {
             return Ok(self.empty_result.clone());
         }
         if let [only_key] = self.outer_key_exprs.as_slice() {
-            let val = eval_expr_ref(only_key, outer_row, ctx)?;
+            let val = eval_node(only_key, outer_row, ctx)?;
             return probe_single_key(
                 &val,
                 &self.index,
@@ -262,7 +262,7 @@ impl CorrelatedScalarPlan {
         }
         let mut keys = Vec::with_capacity(self.outer_key_exprs.len());
         for expr in &self.outer_key_exprs {
-            let val = eval_expr_ref(expr, outer_row, ctx)?;
+            let val = eval_node(expr, outer_row, ctx)?;
             if val.is_null() {
                 return Ok(self.empty_result.clone());
             }

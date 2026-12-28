@@ -3,7 +3,7 @@ use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::types::BqValue;
 
-use super::eval_expr_ref;
+use super::eval_node;
 
 pub(super) fn eval_case_expr(
     operand: Option<&Expr>,
@@ -12,7 +12,7 @@ pub(super) fn eval_case_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let op_val = operand.map(|e| eval_expr_ref(e, row, ctx)).transpose()?;
+    let op_val = operand.map(|e| eval_node(e, row, ctx)).transpose()?;
     if let Some(op) = op_val
         .as_ref()
         .filter(|v| super::reject_arrays("CASE", v).is_err())
@@ -22,21 +22,26 @@ pub(super) fn eval_case_expr(
             op.infer_type()?
         )));
     }
+    if matches!(op_val, Some(BqValue::Interval(_))) {
+        return Err(BqError::query(
+            "Unsupported type in function CASE_WITH_VALUE",
+        ));
+    }
     let mut chosen: Option<BqValue> = None;
     for branch in whens {
-        let cond = eval_expr_ref(&branch.condition, row, ctx)?;
+        let cond = eval_node(&branch.condition, row, ctx)?;
         let matched = match &op_val {
             Some(ov) => !ov.is_null() && !cond.is_null() && super::values_equal(ov, &cond)?,
             None => matches!(cond, BqValue::Bool(true)),
         };
         if matched {
-            chosen = Some(eval_expr_ref(&branch.result, row, ctx)?);
+            chosen = Some(eval_node(&branch.result, row, ctx)?);
             break;
         }
     }
     let val = match chosen {
         Some(v) => v,
-        None => else_result.map_or(Ok(BqValue::Null), |e| eval_expr_ref(e, row, ctx))?,
+        None => else_result.map_or(Ok(BqValue::Null), |e| eval_node(e, row, ctx))?,
     };
     if val.is_null() || all_case_branches_match_value_type(&val, whens, else_result, row) {
         return Ok(val);

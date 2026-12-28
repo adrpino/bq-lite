@@ -7,6 +7,7 @@ use crate::ast::{
 };
 use crate::catalog::{Catalog, DatasetMeta, ForkMergeStatus, JobInfoProvider, TableMeta, TableRef};
 use crate::error::{BqError, BqResult};
+use crate::executor::evaluator::locate_error;
 use crate::parser::{parse_expr, parse_query, parse_script_with_spans, parse_statement};
 use crate::storage::{Row, StorageEngine};
 use crate::types::BqValue;
@@ -351,7 +352,9 @@ impl Engine {
         ctx.params = params.clone();
         ctx.positional_params = positional.to_vec();
         ctx.governance = self.governance.clone();
-        execute_query(&q, &ctx).and_then(finish_query_result)
+        execute_query(&q, &ctx)
+            .and_then(finish_query_result)
+            .map_err(|err| locate_error(sql, err))
     }
 
     /// Executes a single `GoogleSQL` statement.
@@ -407,7 +410,9 @@ impl Engine {
         if let Statement::Query(q) = stmt {
             let mut ctx = ExecContext::new(&self.catalog, &self.storage);
             ctx.governance = self.governance.clone();
-            return execute_query(&q, &ctx).and_then(finish_query_result);
+            return execute_query(&q, &ctx)
+                .and_then(finish_query_result)
+                .map_err(|err| locate_error(sql, err));
         }
         let bindings = ScriptBindings {
             allow_local_file_uris: self.governance.allow_local_file_uris,
@@ -502,7 +507,7 @@ impl Engine {
             observer,
         );
         self.clear_temp_objects();
-        res
+        res.map_err(|err| locate_error(sql, err))
     }
 }
 

@@ -9,6 +9,7 @@ use super::expr::parse_expr;
 use super::expr_postfix::{parse_order_by_expr, parse_window_spec};
 use super::pipe::{parse_pipe_op, try_parse_set_op_head};
 use super::query_from::parse_from_list;
+use super::site::SiteKind;
 use super::token::TokenKind;
 
 pub(super) fn parse_query(p: &mut Parser) -> BqResult<Query> {
@@ -23,7 +24,7 @@ fn parse_query_inner(p: &mut Parser) -> BqResult<Query> {
     };
     let body = parse_set_expr(p)?;
     if p.is_kw("ORDER") && matches!(&body, SetExpr::Select(select) if select.from.is_empty()) {
-        return Err(no_from_clause("have an ORDER BY clause", p.current_span()));
+        no_from_clause(p, "have an ORDER BY clause", p.current_span());
     }
     let order_by = if p.eat_kw("ORDER") {
         p.expect_kw("BY")?;
@@ -165,12 +166,8 @@ fn parse_set_factor(p: &mut Parser) -> BqResult<SetExpr> {
     ))
 }
 
-#[expect(
-    clippy::unnecessary_box_returns,
-    reason = "BqResult uses Box<BqError> directly"
-)]
-fn no_from_clause(what: &str, span: SourceSpan) -> Box<BqError> {
-    BqError::query(format!("Query without FROM clause cannot {what}")).with_span(span)
+fn no_from_clause(p: &mut Parser, what: &str, span: SourceSpan) {
+    p.defer(format!("Query without FROM clause cannot {what}"), span);
 }
 
 fn parse_select(p: &mut Parser) -> BqResult<Select> {
@@ -197,19 +194,20 @@ fn parse_select(p: &mut Parser) -> BqResult<Select> {
         None
     };
 
-    let projection = parse_select_list(p)?;
+    let projection = parse_select_list(p, distinct)?;
     let from = if p.eat_kw("FROM") {
         parse_from_list(p)?
     } else {
         Vec::new()
     };
     if from.is_empty() && distinct {
-        return Err(no_from_clause("use SELECT DISTINCT", start));
+        no_from_clause(p, "use SELECT DISTINCT", start);
     }
     if from.is_empty() && p.is_kw("WHERE") {
-        return Err(no_from_clause("have a WHERE clause", p.current_span()));
+        no_from_clause(p, "have a WHERE clause", p.current_span());
     }
     let where_clause = if p.eat_kw("WHERE") {
+        p.record_next(SiteKind::Where);
         Some(parse_expr(p)?)
     } else {
         None
@@ -243,12 +241,18 @@ fn parse_select(p: &mut Parser) -> BqResult<Select> {
     })
 }
 
-fn parse_select_list(p: &mut Parser) -> BqResult<Vec<SelectItem>> {
+fn parse_select_list(p: &mut Parser, distinct: bool) -> BqResult<Vec<SelectItem>> {
     let mut items = Vec::new();
+    if distinct {
+        p.record_next(SiteKind::DistinctItem);
+    }
     items.push(parse_select_item(p)?);
     while p.eat(&TokenKind::Comma) {
         if is_select_list_end(p) {
             break;
+        }
+        if distinct {
+            p.record_next(SiteKind::DistinctItem);
         }
         items.push(parse_select_item(p)?);
     }
@@ -429,6 +433,7 @@ pub(super) fn parse_group_by_item(p: &mut Parser) -> BqResult<GroupByItem> {
             return Ok(GroupByItem::Expr(Box::new(only)));
         }
     }
+    p.record_next(SiteKind::GroupItem);
     Ok(GroupByItem::Expr(Box::new(parse_expr(p)?)))
 }
 

@@ -342,9 +342,8 @@ fn eval_net_suffix(args: Vec<BqValue>) -> BqResult<BqValue> {
         return Err(BqError::query("NET.PUBLIC_SUFFIX expects STRING"));
     };
     let host = extract_host(&url);
-    Ok(host
-        .rsplit_once('.')
-        .map_or(BqValue::Null, |(_, sfx)| BqValue::String(sfx.to_owned())))
+    Ok(super::public_suffix::public_suffix(&host)
+        .map_or(BqValue::Null, |suffix| BqValue::String(suffix.to_owned())))
 }
 
 fn eval_net_reg_domain(args: Vec<BqValue>) -> BqResult<BqValue> {
@@ -358,10 +357,6 @@ fn eval_net_reg_domain(args: Vec<BqValue>) -> BqResult<BqValue> {
         return Err(BqError::query("NET.REG_DOMAIN expects STRING"));
     };
     let host = extract_host(&url);
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() < 2 {
-        return Ok(BqValue::Null);
-    }
-    let tail = parts.get(parts.len() - 2..).unwrap_or(&[]);
-    Ok(BqValue::String(tail.join(".")))
+    Ok(super::public_suffix::registered_domain(&host)
+        .map_or(BqValue::Null, |domain| BqValue::String(domain.to_owned())))
 }

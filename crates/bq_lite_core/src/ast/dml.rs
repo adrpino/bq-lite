@@ -1,13 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{ArrayAccessKind, Expr, Ident, ObjectName, Query, SelectItem, TableWithJoins};
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DmlReturning {
-    /// `None` = no `WITH ACTION`; `Some(None)` = `WITH ACTION` (column `"ACTION"`); `Some(Some(id))` = `WITH ACTION AS id`.
-    pub with_action: Option<Option<Ident>>,
-    pub items: Vec<SelectItem>,
-}
+use super::{ArrayAccessKind, Expr, Ident, ObjectName, Query, TableWithJoins};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InsertSource {
@@ -32,7 +25,6 @@ pub struct InsertStmt {
     pub columns: Vec<Ident>,
     pub source: InsertSource,
     pub assert_rows_modified: Option<Expr>,
-    pub returning: Option<DmlReturning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,7 +47,6 @@ pub struct UpdateStmt {
     pub from: Vec<TableWithJoins>,
     pub where_clause: Option<Expr>,
     pub assert_rows_modified: Option<Expr>,
-    pub returning: Option<DmlReturning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,7 +56,6 @@ pub struct DeleteStmt {
     pub using: Vec<TableWithJoins>,
     pub where_clause: Option<Expr>,
     pub assert_rows_modified: Option<Expr>,
-    pub returning: Option<DmlReturning>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

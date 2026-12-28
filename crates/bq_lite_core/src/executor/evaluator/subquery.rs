@@ -6,7 +6,7 @@ use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::types::BqValue;
 
 use super::subquery_cache::eval_in_subquery;
-use super::{eval_expr, eval_expr_ref, literals, ops};
+use super::{eval_expr, eval_node, literals, ops};
 
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -20,13 +20,13 @@ pub(super) fn eval_like_quantified_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let lhs = eval_expr_ref(expr, row, ctx)?;
+    let lhs = eval_node(expr, row, ctx)?;
     let patterns = match target {
         InTarget::List(exprs) => exprs
             .iter()
-            .map(|e| eval_expr_ref(e, row, ctx))
+            .map(|e| eval_node(e, row, ctx))
             .collect::<BqResult<Vec<_>>>()?,
-        InTarget::Unnest(arr_expr) => match eval_expr_ref(arr_expr, row, ctx)? {
+        InTarget::Unnest(arr_expr) => match eval_node(arr_expr, row, ctx)? {
             BqValue::Null => Vec::new(),
             BqValue::Array(items) => items,
             other => {
@@ -112,7 +112,7 @@ pub(super) fn eval_in_expr(
         Some(Ok(v)) => v,
         Some(Err(e)) => return Err(e),
         None => {
-            owned_lhs = eval_expr_ref(expr, row, ctx)?;
+            owned_lhs = eval_node(expr, row, ctx)?;
             &owned_lhs
         }
     };
@@ -124,6 +124,15 @@ pub(super) fn eval_in_expr(
             "First argument to IN UNNEST of type {} does not support equality comparison",
             lhs.infer_type()?
         )));
+    }
+    let has_interval = matches!(lhs, BqValue::Interval(_))
+        || matches!(target, InTarget::List(items) if items.iter().any(|item| matches!(item, Expr::Interval { .. })));
+    if has_interval {
+        return Err(BqError::query(if matches!(target, InTarget::Unnest(_)) {
+            "Unsupported type"
+        } else {
+            "Unsupported type in function IN"
+        }));
     }
     super::in_list_cache::eval_in_list_or_unnest_cached(lhs, negated, target, row, ctx)
 }
@@ -163,8 +172,8 @@ pub(super) fn eval_subscript(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let base = eval_expr_ref(expr, row, ctx)?;
-    let idx_val = eval_expr_ref(index, row, ctx)?;
+    let base = eval_node(expr, row, ctx)?;
+    let idx_val = eval_node(index, row, ctx)?;
     eval_subscript_values(base, kind, idx_val)
 }
 
@@ -258,9 +267,9 @@ pub(super) fn eval_extract(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let val = eval_expr_ref(expr, row, ctx)?;
+    let val = eval_node(expr, row, ctx)?;
     let tz_val = time_zone
-        .map(|tz_e| eval_expr_ref(tz_e, row, ctx))
+        .map(|tz_e| eval_node(tz_e, row, ctx))
         .transpose()?;
     eval_extract_value(part, val, tz_val.as_ref())
 }
@@ -304,6 +313,39 @@ pub(super) fn eval_extract_value(
     }
 }
 
+#[expect(
+    clippy::unnecessary_box_returns,
+    reason = "BqResult uses Box<BqError> directly"
+)]
+fn unsupported_part(part: &str, source: &str) -> Box<BqError> {
+    const PARTS: &[&str] = &[
+        "NANOSECOND",
+        "MICROSECOND",
+        "MILLISECOND",
+        "SECOND",
+        "MINUTE",
+        "HOUR",
+        "DAYOFWEEK",
+        "DAY",
+        "DAYOFYEAR",
+        "WEEK",
+        "ISOWEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+        "ISOYEAR",
+        "DATE",
+        "DATETIME",
+        "TIME",
+    ];
+    let upper = part.to_ascii_uppercase();
+    BqError::query(if PARTS.contains(&upper.as_str()) {
+        format!("EXTRACT from {source} does not support the {upper} date part")
+    } else {
+        format!("A valid date part name is required but found {part}")
+    })
+}
+
 fn extract_date_part(upper: &str, raw_part: &str, d: chrono::NaiveDate) -> BqResult<BqValue> {
     match upper {
         "YEAR" => Ok(BqValue::Int64(i64::from(d.year()))),
@@ -315,9 +357,8 @@ fn extract_date_part(upper: &str, raw_part: &str, d: chrono::NaiveDate) -> BqRes
             Ok(BqValue::Int64(i64::from((d.ordinal0() + 7 - dow_sun) / 7)))
         }
         _ if upper.starts_with("WEEK(") => {
-            let first = crate::executor::scalar::week_start(upper).ok_or_else(|| {
-                BqError::query(format!("Unsupported EXTRACT part '{raw_part}' for DATE"))
-            })?;
+            let first = crate::executor::scalar::week_start(upper)
+                .ok_or_else(|| unsupported_part(raw_part, "DATE"))?;
             let into_week = d.weekday().days_since(first);
             Ok(BqValue::Int64(i64::from(
                 (d.ordinal0() + 7 - into_week) / 7,
@@ -329,9 +370,7 @@ fn extract_date_part(upper: &str, raw_part: &str, d: chrono::NaiveDate) -> BqRes
             i64::from(d.weekday().num_days_from_sunday()) + 1,
         )),
         "DAYOFYEAR" => Ok(BqValue::Int64(i64::from(d.ordinal()))),
-        _ => Err(BqError::query(format!(
-            "Unsupported EXTRACT part '{raw_part}' for DATE"
-        ))),
+        _ => Err(unsupported_part(raw_part, "DATE")),
     }
 }
 
@@ -342,9 +381,8 @@ fn extract_time_part(upper: &str, raw_part: &str, t: chrono::NaiveTime) -> BqRes
         "SECOND" => Ok(BqValue::Int64(i64::from(t.second()))),
         "MILLISECOND" => Ok(BqValue::Int64(i64::from(t.nanosecond() / 1_000_000))),
         "MICROSECOND" => Ok(BqValue::Int64(i64::from(t.nanosecond() / 1_000))),
-        _ => Err(BqError::query(format!(
-            "Unsupported EXTRACT part '{raw_part}' for TIME"
-        ))),
+        "NANOSECOND" => Ok(BqValue::Int64(i64::from(t.nanosecond()))),
+        _ => Err(unsupported_part(raw_part, "TIME")),
     }
 }
 
@@ -361,17 +399,17 @@ fn extract_datetime_part(
         "YEAR" | "ISOYEAR" | "QUARTER" | "MONTH" | "WEEK" | "ISOWEEK" | "DAY" | "DAYOFWEEK"
         | "DAYOFYEAR" => extract_date_part(upper, raw_part, dt.date()),
         _ if upper.starts_with("WEEK(") => extract_date_part(upper, raw_part, dt.date()),
-        "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND" => {
+        "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND" | "NANOSECOND" => {
             extract_time_part(upper, raw_part, dt.time())
         }
-        _ => Err(BqError::query(format!(
-            "Unsupported EXTRACT part '{raw_part}' for {}",
+        _ => Err(unsupported_part(
+            raw_part,
             if is_timestamp {
                 "TIMESTAMP"
             } else {
                 "DATETIME"
-            }
-        ))),
+            },
+        )),
     }
 }
 

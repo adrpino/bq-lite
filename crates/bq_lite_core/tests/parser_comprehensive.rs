@@ -101,10 +101,10 @@ fn parses_expressions_joins_windows_ctes_and_pipe_syntax() {
 fn parses_dml_ddl_and_scripting_statements() {
     assert_all_parse(&[
         "INSERT INTO ds.tbl (a, b) VALUES (1, 'x'), (2, 'y')",
-        "INSERT ds.tbl SELECT a, b FROM ds.other THEN RETURN *",
+        "INSERT ds.tbl SELECT a, b FROM ds.other",
         "UPDATE ds.tbl t SET t.a = t.a + 1, t.meta.updated = TRUE FROM ds.src s WHERE t.id = s.id",
-        "UPDATE ds.tbl SET x = 1 WHERE TRUE THEN RETURN id, x",
-        "DELETE FROM ds.tbl WHERE id = 10 THEN RETURN *",
+        "UPDATE ds.tbl SET x = 1 WHERE TRUE",
+        "DELETE FROM ds.tbl WHERE id = 10",
         "DELETE ds.tbl t WHERE t.expired",
         "TRUNCATE TABLE ds.tbl",
         "MERGE INTO ds.target t USING (SELECT 1 AS id, 'a' AS val) s ON t.id = s.id WHEN MATCHED AND s.val IS NOT NULL THEN UPDATE SET val = s.val WHEN NOT MATCHED BY TARGET THEN INSERT (id, val) VALUES (id, val) WHEN NOT MATCHED BY SOURCE THEN DELETE",

@@ -505,7 +505,7 @@ fn format_byte_budget(bytes: usize) -> String {
 mod memory_guard_tests {
     use super::*;
     use crate::catalog::{ColumnSchema, DatasetMeta, TableKind, TableMeta, TableRef};
-    use crate::executor::query::{eval_from_clause_public, project_eval_rows_public};
+    use crate::executor::query::{eval_from_clause_public, project_eval_rows};
     use crate::executor::result::QueryColumn;
     use crate::parser::parse_query;
     use crate::types::BqType;
@@ -589,7 +589,7 @@ mod memory_guard_tests {
         };
         let scanned = eval_from_clause_public(&sel.from, &ctx).unwrap();
         assert!(Arc::ptr_eq(&scanned[0].schema, &scanned[1].schema));
-        let projected = project_eval_rows_public(sel, &scanned, &ctx).unwrap();
+        let projected = project_eval_rows(sel, &scanned, &ctx).unwrap();
         assert!(Arc::ptr_eq(&projected[0].schema, &projected[1].schema));
 
         // 3. ExecContext::with_outer shares Arc<QueryResult> CTEs without deep-cloning.

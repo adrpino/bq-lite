@@ -56,7 +56,7 @@ fn ddl_create_alter_ctas_clone_snapshot_and_drop() {
 }
 
 #[test]
-fn dml_insert_deep_struct_update_delete_and_then_return() {
+fn dml_insert_deep_struct_update_and_delete() {
     let mut e = Engine::new();
     e.exec("CREATE SCHEMA ds").unwrap();
     e.exec("CREATE TABLE ds.items (id INT64, meta STRUCT<label STRING, active BOOL>)")
@@ -64,29 +64,34 @@ fn dml_insert_deep_struct_update_delete_and_then_return() {
 
     let ins = e
         .exec(
-            "INSERT INTO ds.items VALUES (1, STRUCT('a' AS label, TRUE AS active)), (2, STRUCT('b' AS label, TRUE AS active)) THEN RETURN id",
+            "INSERT INTO ds.items VALUES (1, STRUCT('a' AS label, TRUE AS active)), (2, STRUCT('b' AS label, TRUE AS active))",
         )
         .unwrap();
-    assert_eq!(
-        ins.rows,
-        vec![vec![BqValue::Int64(1)], vec![BqValue::Int64(2)]]
-    );
+    assert_eq!(ins.rows_affected, 2);
 
     let upd = e
-        .exec("UPDATE ds.items SET meta.active = FALSE WHERE id = 1 THEN RETURN id, meta.active")
+        .exec("UPDATE ds.items SET meta.active = FALSE WHERE id = 1")
         .unwrap();
+    assert_eq!(upd.rows_affected, 1);
+    let rows = e
+        .query("SELECT id, meta.active FROM ds.items ORDER BY id")
+        .unwrap()
+        .rows;
     assert_eq!(
-        upd.rows,
-        vec![vec![BqValue::Int64(1), BqValue::Bool(false)]]
+        rows,
+        vec![
+            vec![BqValue::Int64(1), BqValue::Bool(false)],
+            vec![BqValue::Int64(2), BqValue::Bool(true)]
+        ]
     );
 
     let del = e
-        .exec("DELETE FROM ds.items WHERE NOT meta.active THEN RETURN id")
+        .exec("DELETE FROM ds.items WHERE NOT meta.active")
         .unwrap();
-    assert_eq!(del.rows, vec![vec![BqValue::Int64(1)]]);
+    assert_eq!(del.rows_affected, 1);
     assert_eq!(
-        e.query("SELECT COUNT(*) FROM ds.items").unwrap().rows[0][0],
-        BqValue::Int64(1)
+        e.query("SELECT id FROM ds.items").unwrap().rows,
+        vec![vec![BqValue::Int64(2)]]
     );
 
     e.exec("TRUNCATE TABLE ds.items").unwrap();

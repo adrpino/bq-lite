@@ -121,7 +121,8 @@ pub fn statement_type_name(stmt: &Statement) -> &'static str {
         | Statement::Transaction(_)
         | Statement::Break
         | Statement::Continue
-        | Statement::Return => "SCRIPT",
+        | Statement::Return
+        | Statement::Invalid(_) => "SCRIPT",
     }
 }
 

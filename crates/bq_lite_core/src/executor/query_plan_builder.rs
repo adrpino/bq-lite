@@ -72,7 +72,8 @@ pub(super) fn build_stages_for_statement(stmt: &Statement) -> Option<Vec<PlanSta
         | Statement::Transaction(_)
         | Statement::Break
         | Statement::Continue
-        | Statement::Return => None,
+        | Statement::Return
+        | Statement::Invalid(_) => None,
     }
 }
 

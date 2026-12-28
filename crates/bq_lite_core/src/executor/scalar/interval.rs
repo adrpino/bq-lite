@@ -62,35 +62,6 @@ pub(in crate::executor) fn interval_mul_i64(iv: BqInterval, k: i64) -> BqResult<
     validate_interval(m, d, nanos)
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "GoogleSQL INTERVAL * FLOAT64 propagates fractional months -> days -> micros via IEEE-754"
-)]
-pub(in crate::executor) fn interval_mul_f64(iv: BqInterval, k: f64) -> BqResult<BqInterval> {
-    if !k.is_finite() {
-        return Err(BqError::semantic(
-            "INTERVAL multiplication by NaN or Infinity is not allowed",
-        ));
-    }
-    let m_f = f64::from(iv.months) * k;
-    let m_whole = m_f.trunc();
-    let m_frac = m_f - m_whole;
-
-    let d_f = m_frac.mul_add(30.0, f64::from(iv.days) * k);
-    let d_whole = d_f.trunc();
-    let d_frac = d_f - d_whole;
-
-    let us_f = d_frac.mul_add(DAY_MICROS as f64, (iv.micros as f64) * k);
-    let us_whole = us_f.trunc();
-
-    validate_interval(
-        m_whole as i128,
-        d_whole as i128,
-        us_whole as i128 * MICRO_NANOS,
-    )
-}
-
 pub(in crate::executor) fn interval_div_i64(iv: BqInterval, divisor: i64) -> BqResult<BqInterval> {
     if divisor == 0 {
         return Err(BqError::semantic("Interval division by zero"));
@@ -100,31 +71,6 @@ pub(in crate::executor) fn interval_div_i64(iv: BqInterval, divisor: i64) -> BqR
         i128::from(iv.days),
         iv.time_nanos(),
         i128::from(divisor),
-    )
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "GoogleSQL INTERVAL / FLOAT64 divides components with month->day->micro carry"
-)]
-pub(in crate::executor) fn interval_div_f64(iv: BqInterval, divisor: f64) -> BqResult<BqInterval> {
-    if !divisor.is_finite() || divisor == 0.0 {
-        return Err(BqError::semantic("Invalid INTERVAL divisor"));
-    }
-    let m_f = f64::from(iv.months) / divisor;
-    let m_whole = m_f.trunc();
-    let m_frac = m_f - m_whole;
-
-    let d_f = m_frac.mul_add(30.0, f64::from(iv.days) / divisor);
-    let d_whole = d_f.trunc();
-    let d_frac = d_f - d_whole;
-
-    let us_f = d_frac.mul_add(DAY_MICROS as f64, (iv.micros as f64) / divisor);
-    validate_interval(
-        m_whole as i128,
-        d_whole as i128,
-        us_f.trunc() as i128 * MICRO_NANOS,
     )
 }
 
@@ -339,10 +285,6 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
         | (BinaryOp::Mul, BqValue::Int64(k), BqValue::Interval(iv)) => {
             return interval_mul_i64(*iv, *k).map(BqValue::Interval);
         }
-        (BinaryOp::Mul, BqValue::Interval(iv), BqValue::Float64(k))
-        | (BinaryOp::Mul, BqValue::Float64(k), BqValue::Interval(iv)) => {
-            return interval_mul_f64(*iv, *k).map(BqValue::Interval);
-        }
         _ => {}
     }
     if op == BinaryOp::Sub {
@@ -353,18 +295,19 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
     let add = match op {
         BinaryOp::Add => true,
         BinaryOp::Sub => false,
-        _ => return Err(BqError::query("Invalid temporal interval operator")),
+        _ => {
+            return Err(crate::executor::evaluator::no_operator_signature(
+                op, left, right,
+            ))
+        }
     };
     let (base, iv) = match (left, right) {
         (BqValue::Interval(iv), other) if add => (other, *iv),
         (other, BqValue::Interval(iv)) => (other, *iv),
         _ => {
-            return Err(BqError::query(format!(
-                "No matching signature for operator {}\n  Argument types: {}, {}",
-                crate::executor::evaluator::operator_text(op),
-                left.infer_type()?,
-                right.infer_type()?
-            )))
+            return Err(crate::executor::evaluator::no_operator_signature(
+                op, left, right,
+            ))
         }
     };
     if iv.nanos != 0 {
@@ -396,12 +339,9 @@ pub(in crate::executor) fn eval_temporal_interval_arith(
                 + chrono::Duration::microseconds(iv.micros * sign);
             Ok(BqValue::Timestamp(*ts + delta))
         }
-        _ => Err(BqError::query(format!(
-            "No matching signature for operator {}\n  Argument types: {}, {}",
-            crate::executor::evaluator::operator_text(op),
-            left.infer_type()?,
-            right.infer_type()?
-        ))),
+        _ => Err(crate::executor::evaluator::no_operator_signature(
+            op, left, right,
+        )),
     }
 }
 

@@ -7,7 +7,9 @@ use crate::error::{BqError, BqResult};
 use super::cursor::Parser;
 use super::expr::parse_expr;
 use super::expr_primary::parse_primary;
+use super::interval_arg::check_interval_arg;
 use super::query::parse_query;
+use super::site::SiteKind;
 use super::token::TokenKind;
 
 #[expect(
@@ -15,8 +17,10 @@ use super::token::TokenKind;
     reason = "Ident/CompoundIdent extend path; all other Expr variants become FieldAccess"
 )]
 pub(super) fn parse_postfix(p: &mut Parser) -> BqResult<Expr> {
+    let start = p.save_pos();
     let mut expr = parse_primary(p)?;
     loop {
+        p.record(&expr, start, &[]);
         if p.eat(&TokenKind::Dot) {
             if p.eat(&TokenKind::Star) {
                 expr = expr_to_object_name(expr.clone())
@@ -95,13 +99,19 @@ pub(super) fn parse_function_call(
     name: ObjectName,
     safe_prefix: bool,
 ) -> BqResult<Expr> {
+    let open = p.save_pos();
     p.expect(&TokenKind::LParen, "'('")?;
     let distinct = p.eat_kw("DISTINCT");
-    let args = if p.check(&TokenKind::RParen) {
+    let mut starts = Vec::new();
+    let mut args = if p.check(&TokenKind::RParen) {
         Vec::new()
     } else {
-        p.parse_comma_list(parse_function_arg)?
+        p.parse_comma_list(|p| {
+            starts.push(p.save_pos());
+            parse_function_arg(p)
+        })?
     };
+    check_interval_arg(p, &name, &mut args, &starts);
     let null_handling = parse_null_handling(p)?;
     let having = parse_agg_having(p)?;
     let order_by = if p.eat_kw("ORDER") {
@@ -117,10 +127,14 @@ pub(super) fn parse_function_call(
     };
     p.expect(&TokenKind::RParen, "')'")?;
     let over = if p.eat_kw("OVER") {
+        starts.push(p.save_pos() + 1);
         Some(parse_window_spec(p)?)
     } else {
         None
     };
+    let written = name.normalized_parts().join(".").to_ascii_uppercase();
+    let name_start = open.saturating_sub(2 * name.parts.len() - 1);
+    p.record_kind(SiteKind::Call(written), name_start, &starts);
     Ok(Expr::Function(Box::new(FunctionCall {
         name,
         safe_prefix,
@@ -238,6 +252,7 @@ fn expr_to_ident(expr: Expr, p: &Parser) -> BqResult<Ident> {
 }
 
 pub(super) fn parse_order_by_expr(p: &mut Parser) -> BqResult<OrderByExpr> {
+    p.record_next(SiteKind::OrderItem);
     let expr = parse_expr(p)?;
     let asc = if p.eat_kw("ASC") {
         Some(true)
@@ -296,7 +311,10 @@ pub(super) fn parse_window_spec(p: &mut Parser) -> BqResult<WindowSpec> {
     };
     let order_by = if p.eat_kw("ORDER") {
         p.expect_kw("BY")?;
-        p.parse_comma_list(parse_order_by_expr)?
+        p.parse_comma_list(|p| {
+            p.record_next(SiteKind::WindowOrderItem);
+            parse_order_by_expr(p)
+        })?
     } else {
         Vec::new()
     };

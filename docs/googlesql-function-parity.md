@@ -147,8 +147,8 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `NET.IPV4_TO_INT64` | `implemented` | IPv4 `BYTES` to `INT64` |
 | `NET.IP_FROM_STRING` | `implemented` | Parses IPv4/IPv6 string to `BYTES` |
 | `NET.IP_TO_STRING` | `implemented` | Formats IP `BYTES` as string |
-| `NET.PUBLIC_SUFFIX` | `implemented` | Extracts public suffix |
-| `NET.REG_DOMAIN` | `implemented` | Extracts registrable domain |
+| `NET.PUBLIC_SUFFIX` | `implemented` | Extracts public suffix (ICANN rules of the Public Suffix List, e.g. `co.uk`) |
+| `NET.REG_DOMAIN` | `implemented` | Extracts registrable domain (ICANN rules of the Public Suffix List) |
 | `NET.SAFE_IP_FROM_STRING` | `implemented` | Null-safe IP string parser |
 | `NEXT_DAY` | `implemented` | Next occurrence of named weekday after `DATE`/`DATETIME` |
 | `NORMALIZE` | `implemented` | Unicode `NFC`, `NFD`, `NFKC`, `NFKD` |

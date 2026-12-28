@@ -11,7 +11,7 @@ use crate::types::BqValue;
 use super::exists_scope::{split_where_predicates, unwrap_grouped};
 use super::ops::{self, to_opt_bool};
 use super::subquery_cache::{value_to_in_key, InHashKey};
-use super::{eval_expr, eval_expr_ref};
+use super::{eval_expr, eval_node};
 
 #[derive(Debug)]
 pub(super) struct CorrelatedExistsPlan {
@@ -133,18 +133,18 @@ impl CorrelatedExistsPlan {
             return Ok(false);
         }
         for pred in &self.outer_filters {
-            let val = eval_expr_ref(pred, outer_row, ctx)?;
+            let val = eval_node(pred, outer_row, ctx)?;
             if !matches!(to_opt_bool(&val)?, Some(true)) {
                 return Ok(false);
             }
         }
         if let [only_key] = self.outer_key_exprs.as_slice() {
-            let val = eval_expr_ref(only_key, outer_row, ctx)?;
+            let val = eval_node(only_key, outer_row, ctx)?;
             return probe_single_key(&val, &self.index, &self.residual_filters, outer_row, ctx);
         }
         let mut keys = Vec::with_capacity(self.outer_key_exprs.len());
         for expr in &self.outer_key_exprs {
-            let val = eval_expr_ref(expr, outer_row, ctx)?;
+            let val = eval_node(expr, outer_row, ctx)?;
             if val.is_null() {
                 return Ok(false);
             }

@@ -1,9 +1,11 @@
-use crate::ast::{Ident, ObjectName, OptionEntry};
+use crate::ast::{Expr, Ident, ObjectName, OptionEntry};
 use crate::error::{BqError, BqResult, SourceSpan};
 
+use super::site::{site_key, Site, SiteKind};
 use super::token::{is_reserved_keyword, Token, TokenKind};
 
 const MAX_PARSE_DEPTH: usize = 48;
+pub(super) const IN_CAST: &str = "Parameterized types are not allowed in CAST expressions.";
 
 pub(super) struct Parser {
     tokens: Vec<Token>,
@@ -13,6 +15,10 @@ pub(super) struct Parser {
     source: String,
     /// Inside `EXCEPTION WHEN ERROR THEN`, where `RAISE` alone is allowed.
     pub(super) in_handler: bool,
+    /// The first error of the current statement that is not a syntax error.
+    deferred: Option<Box<BqError>>,
+    /// Where every expression is, when a failed query is read again to find the error.
+    sites: Option<Vec<Site>>,
 }
 
 impl Parser {
@@ -25,6 +31,8 @@ impl Parser {
             pending_gt: 0,
             source: String::new(),
             in_handler: false,
+            deferred: None,
+            sites: None,
         }
     }
 
@@ -37,6 +45,8 @@ impl Parser {
             pending_gt: 0,
             source,
             in_handler: false,
+            deferred: None,
+            sites: None,
         }
     }
 
@@ -86,6 +96,87 @@ impl Parser {
     pub(super) fn restore_pos(&mut self, pos: usize) {
         self.pos = pos;
         self.pending_gt = 0;
+        let start = self.peek().span.offset;
+        if self
+            .deferred
+            .as_ref()
+            .and_then(|err| err.span)
+            .is_some_and(|span| span.offset >= start)
+        {
+            self.deferred = None;
+        }
+    }
+
+    /// Records an error that `BigQuery` reports only when the statement runs, after the syntax of
+    /// the whole script is checked. The first one of a statement wins.
+    pub(super) fn defer(&mut self, message: impl Into<String>, span: SourceSpan) {
+        if self.deferred.is_none() {
+            self.deferred = Some(BqError::query(message).with_span(span));
+        }
+    }
+
+    /// `BigQuery` gives no position for types with parameters in `CAST`.
+    pub(super) fn take_deferred(&mut self) -> Option<Box<BqError>> {
+        let mut error = self.deferred.take()?;
+        if error.message == IN_CAST {
+            error.span = None;
+        }
+        Some(error)
+    }
+
+    pub(super) fn set_deferred(&mut self, error: Option<Box<BqError>>) {
+        self.deferred = error;
+    }
+
+    /// The recorded error, once all the input is read.
+    pub(super) fn finish<T>(&mut self, parsed: T) -> BqResult<T> {
+        self.take_deferred().map_or(Ok(parsed), Err)
+    }
+
+    pub(super) fn record_sites(&mut self) {
+        self.sites = Some(Vec::new());
+    }
+
+    pub(super) fn take_sites(&mut self) -> Vec<Site> {
+        self.sites.take().unwrap_or_default()
+    }
+
+    /// Notes where an expression starts and where the parts are that errors point to.
+    pub(super) fn record(&mut self, expr: &Expr, start: usize, parts: &[usize]) {
+        if self.sites.is_some() {
+            self.record_kind(SiteKind::Expr(site_key(expr)), start, parts);
+        }
+    }
+
+    pub(super) fn record_kind(&mut self, kind: SiteKind, start: usize, parts: &[usize]) {
+        if self.sites.is_none() {
+            return;
+        }
+        let site = Site {
+            kind,
+            start: self.span_at(start),
+            parts: parts.iter().map(|&pos| self.span_at(pos)).collect(),
+        };
+        if let Some(sites) = &mut self.sites {
+            sites.push(site);
+        }
+    }
+
+    /// Notes where the next expression starts.
+    pub(super) fn record_next(&mut self, kind: SiteKind) {
+        let start = self.save_pos();
+        self.record_kind(kind, start, &[]);
+    }
+
+    #[must_use]
+    pub(super) fn kind_at(&self, pos: usize) -> Option<&TokenKind> {
+        self.tokens.get(pos).map(|token| &token.kind)
+    }
+
+    /// Span of the token at a saved position.
+    #[must_use]
+    pub(super) fn span_at(&self, pos: usize) -> SourceSpan {
+        self.tokens.get(pos).unwrap_or(&EOF_TOKEN).span
     }
 
     #[must_use]

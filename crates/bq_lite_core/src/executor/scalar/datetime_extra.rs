@@ -8,7 +8,7 @@ use crate::types::{validate_bq_date, validate_bq_datetime, BqInterval, BqTimezon
 
 use super::datetime_calc::{
     add_interval_to_date, coerce_date_arg, coerce_datetime_arg, coerce_time_arg,
-    coerce_timestamp_arg, require_single_part,
+    coerce_timestamp_arg,
 };
 
 pub(super) const DATETIME_EXTRA_FUNCTIONS: &[&str] = &[
@@ -430,7 +430,6 @@ fn eval_time_add_sub(args: &[BqValue], add: bool) -> BqResult<BqValue> {
     let (BqValue::Time(t), BqValue::Interval(iv)) = (t_val, iv_val) else {
         return Err(BqError::query("TIME_ADD/SUB expects (TIME, INTERVAL)"));
     };
-    require_single_part(*iv)?;
     let delta = if add { iv.micros } else { -iv.micros };
     let (res, _) = t.overflowing_add_signed(Duration::microseconds(delta));
     Ok(BqValue::Time(res))

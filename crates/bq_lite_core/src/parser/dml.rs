@@ -1,7 +1,7 @@
 use crate::ast::{
-    ArrayAccessKind, DeleteStmt, DmlReturning, Expr, Ident, InsertMode, InsertSource, InsertStmt,
-    MergeAction, MergeClause, MergeConditionKind, MergeStmt, TruncateStmt, UpdateAssignment,
-    UpdatePathStep, UpdateStmt,
+    ArrayAccessKind, DeleteStmt, Expr, Ident, InsertMode, InsertSource, InsertStmt, MergeAction,
+    MergeClause, MergeConditionKind, MergeStmt, TruncateStmt, UpdateAssignment, UpdatePathStep,
+    UpdateStmt,
 };
 use crate::error::{BqError, BqResult};
 
@@ -9,6 +9,7 @@ use super::cursor::Parser;
 use super::expr::parse_expr;
 use super::query::{parse_optional_alias, parse_query, parse_select_item};
 use super::query_from::{parse_from_list, parse_table_factor};
+use super::site::SiteKind;
 use super::token::TokenKind;
 
 pub(super) fn parse_insert(p: &mut Parser) -> BqResult<InsertStmt> {
@@ -40,22 +41,25 @@ pub(super) fn parse_insert(p: &mut Parser) -> BqResult<InsertStmt> {
     let source = if p.eat_kw("VALUES") {
         let rows = p.parse_comma_list(|p| {
             p.expect(&TokenKind::LParen, "'('")?;
-            let vals = p.parse_comma_list(parse_dml_value_expr)?;
+            let vals = p.parse_comma_list(|p| {
+                p.record_next(SiteKind::InsertedValue);
+                parse_dml_value_expr(p)
+            })?;
             p.expect(&TokenKind::RParen, "')'")?;
             Ok(vals)
         })?;
         InsertSource::Values(rows)
     } else {
+        p.record_next(SiteKind::InsertedQuery);
         InsertSource::Query(Box::new(parse_query(p)?))
     };
-    let (assert_rows_modified, returning) = parse_dml_tail_clauses(p)?;
+    let assert_rows_modified = parse_dml_tail_clauses(p)?;
     Ok(InsertStmt {
         mode,
         table,
         columns,
         source,
         assert_rows_modified,
-        returning,
     })
 }
 
@@ -66,9 +70,8 @@ fn parse_required_where(
     start: crate::error::SourceSpan,
 ) -> BqResult<Option<Expr>> {
     if !p.eat_kw("WHERE") {
-        return Err(
-            BqError::query(format!("{statement} must have a WHERE clause")).with_span(start),
-        );
+        p.defer(format!("{statement} must have a WHERE clause"), start);
+        return Ok(None);
     }
     parse_expr(p).map(Some)
 }
@@ -86,7 +89,7 @@ pub(super) fn parse_update(p: &mut Parser) -> BqResult<UpdateStmt> {
         Vec::new()
     };
     let where_clause = parse_required_where(p, "UPDATE", start)?;
-    let (assert_rows_modified, returning) = parse_dml_tail_clauses(p)?;
+    let assert_rows_modified = parse_dml_tail_clauses(p)?;
     Ok(UpdateStmt {
         table,
         alias,
@@ -94,7 +97,6 @@ pub(super) fn parse_update(p: &mut Parser) -> BqResult<UpdateStmt> {
         from,
         where_clause,
         assert_rows_modified,
-        returning,
     })
 }
 
@@ -137,6 +139,7 @@ fn parse_assignment(p: &mut Parser) -> BqResult<UpdateAssignment> {
         }
     }
     p.expect(&TokenKind::Eq, "'='")?;
+    p.record_next(SiteKind::AssignedValue);
     let value = parse_dml_value_expr(p)?;
     Ok(UpdateAssignment { path, value })
 }
@@ -170,14 +173,13 @@ pub(super) fn parse_delete(p: &mut Parser) -> BqResult<DeleteStmt> {
         Vec::new()
     };
     let where_clause = parse_required_where(p, "DELETE", start)?;
-    let (assert_rows_modified, returning) = parse_dml_tail_clauses(p)?;
+    let assert_rows_modified = parse_dml_tail_clauses(p)?;
     Ok(DeleteStmt {
         table,
         alias,
         using,
         where_clause,
         assert_rows_modified,
-        returning,
     })
 }
 
@@ -284,37 +286,26 @@ pub(super) fn parse_truncate(p: &mut Parser) -> BqResult<TruncateStmt> {
     })
 }
 
-fn parse_dml_tail_clauses(p: &mut Parser) -> BqResult<(Option<Expr>, Option<DmlReturning>)> {
+/// `THEN RETURN` is part of `GoogleSQL`, but `BigQuery` rejects it.
+fn parse_dml_tail_clauses(p: &mut Parser) -> BqResult<Option<Expr>> {
     let mut assert_rows_modified = None;
-    let mut returning = None;
     loop {
+        let start = p.current_span();
         if assert_rows_modified.is_none() && p.eat_kw("ASSERT_ROWS_MODIFIED") {
             assert_rows_modified = Some(parse_expr(p)?);
-        } else if returning.is_none() && p.is_kw("THEN") {
-            returning = parse_optional_then_return(p)?;
+        } else if p.is_kw("THEN") && p.is_kw_n(1, "RETURN") {
+            p.advance();
+            p.advance();
+            if p.eat_kw("WITH") {
+                p.expect_kw("ACTION")?;
+                if p.eat_kw("AS") {
+                    p.parse_unreserved_ident()?;
+                }
+            }
+            p.parse_comma_list(parse_select_item)?;
+            p.defer("THEN RETURN is not supported", start);
         } else {
-            break;
+            return Ok(assert_rows_modified);
         }
     }
-    Ok((assert_rows_modified, returning))
-}
-
-fn parse_optional_then_return(p: &mut Parser) -> BqResult<Option<DmlReturning>> {
-    if !p.eat_kw("THEN") {
-        return Ok(None);
-    }
-    p.expect_kw("RETURN")?;
-    let with_action = if p.eat_kw("WITH") {
-        p.expect_kw("ACTION")?;
-        let alias = if p.eat_kw("AS") {
-            Some(p.parse_unreserved_ident()?)
-        } else {
-            None
-        };
-        Some(alias)
-    } else {
-        None
-    };
-    let items = p.parse_comma_list(parse_select_item)?;
-    Ok(Some(DmlReturning { with_action, items }))
 }

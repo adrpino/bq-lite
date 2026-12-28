@@ -252,7 +252,7 @@ fn collect_insert_all_rows(
                     "index": idx,
                     "errors": [{
                         "reason": "invalid",
-                        "message": err.message,
+                        "message": err.located_message(),
                     }]
                 }));
                 if !skip_invalid {

@@ -5,7 +5,7 @@ use crate::error::{BqError, BqResult};
 use crate::executor::context::{ExecContext, RowRef};
 use crate::types::{BqType, BqValue};
 
-use super::eval_expr_ref;
+use super::eval_node;
 use super::subquery::eval_in_values;
 use super::subquery_cache::{build_in_index_from_values, probe_in_index, CachedSubquery};
 
@@ -102,7 +102,7 @@ fn eval_in_target_candidates(
         InTarget::List(exprs) => exprs
             .iter()
             .map(|e| {
-                let v = eval_expr_ref(e, row, ctx)?;
+                let v = eval_node(e, row, ctx)?;
                 if let Some(tty) = lhs_temporal {
                     if matches!(e, Expr::Literal(Literal::String(_))) && !v.is_null() {
                         return crate::types::coercion::cast_value(v, tty);
@@ -111,7 +111,7 @@ fn eval_in_target_candidates(
                 Ok(v)
             })
             .collect(),
-        InTarget::Unnest(arr_expr) => match eval_expr_ref(arr_expr, row, ctx)? {
+        InTarget::Unnest(arr_expr) => match eval_node(arr_expr, row, ctx)? {
             BqValue::Null => Ok(Vec::new()),
             BqValue::Array(items) => Ok(items),
             other => Err(BqError::query(format!(

@@ -1,4 +1,4 @@
-use bq_lite_core::{BqType, BqValue, Engine};
+use bq_lite_core::{BqValue, Engine};
 
 #[test]
 fn dml_update_array_and_nested_struct_element_mutation() {
@@ -75,43 +75,39 @@ fn dml_delete_using_and_update_from_multiplicity_and_returning() {
     let multi_err = eng.exec("UPDATE d.target t SET v = d.delta FROM d.dups d WHERE t.id = d.id");
     assert!(multi_err.is_err());
 
-    // UPDATE ... FROM THEN RETURN sees both updated target and source columns
-    let upd_ret = eng
+    let before = eng
+        .query("SELECT v FROM d.target WHERE id = 1")
+        .unwrap()
+        .rows;
+    let updated = eng
         .exec(
             "UPDATE d.target t
              SET v = t.v + s.delta
              FROM d.src s
-             WHERE t.id = s.id
-             THEN RETURN WITH ACTION t.id, t.v AS new_v, s.delta",
+             WHERE t.id = s.id",
         )
         .unwrap();
-    assert_eq!(upd_ret.rows.len(), 2);
-    assert_eq!(upd_ret.columns[3].name, "ACTION");
-    assert_eq!(upd_ret.rows[0][3], BqValue::String("UPDATE".to_owned()));
+    assert_eq!(updated.rows_affected, 2);
+    let after = eng
+        .query("SELECT v FROM d.target WHERE id = 1")
+        .unwrap()
+        .rows;
+    assert_ne!(before, after);
+    assert_eq!(after, vec![vec![BqValue::Int64(110)]]);
 
     // DELETE ... USING with duplicate matches deletes each target row once
-    let del_ret = eng
-        .exec(
-            "DELETE FROM d.target AS t
-             USING d.dups AS u
-             WHERE t.id = u.id
-             THEN RETURN WITH ACTION AS op t.id, t.v",
-        )
+    let deleted = eng
+        .exec("DELETE FROM d.target AS t USING d.dups AS u WHERE t.id = u.id")
         .unwrap();
-    assert_eq!(del_ret.rows.len(), 1);
-    assert_eq!(del_ret.columns[2].name, "op");
-    assert_eq!(
-        del_ret.rows[0],
-        vec![
-            BqValue::Int64(1),
-            BqValue::Int64(110),
-            BqValue::String("DELETE".to_owned()),
-        ]
-    );
+    assert_eq!(deleted.rows_affected, 1);
+    let left = eng
+        .query("SELECT COUNT(*) FROM d.target WHERE id = 1")
+        .unwrap();
+    assert_eq!(left.rows, vec![vec![BqValue::Int64(0)]]);
 }
 
 #[test]
-fn dml_assert_rows_modified_is_atomic_and_zero_row_with_action_schema() {
+fn dml_assert_rows_modified_is_atomic() {
     let mut eng = Engine::new();
     eng.exec_script(
         "CREATE SCHEMA d;
@@ -135,12 +131,21 @@ fn dml_assert_rows_modified_is_atomic_and_zero_row_with_action_schema() {
         .exec("DELETE FROM d.t WHERE FALSE ASSERT_ROWS_MODIFIED -1")
         .is_err());
 
-    // 0-row THEN RETURN WITH ACTION preserves full output schema
-    let zero_ret = eng
-        .exec("DELETE FROM d.t WHERE FALSE THEN RETURN WITH ACTION AS act *")
-        .unwrap();
-    assert_eq!(zero_ret.rows.len(), 0);
-    assert_eq!(zero_ret.columns.len(), 3);
-    assert_eq!(zero_ret.columns[2].name, "act");
-    assert_eq!(zero_ret.columns[2].ty, BqType::String);
+    // BigQuery has no THEN RETURN, and the statement changes nothing.
+    for sql in [
+        "INSERT INTO d.t VALUES (3, 'c') THEN RETURN id",
+        "UPDATE d.t SET v = 'x' WHERE TRUE THEN RETURN WITH ACTION id",
+        "DELETE FROM d.t WHERE TRUE THEN RETURN WITH ACTION AS act *",
+    ] {
+        let err = eng.exec(sql).unwrap_err();
+        assert_eq!(err.message, "THEN RETURN is not supported");
+    }
+    let rows = eng.query("SELECT v FROM d.t ORDER BY id").unwrap().rows;
+    assert_eq!(
+        rows,
+        vec![
+            vec![BqValue::String("a".to_owned())],
+            vec![BqValue::String("b".to_owned())]
+        ]
+    );
 }
