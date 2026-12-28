@@ -83,9 +83,8 @@ pub(in crate::executor) fn eval_non_agg_bucket(
         Vec::new()
     };
     if select.distinct {
-        let (deduped, _) = dedup_eval_rows_with_sources(projected, src)?;
+        let (deduped, _) = dedup_eval_rows_with_sources(projected, std::mem::take(&mut src))?;
         projected = deduped;
-        src = Vec::new();
     }
     if !order_by.is_empty() {
         let top_k = take.map(|t| skip.saturating_add(t));

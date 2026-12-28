@@ -281,13 +281,11 @@ fn compare_key_to_bound(key: &BqValue, bound: &RangeBoundVal) -> BqResult<Option
         (_, RangeBoundVal::PosInf) => Ok(Some(Ordering::Less)),
         (BqValue::Int64(k), RangeBoundVal::Int128(b)) => Ok(Some(i128::from(*k).cmp(b))),
         (_, RangeBoundVal::Int128(b)) => {
-            let bv = i64::try_from(*b).map_or_else(
-                |_| {
-                    if *b < 0 {
-                        RangeBoundVal::NegInf
-                    } else {
-                        RangeBoundVal::PosInf
-                    }
+            let bv = i64::try_from(*b).map_or(
+                if *b < 0 {
+                    RangeBoundVal::NegInf
+                } else {
+                    RangeBoundVal::PosInf
                 },
                 |n| RangeBoundVal::Value(BqValue::Int64(n)),
             );
