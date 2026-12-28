@@ -349,7 +349,7 @@ let test_fork = engine.fork_isolated();
 | `--host <IP>` | `BQ_LITE_HOST` | `127.0.0.1` | Bind host for HTTP REST and gRPC listeners |
 | `--port <PORT>` | `BQ_LITE_PORT` | `9050` | Port for the HTTP REST v2 API |
 | `--grpc-port <PORT>` | `BQ_LITE_GRPC_PORT` | `9060` | Port for the gRPC Storage Read/Write API |
-| `--project <PROJECT>` | `BQ_LITE_PROJECT` | `local` | Default GCP project ID |
+| `--project <PROJECT>` | `BQ_LITE_PROJECT` | `local` | Default GCP project ID. A query resolves names without a project (`dataset.table`, `@@project_id`) against the project it is sent to (`/projects/<project>/queries`, `/jobs`), as in BigQuery |
 | `--data-dir <PATH>` | `BQ_LITE_DATA_DIR` | *(none)* | `redb` database path/directory for durable state across restarts |
 | `--memory` | — | `false` | Force ephemeral in-memory mode (ignores `--data-dir` / `BQ_LITE_DATA_DIR`) |
 | `--seed <SQL_FILE>` | — | — | Execute a `.sql` script on startup before listening |

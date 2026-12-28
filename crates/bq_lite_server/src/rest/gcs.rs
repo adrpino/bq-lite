@@ -649,7 +649,7 @@ async fn run_extract_payload(
 pub(super) async fn execute_export_data_async(
     state: &ServerState,
     stmt: ExportDataStmt,
-    default_ds: Option<String>,
+    scope: super::query_scope::QueryScope,
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -658,9 +658,7 @@ pub(super) async fn execute_export_data_async(
     let cancel_bg = cancel.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         fork.set_cancel_flag(cancel_bg);
-        if default_ds.is_some() {
-            fork.catalog_mut().set_default_dataset(default_ds);
-        }
+        scope.apply(fork.catalog_mut());
         fork.prepare_export_data_with_params(&stmt, &named, &pos)
     })
     .await

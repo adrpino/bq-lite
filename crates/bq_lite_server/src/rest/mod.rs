@@ -11,6 +11,7 @@ mod load_arrow;
 mod metadata;
 mod params;
 mod partition;
+mod query_scope;
 mod resumable;
 mod routines;
 mod tabledata;
