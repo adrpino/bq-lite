@@ -183,6 +183,7 @@
 {"sql": "SELECT FORMAT_TIMESTAMP('%E3S|%E*S|%E6S|%E0S|%E1S|%S', TIMESTAMP '2024-07-05 03:04:05.678 UTC'), FORMAT_TIMESTAMP('%E3S|%E*S|%E6S', TIMESTAMP '2024-07-05 03:04:05 UTC'), FORMAT_TIMESTAMP('%E*S', TIMESTAMP '2024-07-05 03:04:05.100200 UTC')", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING"], "rows": [["05.678|05.678|05.678000|05|05.6|05", "05.000|05|05.000000", "05.1002"]]}
 {"sql": "SELECT FORMAT_TIMESTAMP('%Ez|%z|%Z', TIMESTAMP '2024-07-05 03:04:05 UTC'), FORMAT_TIMESTAMP('%Ez|%z|%Z', TIMESTAMP '2024-07-05 03:04:05 UTC', 'Europe/Madrid'), FORMAT_TIMESTAMP('%Ez|%z|%Z', TIMESTAMP '2024-01-05 03:04:05 UTC', 'Asia/Kolkata'), FORMAT_TIMESTAMP('%Ez|%z|%Z', TIMESTAMP '2024-07-05 03:04:05 UTC', 'America/New_York'), FORMAT_TIMESTAMP('%Ez|%z|%Z', TIMESTAMP '2024-07-05 03:04:05 UTC', '+05:30'), FORMAT_TIMESTAMP('%Z', TIMESTAMP '2024-07-05 03:04:05 UTC', 'UTC')", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING", "f3_:STRING", "f4_:STRING", "f5_:STRING"], "rows": [["+00:00|+0000|UTC", "+02:00|+0200|UTC+2", "+05:30|+0530|UTC+0530", "-04:00|-0400|UTC-4", "+05:30|+0530|UTC+0530", "UTC"]]}
 {"sql": "SELECT FORMAT_TIMESTAMP('%c|%D|%r|%R|%T|%X|%x|%P|%p|%I|%k|%l|%s', TIMESTAMP '2024-07-05 13:04:05 UTC')", "schema": ["f0_:STRING"], "rows": [["Fri Jul  5 13:04:05 2024|07/05/24|01:04:05 PM|13:04|13:04:05|13:04:05|07/05/24|pm|PM|01|13| 1|1720184645"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%f|%3f|%6f|%.3f|%+|%:z', TIMESTAMP '2024-07-05 13:04:05.5 UTC')", "schema": ["f0_:STRING"], "rows": [["%f|%3f|   %6f|%.3f|%+|+00:00"]]}
 {"sql": "SELECT FORMAT_DATETIME('%Ez|%z|%Z|%E3S|%Q', DATETIME '2024-07-05 13:04:05.5'), FORMAT_TIME('%E3S|%H|%Y', TIME '13:04:05.5')", "schema": ["f0_:STRING", "f1_:STRING"], "rows": [["%Ez|%z|%Z|05.500|3", "05.500|13|%Y"]]}
 {"sql": "SELECT PARSE_DATE('%G-W%V-%u', '2024-W01-1'), PARSE_DATE('%Y-W%V-%u', '2024-W01-1'), PARSE_DATE('%Y-%m-%d', '2024-1-5 '), PARSE_DATE('%Y-%m-%d', ' 2024-01-05')", "schema": ["f0_:DATE", "f1_:DATE", "f2_:DATE", "f3_:DATE"], "rows": [["2024-01-01", "2024-01-01", "2024-01-05", "2024-01-05"]]}
 {"sql": "SELECT PARSE_DATE('%Y-W%V-%u', '2025-W01-1'), PARSE_DATE('%Y-W%V-%u', '2024-W10-3'), PARSE_DATE('%G-W%V-%u', '2025-W01-1')", "schema": ["f0_:DATE", "f1_:DATE", "f2_:DATE"], "rows": [["2025-01-01", "2024-01-01", "2024-12-30"]]}
@@ -441,8 +442,10 @@
 {"sql": "SELECT DATE '9999-12-31' + 1", "error": "Overflow in DATE + INT64 operator.", "position": ""}
 {"sql": "SELECT DATE '0001-01-01' - 1", "error": "Overflow in DATE - INT64 operator.", "position": ""}
 {"sql": "SELECT CAST('2024 005' AS DATE FORMAT 'YYYY DDD'), CAST('10:05 pm' AS TIME FORMAT 'HH:MI AM'), CAST('10:05:06.12' AS TIME FORMAT 'HH24:MI:SS.FF2'), CAST('024' AS DATE FORMAT 'YYY')", "error": "Format element 'DDD' is not supported for parsing", "position": ""}
+{"sql": "SELECT CAST('54245' AS TIME FORMAT 'SSSSS')", "schema": ["f0_:TIME"], "rows": [["15:04:05"]]}
 {"sql": "SELECT CAST('2024-01-05 10:00 +05:30' AS TIMESTAMP FORMAT 'YYYY-MM-DD HH24:MI TZH:TZM')", "schema": ["f0_:TIMESTAMP"], "rows": [["1.704429E9"]]}
 {"sql": "SELECT MOD(NUMERIC '5.5', 1.5), DIV(NUMERIC '5', 1.5)", "schema": ["f0_:NUMERIC", "f1_:NUMERIC"], "rows": [["1", "3"]]}
+{"sql": "SELECT POW(NUMERIC '2', 0.5), BIGNUMERIC '1' + 0.12345678901234567890123", "schema": ["f0_:NUMERIC", "f1_:BIGNUMERIC"], "rows": [["1.414213562", "1.12345678901234567890123"]]}
 {"sql": "SELECT DIV(5, 0)", "error": "division by zero: 5 / 0", "position": ""}
 {"sql": "SELECT DIV(NUMERIC '5', 0)", "error": "division by zero: DIV(5, 0)", "position": ""}
 {"sql": "SELECT DIV(5.5, 2)", "error": "No matching signature for function DIV", "position": "1:8"}
@@ -472,6 +475,7 @@
 {"sql": "SELECT EDIT_DISTANCE('abc', 'x', max_distance=>-1)", "error": "max_distance must be non-negative; error in EDIT_DISTANCE expression", "position": ""}
 {"sql": "SELECT EDIT_DISTANCE('abc', 'x', max_distance=>NULL), EDIT_DISTANCE('abc', 'xyz', max_distance=>0)", "schema": ["f0_:INTEGER", "f1_:INTEGER"], "rows": [[null, "0"]]}
 {"sql": "SELECT APPROX_TOP_COUNT(x, 0) FROM UNNEST([1]) x", "error": "Argument 2 to APPROX_TOP_COUNT must be at least 1", "position": "1:28"}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 2), APPROX_TOP_SUM(x, 1, 2) FROM UNNEST([3,1,2]) x", "schema": ["f0_:RECORD[]", "f1_:RECORD[]"], "rows": [[[["3", "1"], ["2", "1"]], [["3", "1"], ["1", "1"]]]]}
 {"sql": "SELECT APPROX_TOP_SUM(x, NUMERIC '1.5', 2) FROM UNNEST([3,3]) x", "schema": ["f0_:RECORD[]"], "rows": [[[["3", "3"]]]]}
 {"sql": "SELECT NORMALIZE_AND_CASEFOLD('ıẞꭰᏸŉ'), NORMALIZE(b'a')", "error": "No matching signature for function NORMALIZE", "position": "1:41"}
 {"sql": "SELECT NORMALIZE_AND_CASEFOLD('ıẞꭰᏸŉ'), NORMALIZE_AND_CASEFOLD('ᾳΐ')", "schema": ["f0_:STRING", "f1_:STRING"], "rows": [["ıssᎠᏰʼn", "αιΐ"]]}
@@ -607,6 +611,7 @@
 {"sql": "SELECT MAX(x) FROM UNNEST([STRUCT(STRUCT(1 AS a) AS x)]);", "error": "MAX is not defined for arguments of type STRUCT<a INT64>", "position": "1:8"}
 {"sql": "SELECT ARRAY_AGG(1 ORDER BY x) FROM UNNEST([STRUCT([1] AS x)]);", "error": "ORDER BY does not support expressions of type ARRAY<INT64>", "position": "1:29"}
 {"sql": "SELECT 1 IN UNNEST([1,2]), [1] IN ([1]);", "error": "IN is not defined for arguments of type ARRAY<INT64>", "position": "1:32"}
+{"sql": "SELECT IF(FALSE, [1] = [1], FALSE);", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:18"}
 {"sql": "SELECT DISTINCT 1;", "error": "Query without FROM clause cannot use SELECT DISTINCT", "position": "1:1"}
 {"sql": "SELECT DISTINCT 1 AS a ORDER BY a;", "error": "Query without FROM clause cannot use SELECT DISTINCT", "position": "1:1"}
 {"sql": "SELECT 1 AS a ORDER BY a;", "error": "Query without FROM clause cannot have an ORDER BY clause", "position": "1:15"}
@@ -672,6 +677,11 @@
 {"sql": "SELECT NET.REG_DOMAIN('https://a.example.co.uk/x'), NET.PUBLIC_SUFFIX('a.co.uk');", "schema": ["f0_:STRING", "f1_:STRING"], "rows": [["example.co.uk", "co.uk"]]}
 {"sql": "SELECT CAST(1.0 AS JSON);", "error": "Invalid cast from FLOAT64 to JSON", "position": "1:13"}
 {"sql": "SELECT FORMAT('%s', NULL);", "error": "Invalid type for argument 2 to FORMAT; Expected STRING; Got INT64", "position": "1:8"}
+{"sql": "SELECT [CAST(NULL AS ARRAY<INT64>)] IS NULL;", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "position": "1:9"}
+{"sql": "SELECT FORMAT_TIMESTAMP('%6f', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["   %6f"]]}
+{"sql": "SELECT CAST('54245' AS TIME FORMAT 'SSSSS');", "schema": ["f0_:TIME"], "rows": [["15:04:05"]]}
+{"sql": "SELECT BIGNUMERIC '1' + 0.12345678901234567890123;", "schema": ["f0_:BIGNUMERIC"], "rows": [["1.12345678901234567890123"]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 2) FROM UNNEST([3,1,2]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["3", "1"], ["2", "1"]]]]}
 {"sql": "SELECT f1 FROM (SELECT 1 AS f1) QUALIFY QUALIFY ROW_NUMBER() OVER (ORDER BY f1) = 1;", "error": "Syntax error: Unexpected keyword QUALIFY", "position": "1:41"}
 {"sql": "SELECT f1 FROM (SELECT 1 AS f1) AS QUALIFY;", "error": "Syntax error: Unexpected keyword QUALIFY", "position": "1:36"}
 {"sql": "SELECT CAST(INTERVAL '1-2 3 4:5:6.123456789' YEAR TO SECOND AS STRING);", "schema": ["f0_:STRING"], "rows": [["1-2 3 4:5:6.123456789"]]}
@@ -735,6 +745,7 @@
 {"sql": "SELECT TIMESTAMP_ADD(TIMESTAMP '2024-01-01 00:00:00+00', INTERVAL '0.5' SECOND);", "error": "Could not cast literal \"0.5\" to type INT64", "position": "1:67"}
 {"sql": "SELECT TIMESTAMP_SUB(TIMESTAMP '2024-01-01 00:00:00+00', INTERVAL '0:0:0.5' HOUR TO SECOND);", "error": "INTERVAL argument only support single date part field.", "position": "1:58"}
 {"sql": "SELECT CAST('PT0.S' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT0.S'", "position": ""}
+{"sql": "SELECT CAST('PT.5S' AS INTERVAL), CAST('0:0:.5' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT.5S': Unexpected '.'", "position": ""}
 {"sql": "SELECT CAST('nope' AS INTERVAL);", "error": "Invalid INTERVAL value 'nope'", "position": ""}
 {"sql": "SELECT INTERVAL 99999999999 HOUR;", "error": "Interval field nanoseconds '359999999996400000000000' is out of range -316224000000000000000 to 316224000000000000000; error in INTERVAL expression", "our_wording": true}
 {"sql": "SELECT INTERVAL '0:0:0.000001999' HOUR TO SECOND + TIMESTAMP '2024-01-01 00:00:00+00';", "error": "Operation results in TIMESTAMP with nanoseconds precision", "position": ""}
@@ -816,6 +827,7 @@
 {"sql": "SELECT CAST(JSON '1' AS JSON);", "schema": ["f0_:JSON"], "rows": [["1"]]}
 {"sql": "SELECT SAFE_CAST(1 AS JSON);", "error": "Invalid cast from INT64 to JSON", "position": "1:18"}
 {"sql": "SELECT CAST(JSON '1' AS INT64);", "error": "Invalid cast from JSON to INT64", "position": "1:13"}
+{"sql": "SELECT CAST(JSON '\"a\"' AS STRING);", "error": "Invalid cast from JSON to STRING", "position": "1:13"}
 {"sql": "SELECT FORMAT('%d', NULL), FORMAT('%t', NULL), FORMAT('%T', NULL);", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING"], "rows": [[null, "NULL", "NULL"]]}
 {"sql": "SELECT FORMAT('%f', NULL);", "error": "Invalid type for argument 2 to FORMAT; Expected FLOAT64; Got INT64", "position": "1:8"}
 {"sql": "SELECT FORMAT('%s', CAST(NULL AS STRING));", "schema": ["f0_:STRING"], "rows": [[null]]}
@@ -823,15 +835,30 @@
 {"sql": "SELECT FORMAT('%P', NULL);", "error": "Invalid type for argument 2 to FORMAT; Expected JSON; Got INT64", "position": "1:8"}
 {"sql": "SELECT EXTRACT(NANOSECOND FROM DATETIME '2024-01-01 01:02:03.123456'), EXTRACT(NANOSECOND FROM TIMESTAMP '2024-01-01 01:02:03.123456+00');", "schema": ["f0_:INTEGER", "f1_:INTEGER"], "rows": [["123456000", "123456000"]]}
 {"sql": "SELECT EXTRACT(NANOSECOND FROM DATE '2024-01-01');", "error": "EXTRACT from DATE does not support the NANOSECOND date part", "position": "1:8"}
-{"sql": "SELECT CAST('86400' AS TIME FORMAT 'SSSSS');", "error": "Failed to parse input timestamp string at 0 with format element 'SSSSS'", "our_wording": true}
-{"sql": "SELECT CAST('54245 04' AS TIME FORMAT 'SSSSS MI');", "error": "Format element in category MINUTE ('MI') and format element 'SSSSS' cannot exist simultaneously", "our_wording": true}
+{"sql": "SELECT FORMAT_TIMESTAMP('%3f', TIMESTAMP '2024-07-05 13:04:05.5 UTC'), FORMAT_TIMESTAMP('%6f|%1f|%9f', TIMESTAMP '2024-07-05 13:04:05.5 UTC'), FORMAT_TIMESTAMP('%f', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING"], "rows": [["%3f", "   %6f|%1f|      %9f", "%f"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%6Y|%6m|%3q|%10d|%2H', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["002024|000007|%3q|0000000005|13"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%-d|%_d|%05d|%^a|%#a|%-6d', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["5| 5|00005|FRI|FRI|     5"]]}
+{"sql": "SELECT FORMAT_DATE('%6f|%5q', DATE '2024-07-05'), FORMAT_TIME('%6f|%5q', TIME '01:02:03'), FORMAT_DATETIME('%6f|%5q', DATETIME '2024-07-05 01:02:03');", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING"], "rows": [["   %6f|  %5q", "   %6f|  %5q", "   %6f|  %5q"]]}
+{"sql": "SELECT CAST('54245' AS TIME FORMAT 'SSSSS'), CAST('00000' AS TIME FORMAT 'SSSSS');", "schema": ["f0_:TIME", "f1_:TIME"], "rows": [["15:04:05", "00:00:00"]]}
+{"sql": "SELECT CAST('86400' AS TIME FORMAT 'SSSSS');", "error": "Failed to parse input timestamp string at 0 with format element 'SSSSS'", "position": ""}
+{"sql": "SELECT CAST('54245 04' AS TIME FORMAT 'SSSSS MI');", "error": "Format element in category MINUTE ('MI') and format element 'SSSSS' cannot exist simultaneously", "position": ""}
+{"sql": "SELECT CAST('2024-01-01 54245' AS DATETIME FORMAT 'YYYY-MM-DD SSSSS');", "schema": ["f0_:DATETIME"], "rows": [["2024-01-01T15:04:05"]]}
+{"sql": "SELECT CAST('2024-01-01 54245' AS TIMESTAMP FORMAT 'YYYY-MM-DD SSSSS');", "schema": ["f0_:TIMESTAMP"], "rows": [["1.704121445E9"]]}
 {"sql": "SELECT CAST(TIME '15:04:05' AS STRING FORMAT 'SSSSS');", "schema": ["f0_:STRING"], "rows": [["54245"]]}
-{"sql": "SELECT [CAST(NULL AS ARRAY<INT64>)];", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "our_wording": true}
-{"sql": "SELECT [[1]];", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "our_wording": true}
-{"sql": "SELECT ARRAY(SELECT [1]);", "error": "Cannot use array subquery with column of type ARRAY<INT64> because nested arrays are not supported", "our_wording": true}
+{"sql": "SELECT [CAST(NULL AS ARRAY<INT64>)];", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "position": "1:9"}
+{"sql": "SELECT [[1]];", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "position": "1:9"}
+{"sql": "SELECT ARRAY(SELECT [1]);", "error": "Cannot use array subquery with column of type ARRAY<INT64> because nested arrays are not supported", "position": "1:8"}
 {"sql": "SELECT ARRAY_AGG([1]);", "error": "The argument to ARRAY_AGG must not be an array type but was ARRAY<INT64>", "our_wording": true}
+{"sql": "SELECT FALSE AND [1] = [1];", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:18"}
+{"sql": "SELECT CASE WHEN FALSE THEN [1] < [2] END;", "error": "Less than is not defined for arguments of type ARRAY<INT64>", "position": "1:29"}
+{"sql": "SELECT COALESCE(TRUE, [1] = [1]);", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:23"}
+{"sql": "SELECT [1] = [1] FROM UNNEST(ARRAY<INT64>[]);", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:8"}
+{"sql": "SELECT BIGNUMERIC '1' + 0.12345678901234567890123, 0.12345678901234567890123 + BIGNUMERIC '1', BIGNUMERIC '1' * 0.12345678901234567890123;", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC", "f2_:BIGNUMERIC"], "rows": [["1.12345678901234567890123", "1.12345678901234567890123", "0.12345678901234567890123"]]}
+{"sql": "SELECT BIGNUMERIC '1' = 1.00000000000000000000001, BIGNUMERIC '0.12345678901234567890123' = 0.12345678901234567890123;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["false", "true"]]}
 {"sql": "SELECT NUMERIC '1' + 0.1234567891234;", "schema": ["f0_:NUMERIC"], "rows": [["1.123456789"]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 3) FROM UNNEST([1,2,3,4,5]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["5", "1"], ["4", "1"], ["3", "1"]]]]}
 {"sql": "SELECT APPROX_TOP_COUNT(x, 3) FROM UNNEST([5,4,3,2,1]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["5", "1"], ["4", "1"], ["3", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 2) FROM UNNEST(['b','a','c']) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["c", "1"], ["b", "1"]]]]}
 {"sql": "SELECT APPROX_TOP_COUNT(x, 10) FROM UNNEST([3,1,2,1]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["1", "2"], ["3", "1"], ["2", "1"]]]]}
 {"sql": "SELECT APPROX_TOP_SUM(x, 1, 2) FROM UNNEST([3,1,2]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["3", "1"], ["1", "1"]]]]}
 {"sql": "BEGIN TRANSACTION; BEGIN TRANSACTION;", "error": "Cannot begin a nested transaction in an active transaction", "position": "1:20"}
@@ -850,6 +877,7 @@
 {"sql": "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL ' 5 ' DAY);", "schema": ["f0_:DATE"], "rows": [["2024-01-06"]]}
 {"sql": "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL '0x10' DAY);", "schema": ["f0_:DATE"], "rows": [["2024-01-17"]]}
 {"sql": "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL NULL DAY);", "schema": ["f0_:DATE"], "rows": [[null]]}
+{"sql": "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL CAST('5' AS STRING) DAY);", "schema": ["f0_:DATE"], "rows": [["2024-01-06"]]}
 {"sql": "SELECT DATE_ADD(DATE '2024-01-01', NULL);", "error": "Expected INTERVAL expression", "position": "1:36"}
 {"sql": "SELECT DATE_ADD(DATE '2024-01-01', 5);", "error": "Expected INTERVAL expression", "position": "1:36"}
 {"sql": "SELECT GENERATE_DATE_ARRAY(DATE '2024-01-01', DATE '2024-01-05', INTERVAL '2' DAY);", "schema": ["f0_:DATE[]"], "rows": [[["2024-01-01", "2024-01-03", "2024-01-05"]]]}
@@ -858,6 +886,7 @@
 {"sql": "SELECT GENERATE_TIMESTAMP_ARRAY(TIMESTAMP '2024-01-01 00:00:00+00', TIMESTAMP '2024-01-01 00:00:01+00', INTERVAL '0:0:1' HOUR TO SECOND);", "error": "INTERVAL argument only support single date part field.", "position": "1:105"}
 {"sql": "SELECT TIMESTAMP_BUCKET(TIMESTAMP '2024-01-01 00:00:01+00', INTERVAL '0:0:5' HOUR TO SECOND);", "schema": ["f0_:TIMESTAMP"], "rows": [["1.7040672E9"]]}
 {"sql": "SELECT SAFE.DATE_ADD(DATE '2024-01-01', INTERVAL 'x' DAY);", "error": "Could not cast literal \"x\" to type INT64", "position": "1:50"}
+{"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-01', INTERVAL '1' HOUR);", "error": "TIMESTAMP_ADD does not support the HOUR date part when the argument is DATE type", "position": "1:8"}
 {"sql": "SELECT DATE '2024-01-01' + INTERVAL '0.5' SECOND;", "schema": ["f0_:DATETIME"], "rows": [["2024-01-01T00:00:00.500000"]]}
 {"sql": "SELECT INTERVAL 1 DAY * 2, 2 * INTERVAL 1 DAY, INTERVAL 3 DAY / 2;", "schema": ["f0_:INTERVAL", "f1_:INTERVAL", "f2_:INTERVAL"], "rows": [["0-0 2 0:0:0", "0-0 2 0:0:0", "0-0 1 12:0:0"]]}
 {"sql": "SELECT 1.5 * INTERVAL 1 DAY;", "error": "No matching signature for operator *", "position": "1:8"}
@@ -954,3 +983,216 @@
 {"sql": "SELECT ABS();", "error": "No matching signature for function ABS with no arguments", "our_wording": true}
 {"sql": "SELECT ABS(1, 2);", "error": "No matching signature for function ABS", "our_wording": true}
 {"sql": "SELECT PARSE_DATE('%Y');", "error": "No matching signature for function PARSE_DATE", "our_wording": true}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 5) FROM UNNEST([2,NULL,1,NULL,2,1]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["2", "2"], ["1", "2"], [null, "2"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 5) FROM UNNEST([NULL,1,3]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["3", "1"], ["1", "1"], [null, "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 9) FROM UNNEST(['b','B','é','a','Z','10','9']) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["é", "1"], ["b", "1"], ["a", "1"], ["Z", "1"], ["B", "1"], ["9", "1"], ["10", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 9) FROM UNNEST([1.5,-2.0,0.0,10.0]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["10.0", "1"], ["1.5", "1"], ["0.0", "1"], ["-2.0", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 9) FROM UNNEST([TRUE,FALSE]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["true", "1"], ["false", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 9) FROM UNNEST([DATE '2024-01-01',DATE '2023-01-01',DATE '2025-01-01']) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["2025-01-01", "1"], ["2024-01-01", "1"], ["2023-01-01", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 9) FROM UNNEST([b'a',b'c',b'b']) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["Yw==", "1"], ["Yg==", "1"], ["YQ==", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 9) FROM UNNEST([NUMERIC '1',NUMERIC '3',NUMERIC '2']) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["3", "1"], ["2", "1"], ["1", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 4) FROM UNNEST(GENERATE_ARRAY(1,200)) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["200", "1"], ["199", "1"], ["198", "1"], ["197", "1"]]]]}
+{"sql": "SELECT g, APPROX_TOP_COUNT(x, 2) FROM UNNEST([STRUCT(1 AS g, 5 AS x),(1,7),(1,6),(2,1),(2,2),(2,3)]) GROUP BY g ORDER BY g;", "schema": ["g:INTEGER", "f0_:RECORD[]"], "rows": [["1", [["5", "1"], ["7", "1"]]], ["2", [["1", "1"], ["2", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, 1, 5) FROM UNNEST([1,2,3,4,5]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["1", "1"], ["2", "1"], ["3", "1"], ["4", "1"], ["5", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, 1, 5) FROM UNNEST([5,4,3,2,1]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["5", "1"], ["4", "1"], ["3", "1"], ["2", "1"], ["1", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, 1, 5) FROM UNNEST([3,1,2]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["3", "1"], ["1", "1"], ["2", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, 1, 2) FROM UNNEST([2,3,1,4]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["2", "1"], ["3", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, 1, 5) FROM UNNEST(['b','a','c']) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["b", "1"], ["a", "1"], ["c", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, 1, 5) FROM UNNEST([2,NULL,1]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["2", "1"], [null, "1"], ["1", "1"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, 1.5, 5) FROM UNNEST([2,3,1]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["2", "1.5"], ["3", "1.5"], ["1", "1.5"]]]]}
+{"sql": "SELECT APPROX_TOP_SUM(x, w, 5) FROM UNNEST([STRUCT(1 AS x, 2 AS w),(2,1),(2,1),(3,2)]);", "schema": ["f0_:RECORD[]"], "rows": [[[["1", "2"], ["2", "2"], ["3", "2"]]]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%10Y|%10B|%10A|%3b|%10p|%10F|%10T|%12D|%10R|%25c|%10x|%12X', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["0000002024|      July|    Friday|Jul|        PM|2024-07-05|  13:04:05|    07/05/24|     13:04| Fri Jul  5 13:04:05 2024|  07/05/24|    13:04:05"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%5e|%5k|%5l|%5I|%5j|%5y|%5C|%5u|%5w|%5U|%5V|%5W|%6G|%5g|%5M|%5S|%12s|%5Q', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["    5|   13|    1|00001|00187|00024|00020|00005|00005|00026|00027|00027|002024|00024|00004|00005|  1720213445|  %5Q"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%8z|%8Z|%5n|%5t|%5%|%8h|%4P|%12r|%12v|%8+', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["       +00000000|     PST|    \n|    \t|    %|     Jul|  pm| 01:04:05 PM|        %12v|     %8+"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%-m|%-H|%-I|%-M|%-S|%-j|%-y|%-Y|%-e|%-k|%-l|%-U|%-V|%-C', TIMESTAMP '0924-01-05 03:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["1|3|3|4|5|5|24|924|5|3|3|1|1|9"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%_m|%_H|%_I|%_M|%_S|%_j|%_y|%_Y|%_e|%_k|%_U|%_V|%_C', TIMESTAMP '0924-01-05 03:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [[" 1| 3| 3| 4| 5|  5|24|924| 5| 3| 1| 1|9"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%0e|%0k|%0l|%05B|%010A|%0Y|%_10Y|%_10B|%-10B|%-10d|%^B|%^p|%#p|%#B|%#Z|%^10b|%#10a', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["05|13|01|0July|0000Friday|2024|      2024|      July|      July|         5|JULY|PM|pm|JULY|pst|       JUL|       FRI"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%6E|%6E4S|%6E*S|%6Ez|%6Ey|%6OS|%-E4Y|%6E3S|%06Ez', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["  %6E|  %6E4S|  %6E*S|     +000000|000024|000005|%-E4Y|  %6E3S|00000+000000"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%5J|%5L|%5N|%5i|%5o|%5K|%:|%|a%5', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["  %5J|  %5L|  %5N|  %5i|  %5o|  %5K|%:|%|a   %5"]]}
+{"sql": "SELECT FORMAT_DATE('%6Y|%-d|%_d|%^b|%10B|%05H|%5S', DATE '2024-07-05'), FORMAT_TIME('%5H|%-M|%_S|%6Y|%5d', TIME '01:02:03'), FORMAT_DATETIME('%6Y|%-d|%5H|%5Z|%8z', DATETIME '2024-07-05 01:02:03');", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING"], "rows": [["002024|5| 5|JUL|      July|%05H|%5S", "00001|2| 3|%6Y|%5d", "002024|5|00001|%5Z|%8z"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%1Y|%1B|%1d|%2j|%0d|%00d|%-05d|%0-5d|%_05d|%^#a|%#^a', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["2024|July|05|187|05|05|00005|    5|00005|FRI|FRI"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%5h|%5b|%5a|%^5h|%#h|%#A|%#P|%^P|%^c|%^x|%^F|%^T', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["  Jul|  Jul|  Fri|  JUL|JUL|FRIDAY|pm|pm|FRI JUL  5 13:04:05 2024|07/05/24|2024-07-05|13:04:05"]]}
+{"sql": "SELECT PARSE_DATE('%6Y-%m-%d', '002024-07-05');", "error": "Failed to parse input string \"002024-07-05\"", "position": ""}
+{"sql": "SELECT CAST('86399' AS TIME FORMAT 'SSSSS');", "schema": ["f0_:TIME"], "rows": [["23:59:59"]]}
+{"sql": "SELECT CAST('5' AS TIME FORMAT 'SSSSS');", "schema": ["f0_:TIME"], "rows": [["00:00:05"]]}
+{"sql": "SELECT CAST('054245' AS TIME FORMAT 'SSSSS');", "error": "Illegal non-space trailing data '5' in timestamp string", "position": ""}
+{"sql": "SELECT CAST('54245 03' AS TIME FORMAT 'SSSSS HH12');", "error": "Format element in category MERIDIAN_INDICATOR is required when format element 'HH12' exists", "position": ""}
+{"sql": "SELECT CAST('54245 13' AS TIME FORMAT 'SSSSS HH24');", "error": "Format element in category HOUR ('HH24') and format element 'SSSSS' cannot exist simultaneously", "position": ""}
+{"sql": "SELECT CAST('54245 05' AS TIME FORMAT 'SSSSS SS');", "error": "Format elements 'SSSSS' and 'SS' cannot exist simultaneously", "position": ""}
+{"sql": "SELECT CAST('54245 05' AS TIME FORMAT 'SS SSSSS');", "error": "Format elements 'SSSSS' and 'SS' cannot exist simultaneously", "position": ""}
+{"sql": "SELECT CAST('54245 PM' AS TIME FORMAT 'SSSSS AM');", "error": "Format element 'AM' is not supported for parsing", "position": ""}
+{"sql": "SELECT CAST('54245.123' AS TIME FORMAT 'SSSSS.FF3');", "schema": ["f0_:TIME"], "rows": [["15:04:05.123000"]]}
+{"sql": "SELECT CAST('54245 54245' AS TIME FORMAT 'SSSSS SSSSS');", "error": "Format element 'SSSSS' appears more than once in the format string", "position": ""}
+{"sql": "SELECT CAST('2024-01-01' AS DATE FORMAT 'SSSSS');", "error": "Format element in category SECOND ('SSSSS') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('54245' AS DATE FORMAT 'SSSSS');", "error": "Format element in category SECOND ('SSSSS') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('abc' AS TIME FORMAT 'SSSSS');", "error": "Failed to parse input timestamp string at 0 with format element 'SSSSS'", "position": ""}
+{"sql": "SELECT CAST('54245' AS DATETIME FORMAT 'SSSSS') IS NULL;", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT CAST('20240101 54245 +02:00' AS TIMESTAMP FORMAT 'YYYYMMDD SSSSS TZH:TZM');", "schema": ["f0_:TIMESTAMP"], "rows": [["1.704114245E9"]]}
+{"sql": "SELECT SAFE_CAST('99999' AS TIME FORMAT 'SSSSS');", "schema": ["f0_:TIME"], "rows": [[null]]}
+{"sql": "SELECT CAST(JSON 'true' AS BOOL);", "error": "Invalid cast from JSON to BOOL", "position": "1:13"}
+{"sql": "SELECT CAST(JSON '1.5' AS FLOAT64);", "error": "Invalid cast from JSON to FLOAT64", "position": "1:13"}
+{"sql": "SELECT SAFE_CAST(JSON '\"a\"' AS STRING);", "error": "Invalid cast from JSON to STRING", "position": "1:18"}
+{"sql": "SELECT CAST(JSON '[1]' AS ARRAY<INT64>);", "error": "Invalid cast from JSON to ARRAY<INT64>", "position": "1:13"}
+{"sql": "SELECT CAST(CAST(NULL AS JSON) AS STRING);", "error": "Invalid cast from JSON to STRING", "position": "1:13"}
+{"sql": "SELECT CAST(j AS STRING) FROM UNNEST([JSON '1']) j WHERE FALSE;", "error": "Invalid cast from JSON to STRING", "position": "1:13"}
+{"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-01', INTERVAL 1 DAY);", "schema": ["f0_:DATETIME"], "rows": [["2024-01-02T00:00:00"]]}
+{"sql": "SELECT TIMESTAMP_SUB(DATE '2024-01-01', INTERVAL 1 DAY);", "schema": ["f0_:DATETIME"], "rows": [["2023-12-31T00:00:00"]]}
+{"sql": "SELECT TIMESTAMP_SUB(DATE '2024-01-01', INTERVAL 1 HOUR);", "error": "TIMESTAMP_SUB does not support the HOUR date part when the argument is DATE type", "position": "1:8"}
+{"sql": "SELECT TIMESTAMP_ADD(DATETIME '2024-01-01 00:00:00', INTERVAL 1 HOUR);", "schema": ["f0_:DATETIME"], "rows": [["2024-01-01T01:00:00"]]}
+{"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-01', INTERVAL 1 HOUR);", "error": "TIMESTAMP_ADD does not support the HOUR date part when the argument is DATE type", "position": "1:8"}
+{"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-01', INTERVAL '1' DAY);", "schema": ["f0_:DATETIME"], "rows": [["2024-01-02T00:00:00"]]}
+{"sql": "SELECT TIMESTAMP_ADD('2024-01-01', INTERVAL '1' HOUR);", "schema": ["f0_:TIMESTAMP"], "rows": [["1.7040708E9"]]}
+{"sql": "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL CAST('x' AS STRING) DAY);", "error": "Could not cast \"x\" to type INT64", "position": "1:45"}
+{"sql": "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL s DAY) FROM UNNEST(['1','2']) s;", "error": "Interval value must be coercible to INT64 type", "position": "1:45"}
+{"sql": "SELECT INTERVAL CAST('5' AS STRING) DAY;", "schema": ["f0_:INTERVAL"], "rows": [["0-0 5 0:0:0"]]}
+{"sql": "SELECT INTERVAL CAST('1-2' AS STRING) YEAR TO MONTH;", "schema": ["f0_:INTERVAL"], "rows": [["1-2 0 0:0:0"]]}
+{"sql": "SELECT TIMESTAMP_ADD(TIMESTAMP '2024-01-01', INTERVAL CAST('5' AS STRING) HOUR);", "schema": ["f0_:TIMESTAMP"], "rows": [["1.7040852E9"]]}
+{"sql": "SELECT DATE '2024-01-01' + INTERVAL CAST('5' AS STRING) DAY;", "schema": ["f0_:DATETIME"], "rows": [["2024-01-06T00:00:00"]]}
+{"sql": "SELECT CAST('PT.5S' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT.5S': Unexpected '.'", "position": ""}
+{"sql": "SELECT CAST('0:0:.5' AS INTERVAL);", "error": "Invalid INTERVAL value '0:0:.5'", "position": ""}
+{"sql": "SELECT CAST('PT5.S' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT5.S'", "position": ""}
+{"sql": "SELECT CAST('PT-.5S' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT-.5S': Expected number at '.'", "position": ""}
+{"sql": "SELECT CAST('PT1.5S' AS INTERVAL), CAST('PT0.5S' AS INTERVAL), CAST('PT-0.5S' AS INTERVAL);", "schema": ["f0_:INTERVAL", "f1_:INTERVAL", "f2_:INTERVAL"], "rows": [["0-0 0 0:0:1.500", "0-0 0 0:0:0.500", "0-0 0 -0:0:0.500"]]}
+{"sql": "SELECT CAST('P.5D' AS INTERVAL);", "error": "Invalid INTERVAL value 'P.5D': Unexpected '.'", "position": ""}
+{"sql": "SELECT CAST('0:0:5.' AS INTERVAL);", "error": "Invalid INTERVAL value '0:0:5.'", "position": ""}
+{"sql": "SELECT INTERVAL '.5' SECOND;", "schema": ["f0_:INTERVAL"], "rows": [["0-0 0 0:0:0.500"]]}
+{"sql": "SELECT INTERVAL '5.' SECOND;", "error": "Invalid INTERVAL value '5.'", "position": "1:8"}
+{"sql": "SELECT 1 IN (1, 2) OR [1] = [1];", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:23"}
+{"sql": "SELECT TRUE OR [1] != [1];", "error": "Inequality is not defined for arguments of type ARRAY<INT64>", "position": "1:16"}
+{"sql": "SELECT IF(TRUE, 1, IF([1] > [1], 1, 2));", "error": "Greater than is not defined for arguments of type ARRAY<INT64>", "position": "1:23"}
+{"sql": "SELECT IFNULL(1, IF([1] = [2], 1, 2));", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:21"}
+{"sql": "SELECT [STRUCT(1 AS a)] = [STRUCT(1 AS a)] FROM UNNEST([1]) WHERE FALSE;", "error": "Equality is not defined for arguments of type ARRAY<STRUCT<a INT64>>", "position": "1:8"}
+{"sql": "SELECT a = a FROM (SELECT [1] AS a) WHERE FALSE;", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:8"}
+{"sql": "SELECT x FROM UNNEST([1]) x WHERE FALSE AND [1] = [1];", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:45"}
+{"sql": "SELECT FALSE AND [1] IN ([1]);", "error": "IN is not defined for arguments of type ARRAY<INT64>", "position": "1:22"}
+{"sql": "SELECT FALSE AND [1] BETWEEN [1] AND [2];", "error": "BETWEEN is not defined for arguments of type ARRAY<INT64>", "position": "1:22"}
+{"sql": "SELECT FALSE AND JSON '1' = JSON '1';", "error": "Equality is not defined for arguments of type JSON", "position": "1:18"}
+{"sql": "SELECT FALSE AND STRUCT([1] AS a) = STRUCT([1] AS a);", "error": "Equality is not defined for arguments of type STRUCT<a ARRAY<INT64>>", "position": "1:18"}
+{"sql": "SELECT CASE WHEN TRUE THEN 1 ELSE ABS('a') END;", "error": "No matching signature for function ABS", "our_wording": true}
+{"sql": "SELECT [[1],[2]];", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "position": "1:9"}
+{"sql": "SELECT ARRAY_AGG([1]) FROM UNNEST([1]);", "error": "The argument to ARRAY_AGG must not be an array type but was ARRAY<INT64>", "position": "1:8"}
+{"sql": "SELECT [ARRAY<INT64>[]];", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "position": "1:9"}
+{"sql": "SELECT [CAST(NULL AS ARRAY<STRING>)];", "error": "Cannot construct array with element type ARRAY<STRING> because nested arrays are not supported", "position": "1:9"}
+{"sql": "SELECT BIGNUMERIC '1' - 0.12345678901234567890123, 0.12345678901234567890123 - BIGNUMERIC '1', BIGNUMERIC '1' / 0.12345678901234567890123;", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC", "f2_:BIGNUMERIC"], "rows": [["0.87654321098765432109877", "-0.87654321098765432109877", "8.1000000729000006633903057361254495222"]]}
+{"sql": "SELECT NUMERIC '1' + 0.12345678901234567890123;", "schema": ["f0_:NUMERIC"], "rows": [["1.123456789"]]}
+{"sql": "SELECT NUMERIC '1' + 0.1234567891;", "schema": ["f0_:NUMERIC"], "rows": [["1.123456789"]]}
+{"sql": "SELECT NUMERIC '1' = 1.00000000000000000000001, NUMERIC '1' < 1.00000000000000000000001;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "false"]]}
+{"sql": "SELECT BIGNUMERIC '1' + 0.123456789012345678901234567890123456789012345;", "schema": ["f0_:BIGNUMERIC"], "rows": [["1.12345678901234567890123456789012345679"]]}
+{"sql": "SELECT BIGNUMERIC '1' + -0.12345678901234567890123;", "schema": ["f0_:BIGNUMERIC"], "rows": [["0.87654321098765432109877"]]}
+{"sql": "SELECT BIGNUMERIC '1' + 1e-30, BIGNUMERIC '1' + 1.5e2;", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC"], "rows": [["1.000000000000000000000000000001", "151"]]}
+{"sql": "SELECT BIGNUMERIC '1' IN (1.00000000000000000000001, 2.0), BIGNUMERIC '1' BETWEEN 0.99999999999999999999999 AND 1.00000000000000000000001;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["false", "true"]]}
+{"sql": "SELECT COALESCE(BIGNUMERIC '1', 0.12345678901234567890123), IF(FALSE, BIGNUMERIC '1', 0.12345678901234567890123), GREATEST(BIGNUMERIC '0', 0.12345678901234567890123);", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC", "f2_:BIGNUMERIC"], "rows": [["1", "0.12345678901234567890123", "0.12345678901234567890123"]]}
+{"sql": "SELECT CAST(0.12345678901234567890123 AS BIGNUMERIC), [BIGNUMERIC '1', 0.12345678901234567890123];", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC[]"], "rows": [["0.12345678901234567890123", ["1", "0.12345678901234567890123"]]]}
+{"sql": "SELECT b + 0.12345678901234567890123 FROM (SELECT BIGNUMERIC '1' AS b);", "schema": ["f0_:BIGNUMERIC"], "rows": [["1.12345678901234567890123"]]}
+{"sql": "SELECT b FROM (SELECT BIGNUMERIC '1' AS b) WHERE b < 1.00000000000000000000001;", "schema": ["b:BIGNUMERIC"], "rows": [["1"]]}
+{"sql": "SELECT SUM(BIGNUMERIC '1' * 0.12345678901234567890123), ROUND(BIGNUMERIC '1' + 0.12345678901234567890123, 20);", "error": "Aggregate function SUM not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT POW(BIGNUMERIC '2', 0.12345678901234567890123), MOD(BIGNUMERIC '1', 0.12345678901234567890123), DIV(BIGNUMERIC '1', 0.12345678901234567890123);", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC", "f2_:BIGNUMERIC"], "rows": [["1.08934187035800504897097249242941001618", "0.01234568790123456879016", "8"]]}
+{"sql": "CREATE TEMP TABLE t (b BIGNUMERIC); INSERT t VALUES (0.12345678901234567890123); UPDATE t SET b = 0.98765432109876543210987 WHERE b = 0.12345678901234567890123; SELECT * FROM t;", "schema": ["b:BIGNUMERIC"], "rows": [["0.98765432109876543210987"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%Ey|%OS|%Od|%EY|%Ec|%15F|%012s|%-z|%_z|%-s|%010z|%5Z|%025c|%#c|%#x', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["24|05|05|2024|Fri Jul  5 13:04:05 2024|     2024-07-05|001720213445|+0|+   0|1720213445|000000000+0000000000|  PST|0Fri Jul  5 13:04:05 2024|Fri Jul  5 13:04:05 2024|07/05/24"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%015F|%-F|%_F|%_6z|%-6z|%8Ez|%:8z|%6:z|%-p|%05p|%05n|%05%|%30d|%_3u|%-u|%03u|%#j|%^d|%-%|%-Z|%^Z|%-a', TIMESTAMP '2024-07-05 13:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["000002024-07-05|2024-07-05|2024-07-05|     +     0|     +     0|       +00000000|%:8z|   %6:z|PM|000PM|0000\n|0000%|000000000000000000000000000005|  5|5|005|187|05|%|PST|PST|Fri"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%8z|%-z|%_z|%8Ez|%8Z|%Z|%_8z|%08z|%5s|%-8z', TIMESTAMP '2024-07-05 13:04:05.5 UTC', 'America/St_Johns');", "schema": ["f0_:STRING"], "rows": [["       +00000000|+0|+   0|       +00000000|     PDT|UTC-0230|       +       0|0000000+00000000|1720200845|       +       0"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%8z|%-z|%_z|%6Ez|%6Z|%20c|%13s', TIMESTAMP '2024-07-05 13:04:05.5 UTC', 'Asia/Tokyo');", "schema": ["f0_:STRING"], "rows": [["       +00000000|+0|+   0|     +000000|   PST|Fri Jul  5 22:04:05 2024|   1720245845"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP('%-I|%_I|%0I|%5I|%-l|%05k|%05l|%_5d|%-T|%_T|%-D|%-R|%-r|%-x|%-X|%-c|%012T|%^r|%#r', TIMESTAMP '2024-07-05 03:04:05.5 UTC');", "schema": ["f0_:STRING"], "rows": [["3| 3|03|00003|3|00003|00003|    5|03:04:05|03:04:05|07/05/24|03:04|03:04:05 AM|07/05/24|03:04:05|Fri Jul  5 03:04:05 2024|000003:04:05|03:04:05 AM|03:04:05 AM"]]}
+{"sql": "SELECT FORMAT_DATE('%Od|%Ey|%5c|%10x|%-X|%5n|%5%|%10F|%5p|%12D|%5u|%-G|%5Q|%5Z', DATE '2024-07-05');", "schema": ["f0_:STRING"], "rows": [["05|24|%5c|  07/05/24|00:00:00|    \n|    %|2024-07-05|%5p|    07/05/24|00005|2024|  %5Q|%5Z"]]}
+{"sql": "SELECT FORMAT_TIME('%OH|%5p|%10T|%10x|%^p|%5n|%-X|%5s|%5z|%10c', TIME '01:02:03');", "schema": ["f0_:STRING"], "rows": [["01|   AM|  01:02:03|%10x|AM|    \n|01:02:03|%5s|%5z|%10c"]]}
+{"sql": "SELECT FORMAT_DATETIME('%25c|%5s|%10x|%5Z|%-E3S|%5E3S|%-p', DATETIME '2024-07-05 01:02:03');", "schema": ["f0_:STRING"], "rows": [[" Fri Jul  5 01:02:03 2024|1720170123|  07/05/24|%5Z|%-E3S| %5E3S|AM"]]}
+{"sql": "SELECT g, APPROX_TOP_COUNT(x, 3) FROM UNNEST([STRUCT(1 AS g, 5 AS x),(2,4),(1,7),(2,9),(1,6),(2,1),(1,8)]) GROUP BY g ORDER BY g;", "schema": ["g:INTEGER", "f0_:RECORD[]"], "rows": [["1", [["5", "1"], ["7", "1"], ["6", "1"]]], ["2", [["4", "1"], ["9", "1"], ["1", "1"]]]]}
+{"sql": "SELECT 1 AS g, APPROX_TOP_COUNT(x, 3) FROM UNNEST([1,2,3,4]) x GROUP BY g;", "schema": ["g:INTEGER", "f0_:RECORD[]"], "rows": [["1", [["1", "1"], ["2", "1"], ["3", "1"]]]]}
+{"sql": "SELECT g, APPROX_TOP_COUNT(x, 5), COUNT(*) FROM UNNEST([STRUCT(1 AS g, 'b' AS x),(1,'a'),(1,'c'),(1,NULL),(1,'d')]) GROUP BY g;", "schema": ["g:INTEGER", "f0_:RECORD[]", "f1_:INTEGER"], "rows": [["1", [["b", "1"], ["a", "1"], ["c", "1"], [null, "1"], ["d", "1"]], "5"]]}
+{"sql": "SELECT COUNT(*), APPROX_TOP_COUNT(x, 3), SUM(x) FROM UNNEST([1,2,3,4]) x;", "schema": ["f0_:INTEGER", "f1_:RECORD[]", "f2_:INTEGER"], "rows": [["4", [["4", "1"], ["3", "1"], ["2", "1"]], "10"]]}
+{"sql": "SELECT APPROX_TOP_COUNT(x, 3) FROM (SELECT x FROM UNNEST([1,2,3,4]) x ORDER BY x);", "schema": ["f0_:RECORD[]"], "rows": [[[["4", "1"], ["3", "1"], ["2", "1"]]]]}
+{"sql": "SELECT CAST('3 PM' AS TIME FORMAT 'HH12 AM');", "error": "Format element 'AM' is not supported for parsing", "position": ""}
+{"sql": "SELECT CAST('3 P.M.' AS TIME FORMAT 'HH12 A.M.');", "schema": ["f0_:TIME"], "rows": [["15:00:00"]]}
+{"sql": "SELECT CAST('3 PM' AS TIME FORMAT 'HH12 PM');", "error": "Format element 'PM' is not supported for parsing", "position": ""}
+{"sql": "SELECT CAST('03:04' AS TIME FORMAT 'HH12:MI');", "error": "Format element in category MERIDIAN_INDICATOR is required when format element 'HH12' exists", "position": ""}
+{"sql": "SELECT CAST('54245 03 PM' AS TIME FORMAT 'SSSSS HH12 PM');", "error": "Format element 'PM' is not supported for parsing", "position": ""}
+{"sql": "SELECT CAST('2024 11' AS DATE FORMAT 'YYYY HH24');", "error": "Format element in category HOUR ('HH24') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('2024 11' AS DATE FORMAT 'YYYY MI');", "error": "Format element in category MINUTE ('MI') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('2024 11' AS DATE FORMAT 'YYYY SS');", "error": "Format element in category SECOND ('SS') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('2024 +01' AS DATE FORMAT 'YYYY TZH');", "error": "Format element in category TIME_ZONE ('TZH') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('2024' AS TIME FORMAT 'YYYY');", "error": "Format element in category YEAR ('YYYY') is not allowed for output type TIME", "position": ""}
+{"sql": "SELECT CAST('5' AS TIME FORMAT 'DD');", "error": "Format element in category DAY ('DD') is not allowed for output type TIME", "position": ""}
+{"sql": "SELECT CAST('11 11' AS TIME FORMAT 'MI MI');", "error": "Format element 'MI' appears more than once in the format string", "position": ""}
+{"sql": "SELECT CAST('54245x' AS TIME FORMAT 'SSSSS');", "error": "Illegal non-space trailing data 'x' in timestamp string", "position": ""}
+{"sql": "SELECT CAST(' 54245 ' AS TIME FORMAT 'SSSSS');", "schema": ["f0_:TIME"], "rows": [["15:04:05"]]}
+{"sql": "SELECT CAST('542 45' AS TIME FORMAT 'SSSSS SS');", "error": "Format elements 'SSSSS' and 'SS' cannot exist simultaneously", "position": ""}
+{"sql": "SELECT CAST('5424512' AS DATETIME FORMAT 'SSSSSDD');", "schema": ["f0_:DATETIME"], "rows": [["2026-12-12T15:04:05"]]}
+{"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-31', INTERVAL 1 MONTH);", "schema": ["f0_:DATETIME"], "rows": [["2024-02-29T00:00:00"]]}
+{"sql": "SELECT TIMESTAMP_ADD(DATETIME '2024-01-31 01:00:00', INTERVAL 1 MONTH);", "schema": ["f0_:DATETIME"], "rows": [["2024-02-29T01:00:00"]]}
+{"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-31', INTERVAL 1 WEEK), TIMESTAMP_SUB(DATETIME '2024-01-31 01:00:00', INTERVAL 1 YEAR), TIMESTAMP_ADD(DATETIME '2024-01-31 01:00:00', INTERVAL 5 MINUTE);", "schema": ["f0_:DATETIME", "f1_:DATETIME", "f2_:DATETIME"], "rows": [["2024-02-07T00:00:00", "2023-01-31T01:00:00", "2024-01-31T01:05:00"]]}
+{"sql": "SELECT TIMESTAMP_DIFF(DATE '2024-01-31', DATE '2024-01-01', DAY), TIMESTAMP_TRUNC(DATE '2024-01-31', MONTH);", "schema": ["f0_:INTEGER", "f1_:DATETIME"], "rows": [["30", "2024-01-01T00:00:00"]]}
+{"sql": "SELECT TIMESTAMP_ADD(CAST(NULL AS DATE), INTERVAL 1 DAY);", "schema": ["f0_:DATETIME"], "rows": [[null]]}
+{"sql": "SELECT INTERVAL s DAY FROM UNNEST(['1','2']) s;", "error": "Invalid interval literal. Expected INTERVAL keyword to be followed by an INT64 expression or STRING literal", "position": "1:17"}
+{"sql": "SELECT INTERVAL CONCAT('5','') DAY;", "error": "Invalid interval literal. Expected INTERVAL keyword to be followed by an INT64 expression or STRING literal", "position": "1:17"}
+{"sql": "SELECT INTERVAL CAST('x' AS STRING) DAY;", "error": "Invalid INTERVAL value 'x'", "position": "1:8"}
+{"sql": "SELECT INTERVAL ('5') DAY;", "schema": ["f0_:INTERVAL"], "rows": [["0-0 5 0:0:0"]]}
+{"sql": "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL CONCAT('5','') DAY);", "error": "Interval value must be coercible to INT64 type", "position": "1:45"}
+{"sql": "SELECT INTERVAL '0:0:.5' HOUR TO SECOND;", "error": "Invalid INTERVAL value '0:0:.5'", "position": "1:8"}
+{"sql": "SELECT INTERVAL '0:.5' MINUTE TO SECOND;", "error": "Invalid INTERVAL value '0:.5'", "position": "1:8"}
+{"sql": "SELECT INTERVAL '-.5' SECOND, INTERVAL '1 .5' DAY TO SECOND;", "error": "Invalid INTERVAL value '1 .5'", "position": "1:31"}
+{"sql": "SELECT CAST('1 0:0:.5' AS INTERVAL);", "error": "Invalid INTERVAL value '1 0:0:.5'", "position": ""}
+{"sql": "SELECT CAST('PT-S' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT-S': Expected number at 'S'", "position": ""}
+{"sql": "SELECT CAST('PTS' AS INTERVAL);", "error": "Invalid INTERVAL value 'PTS': Unexpected 'S'", "position": ""}
+{"sql": "SELECT CAST('P-Y' AS INTERVAL);", "error": "Invalid INTERVAL value 'P-Y': Expected number at 'Y'", "position": ""}
+{"sql": "SELECT CAST('PT5' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT5': Unexpected end of input in the time portion of interval", "position": ""}
+{"sql": "SELECT CAST('P1X' AS INTERVAL);", "error": "Invalid INTERVAL value 'P1X': Unexpected 'X' in the date portion of interval", "position": ""}
+{"sql": "SELECT CAST('P1.5D' AS INTERVAL);", "error": "Invalid INTERVAL value 'P1.5D': Fractional values are only allowed for seconds part 'S', but were used for 'D'", "position": ""}
+{"sql": "SELECT CAST('PT5M4H' AS INTERVAL);", "schema": ["f0_:INTERVAL"], "rows": [["0-0 0 4:5:0"]]}
+{"sql": "SELECT CAST('P' AS INTERVAL);", "error": "Invalid INTERVAL value 'P': At least one datetime part must be defined in the interval", "position": ""}
+{"sql": "SELECT TRUE AND JSON '1' < JSON '1';", "error": "Less than is not defined for arguments of type JSON", "position": "1:17"}
+{"sql": "SELECT JSON '1' IN (JSON '1');", "error": "IN is not defined for arguments of type JSON", "position": "1:17"}
+{"sql": "SELECT [1] = NULL;", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "our_wording": true}
+{"sql": "SELECT CAST(NULL AS ARRAY<INT64>) = CAST(NULL AS ARRAY<INT64>);", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:8"}
+{"sql": "SELECT ARRAY(SELECT x FROM UNNEST([1]) x WHERE [x] = [1]);", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:48"}
+{"sql": "SELECT CAST('1' AS STRING) = 'a' OR CAST(JSON '1' AS STRING) = '1';", "error": "Invalid cast from JSON to STRING", "position": "1:42"}
+{"sql": "SELECT TRUE OR CAST(JSON '1' AS STRING) = '1';", "error": "Invalid cast from JSON to STRING", "position": "1:21"}
+{"sql": "SELECT ARRAY(SELECT CAST(NULL AS ARRAY<INT64>));", "error": "Cannot use array subquery with column of type ARRAY<INT64> because nested arrays are not supported", "position": "1:8"}
+{"sql": "SELECT [1, [2]];", "error": "Cannot construct array with element type ARRAY<INT64> because nested arrays are not supported", "position": "1:12"}
+{"sql": "SELECT ARRAY<ARRAY<INT64>>[];", "error": "Arrays of arrays are not supported", "position": "1:8"}
+{"sql": "SELECT BIGNUMERIC '1' + 1.2345678901234567e-25, BIGNUMERIC '1' + 123456789012345678901.5, BIGNUMERIC '1' + .12345678901234567890123;", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC", "f2_:BIGNUMERIC"], "rows": [["1.00000000000000000000000012345678901235", "123456789012345678902.5", "1.12345678901234567890123"]]}
+{"sql": "SELECT 0.12345678901234567890123, 0.12345678901234567890123 + 1, 123456789012345678901.5;", "schema": ["f0_:FLOAT", "f1_:FLOAT", "f2_:FLOAT"], "rows": [["0.12345678901234568", "1.1234567890123457", "1.2345678901234568E20"]]}
+{"sql": "SELECT x FROM (SELECT BIGNUMERIC '1' AS x UNION ALL SELECT 0.12345678901234567890123) ORDER BY x;", "schema": ["x:BIGNUMERIC"], "rows": [["0.12345678901234567890123"], ["1"]]}
+{"sql": "DECLARE b BIGNUMERIC DEFAULT 0.12345678901234567890123; SELECT b;", "schema": ["b:BIGNUMERIC"], "rows": [["0.12345678901234567890123"]]}
+{"sql": "DECLARE b BIGNUMERIC; SET b = 0.12345678901234567890123; SELECT b;", "schema": ["b:BIGNUMERIC"], "rows": [["0.12345678901234567890123"]]}
+{"sql": "SELECT NUMERIC '1' + 12345678901234567890123456789012345.5;", "error": "Invalid NUMERIC value: 12345678901234567890123456789012345.5", "position": ""}
+{"sql": "CREATE TEMP FUNCTION f(b BIGNUMERIC) AS (b); SELECT f(0.12345678901234567890123);", "schema": ["f0_:BIGNUMERIC"], "rows": [["0.12345678901234567890123"]]}
+{"sql": "SELECT CASE WHEN FALSE THEN BIGNUMERIC '1' ELSE 0.12345678901234567890123 END, NULLIF(BIGNUMERIC '0.12345678901234567890123', 0.12345678901234567890123);", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC"], "rows": [["0.12345678901234567890123", null]]}
+{"sql": "SELECT BIGNUMERIC '1' + (-(0.12345678901234567890123));", "schema": ["f0_:FLOAT"], "rows": [["0.8765432109876543"]]}
+{"sql": "SELECT FORMAT_DATE('%X|%c|%x|%p|%Ec|%EX|%T|%H', DATE '2024-07-05'), FORMAT_TIME('%x|%c|%X|%F', TIME '01:02:03'), FORMAT_DATETIME('%s|%-s|%z|%Z', DATETIME '2024-07-05 01:02:03');", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING"], "rows": [["%X|%c|07/05/24|%p|%Ec|%EX|%T|%H", "%x|%c|01:02:03|%F", "1720141323|1720170123|%z|%Z"]]}
+{"sql": "SELECT BIGNUMERIC '1' + (0.5), BIGNUMERIC '1' + (-0.5), BIGNUMERIC '1' + -(0.5), BIGNUMERIC '1' + - -0.5;", "schema": ["f0_:BIGNUMERIC", "f1_:BIGNUMERIC", "f2_:FLOAT", "f3_:FLOAT"], "rows": [["1.5", "0.5", "0.5", "1.5"]]}
+{"sql": "SELECT CAST('PT5M5M' AS INTERVAL);", "schema": ["f0_:INTERVAL"], "rows": [["0-0 0 0:10:0"]]}
+{"sql": "SELECT CAST('PT' AS INTERVAL);", "schema": ["f0_:INTERVAL"], "rows": [["0-0 0 0:0:0"]]}
+{"sql": "SELECT CAST('P1YT' AS INTERVAL);", "schema": ["f0_:INTERVAL"], "rows": [["1-0 0 0:0:0"]]}
+{"sql": "SELECT CAST('P1' AS INTERVAL);", "error": "Invalid INTERVAL value 'P1': Unexpected end of input in the date portion of interval", "position": ""}
+{"sql": "SELECT CAST('P1D2Y' AS INTERVAL), CAST('PT1S2H' AS INTERVAL);", "schema": ["f0_:INTERVAL", "f1_:INTERVAL"], "rows": [["2-0 1 0:0:0", "0-0 0 2:0:1"]]}
+{"sql": "SELECT CAST('PT1D' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT1D': Unexpected 'D' in the time portion of interval", "position": ""}
+{"sql": "SELECT CAST('PT1.5H' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT1.5H': Fractional values are only allowed for seconds part 'S', but were used for 'H'", "position": ""}
+{"sql": "SELECT CAST('P1Y1Y' AS INTERVAL);", "schema": ["f0_:INTERVAL"], "rows": [["2-0 0 0:0:0"]]}
+{"sql": "SELECT CAST('P1DT1HT1M' AS INTERVAL);", "error": "Invalid INTERVAL value 'P1DT1HT1M': Unexpected duplicate time separator 'T'", "position": ""}
+{"sql": "SELECT CAST('PT1.S' AS INTERVAL);", "error": "Invalid INTERVAL value 'PT1.S'", "position": ""}
+{"sql": "SELECT CAST('P 1D' AS INTERVAL);", "error": "Invalid INTERVAL value 'P 1D': Unexpected ' '", "position": ""}
+{"sql": "SELECT CAST('X' AS INTERVAL);", "error": "Invalid INTERVAL value 'X'", "position": ""}
+{"sql": "SELECT FALSE AND [1] < [2], 1;", "error": "Less than is not defined for arguments of type ARRAY<INT64>", "position": "1:18"}
+{"sql": "SELECT x FROM UNNEST([1]) x GROUP BY x HAVING FALSE AND [x] = [1];", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:57"}
+{"sql": "SELECT x FROM UNNEST([1]) x ORDER BY [1] = [1];", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:38"}
+{"sql": "SELECT COUNT(*) FROM UNNEST([1]) x JOIN UNNEST([1]) y ON x = y AND [x] = [y] WHERE FALSE;", "error": "Equality is not defined for arguments of type ARRAY<INT64>", "position": "1:68"}
+{"sql": "SELECT CASE WHEN FALSE THEN CAST(JSON '1' AS INT64) END;", "error": "Invalid cast from JSON to INT64", "position": "1:34"}
+{"sql": "SELECT CASE [1] WHEN [1] THEN 1 END;", "error": "Argument 1 to CASE must support equality; Type ARRAY<INT64> does not", "position": "1:13"}
+{"sql": "SELECT NULLIF([1],[1]);", "error": "NULLIF is not defined for arguments of type ARRAY<INT64>", "position": "1:8"}
+{"sql": "SELECT IF(FALSE, GREATEST([1],[2]), NULL);", "error": "GREATEST is not defined for arguments of type ARRAY<INT64>", "position": "1:18"}
+{"sql": "SELECT CAST('3 PM' AS TIME FORMAT 'HH P.M.'), CAST('3 pm' AS TIME FORMAT 'HH A.M.');", "error": "Failed to parse input timestamp string at 2 with format element 'P.M.'", "position": ""}
+{"sql": "SELECT CAST('1 AM' AS TIME FORMAT 'HH P.M.');", "error": "Failed to parse input timestamp string at 2 with format element 'P.M.'", "position": ""}
+{"sql": "SELECT CAST('1 A.M.' AS TIME FORMAT 'HH24 A.M.');", "error": "Format element in category MERIDIAN_INDICATOR ('A.M.') and format element 'HH24' cannot exist simultaneously", "position": ""}
+{"sql": "SELECT CAST('24 07' AS DATE FORMAT 'YY MONTH');", "error": "Failed to parse input timestamp string at 3 with format element 'MONTH'", "position": ""}
+{"sql": "SELECT CAST('2024-01-01 10:00' AS DATE FORMAT 'YYYY-MM-DD FF3');", "error": "Format element in category SECOND ('FF3') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('2024-01-01' AS DATE FORMAT 'YYYY-MM-DD A.M.');", "error": "Format element in category MERIDIAN_INDICATOR ('A.M.') is not allowed for output type DATE", "position": ""}
+{"sql": "SELECT CAST('10' AS TIME FORMAT 'MM');", "error": "Format element in category MONTH ('MM') is not allowed for output type TIME", "position": ""}
+{"sql": "SELECT CAST('10' AS TIME FORMAT 'TZH');", "error": "Format element in category TIME_ZONE ('TZH') is not allowed for output type TIME", "position": ""}
+{"sql": "SELECT CAST('2024 2024' AS DATE FORMAT 'YYYY YY');", "error": "More than one format element in category YEAR exist: 'YYYY' and 'YY'", "position": ""}
+{"sql": "SELECT CAST('2024x' AS DATE FORMAT 'YYYY');", "error": "Illegal non-space trailing data 'x' in timestamp string", "position": ""}
+{"sql": "SELECT CAST('99' AS TIME FORMAT 'MI');", "error": "Failed to parse input timestamp string at 0 with format element 'MI'", "position": ""}
+{"sql": "SELECT CAST('2024-13' AS DATE FORMAT 'YYYY-MM');", "error": "Failed to parse input timestamp string at 5 with format element 'MM'", "position": ""}
+{"sql": "SELECT FORMAT_TIMESTAMP('%8z|%6Z|%5s', TIMESTAMP '2024-01-05 13:04:05 UTC', 'America/New_York');", "schema": ["f0_:STRING"], "rows": [["       +00000000|   PST|1704470645"]]}
+{"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-01', INTERVAL 1 MICROSECOND);", "error": "TIMESTAMP_ADD does not support the MICROSECOND date part when the argument is DATE type", "position": "1:8"}
+{"sql": "SELECT TIMESTAMP_TRUNC(DATE '2024-01-31', HOUR);", "error": "TIMESTAMP_TRUNC does not support the HOUR date part", "position": "1:8"}
+{"sql": "SELECT TIMESTAMP_TRUNC(DATETIME '2024-01-31 01:30:00', HOUR);", "schema": ["f0_:DATETIME"], "rows": [["2024-01-31T01:00:00"]]}

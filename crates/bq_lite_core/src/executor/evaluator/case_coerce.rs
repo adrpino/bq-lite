@@ -66,7 +66,10 @@ const fn expr_literal_matches_value(val: &BqValue, expr: &Expr) -> bool {
         (_, crate::ast::Literal::Null)
             | (BqValue::String(_), crate::ast::Literal::String(_))
             | (BqValue::Int64(_), crate::ast::Literal::Int(_))
-            | (BqValue::Float64(_), crate::ast::Literal::Float(_))
+            | (
+                BqValue::Float64(_),
+                crate::ast::Literal::Float(_) | crate::ast::Literal::LongFloat(_)
+            )
             | (BqValue::Bool(_), crate::ast::Literal::Bool(_))
             | (BqValue::Bytes(_), crate::ast::Literal::Bytes(_))
     )
@@ -178,7 +181,7 @@ pub(in crate::executor) fn coerce_to_expr_supertype(
             crate::types::BqType::Numeric | crate::types::BqType::BigNumeric
         )
     {
-        return super::cast_float_literal(val, &super_ty);
+        return super::cast_chosen_literal(exprs, val, &super_ty);
     }
     let val_ty = val.infer_type()?;
     if !matches!(super_ty, crate::types::BqType::UntypedNull)

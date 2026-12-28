@@ -60,7 +60,7 @@ pub(super) enum CachedSubquery {
         index: InLookupIndex,
     },
     InList {
-        lhs_temporal: Option<crate::types::BqType>,
+        literal_type: Option<crate::types::BqType>,
         index: InLookupIndex,
     },
     Exists {
@@ -381,6 +381,14 @@ fn extract_array_result(res: QueryResult) -> BqResult<BqValue> {
         return Err(BqError::query(
             "ARRAY(SELECT ...) subquery must produce exactly 1 column",
         ));
+    }
+    if let Some(column) = res.columns.first() {
+        if matches!(column.ty, crate::types::BqType::Array(_)) {
+            return Err(BqError::query(format!(
+                "Cannot use array subquery with column of type {} because nested arrays are not supported",
+                column.ty
+            )));
+        }
     }
     let items = res
         .rows

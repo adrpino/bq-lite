@@ -159,7 +159,7 @@ query_benches! {
         "SELECT CAST(sparse AS INT64), CAST(sparse AS FLOAT64), SAFE_CAST(sparse AS NUMERIC) FROM bench.facts";
     cast_numbers_and_text: 1 x "SELECT CAST(val AS STRING), CAST(CAST(id AS STRING) AS INT64) FROM bench.facts";
     array_literals_with_null: 1 x "SELECT ARRAY_LENGTH([sparse, name, NULL]) FROM bench.facts";
-    struct_comparisons: 1 x "SELECT COUNTIF(STRUCT(grp, val) = STRUCT(7, 9)) FROM bench.facts";
+    struct_comparisons: 3 x "SELECT COUNTIF(STRUCT(grp, val) = STRUCT(7, 9)) FROM bench.facts";
     numeric_with_decimal_literals: 1 x "SELECT price * 1.075 + 0.25, price > 10.5 FROM bench.facts";
     big_array_arguments: 1 x
         "SELECT ARRAY_LENGTH(items), items[OFFSET(5)], ARRAY_LENGTH(ARRAY_REVERSE(items)) FROM bench.lists";

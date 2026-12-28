@@ -114,6 +114,9 @@ pub(super) fn eval_datetime_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<B
 }
 
 pub(super) fn eval_timestamp_add_sub(args: Vec<BqValue>, add: bool) -> BqResult<BqValue> {
+    if matches!(args.first(), Some(BqValue::Date(_) | BqValue::Datetime(_))) {
+        return eval_datetime_add_sub(dates_as_datetimes(args), add);
+    }
     let [ts_val, iv_val]: [BqValue; 2] = args
         .try_into()
         .map_err(|_| BqError::query("TIMESTAMP_ADD/SUB expects 2 arguments"))?;
@@ -317,6 +320,20 @@ pub(super) fn eval_datetime_trunc(args: Vec<BqValue>) -> BqResult<BqValue> {
 }
 
 pub(super) fn eval_timestamp_trunc(args: Vec<BqValue>) -> BqResult<BqValue> {
+    if let [BqValue::Date(_), BqValue::String(part)] = args.as_slice() {
+        let part = part.to_ascii_uppercase();
+        if is_time_part(&part) {
+            return Err(BqError::query(format!(
+                "TIMESTAMP_TRUNC does not support the {part} date part"
+            )));
+        }
+    }
+    if matches!(
+        args.as_slice(),
+        [BqValue::Date(_) | BqValue::Datetime(_), _]
+    ) {
+        return eval_datetime_trunc(dates_as_datetimes(args));
+    }
     if args.len() < 2 || args.len() > 3 {
         return Err(BqError::query("TIMESTAMP_TRUNC expects 2 or 3 arguments"));
     }
@@ -339,6 +356,24 @@ pub(super) fn eval_timestamp_trunc(args: Vec<BqValue>) -> BqResult<BqValue> {
     let local_dt = tz.utc_to_local(ts);
     let trunc_local = trunc_naive_datetime(local_dt, &p)?;
     tz.local_to_utc(trunc_local).map(BqValue::Timestamp)
+}
+
+fn dates_as_datetimes(args: Vec<BqValue>) -> Vec<BqValue> {
+    let midnight = |arg| {
+        if let BqValue::Date(date) = arg {
+            BqValue::Datetime(date.into())
+        } else {
+            arg
+        }
+    };
+    args.into_iter().map(midnight).collect()
+}
+
+fn is_time_part(part: &str) -> bool {
+    matches!(
+        part,
+        "HOUR" | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND"
+    )
 }
 
 fn trunc_naive_datetime(dt: NaiveDateTime, part: &str) -> BqResult<NaiveDateTime> {

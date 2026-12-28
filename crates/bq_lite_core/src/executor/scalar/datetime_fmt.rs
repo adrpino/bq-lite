@@ -28,7 +28,12 @@ pub(super) fn eval_format_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue
         Some(_) => return Err(BqError::query(format!("{name} timezone must be STRING"))),
         None => None,
     };
-    let parts = |date, time, offset| FormatParts { date, time, offset };
+    let parts = |date, time, offset| FormatParts {
+        date,
+        time,
+        offset,
+        zoned: None,
+    };
     let (local, parts) = match (name, val) {
         ("FORMAT_DATE", BqValue::Date(d)) => (
             d.and_hms_opt(0, 0, 0).unwrap_or_default(),
@@ -40,9 +45,14 @@ pub(super) fn eval_format_dt(name: &str, args: Vec<BqValue>) -> BqResult<BqValue
             parts(false, true, None),
         ),
         ("FORMAT_DATETIME" | "FORMAT_TIMESTAMP", BqValue::Timestamp(ts)) => {
-            let local = tz.unwrap_or_else(current_default_tz).utc_to_local(ts);
+            let zone = tz.unwrap_or_else(current_default_tz);
+            let local = zone.utc_to_local(ts);
             let offset = (local - ts.naive_utc()).num_seconds();
-            (local, parts(true, true, i32::try_from(offset).ok()))
+            let parts = FormatParts {
+                zoned: Some((zone, ts)),
+                ..parts(true, true, i32::try_from(offset).ok())
+            };
+            (local, parts)
         }
         _ => return Err(BqError::query(format!("Invalid argument type for {name}"))),
     };

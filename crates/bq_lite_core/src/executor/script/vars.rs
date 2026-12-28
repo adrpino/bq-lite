@@ -37,7 +37,8 @@ fn coerce_literal(expr: &Expr, val: &BqValue, target: &BqType) -> Option<BqResul
         return Some(cast_value(val.clone(), target));
     }
     let is_decimal = matches!(target, BqType::Numeric | BqType::BigNumeric);
-    (is_decimal && is_float_literal_expr(expr)).then(|| cast_float_literal(val.clone(), target))
+    (is_decimal && is_float_literal_expr(expr))
+        .then(|| cast_float_literal(expr, val.clone(), target))
 }
 
 fn coerce_to_variable(

@@ -65,7 +65,7 @@ mod window_percentile;
 use crate::ast::{Expr, OrderByExpr, Query, Select, SelectAsKind, SelectItem, SetExpr};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext};
-use crate::executor::evaluator::eval_expr;
+use crate::executor::evaluator::{check_columns, check_select, eval_expr};
 use crate::executor::result::{QueryColumn, QueryResult};
 use crate::types::{BqType, BqValue};
 
@@ -238,6 +238,7 @@ fn validate_select_clauses(
     order_by: &[OrderByExpr],
     has_grouping: bool,
     has_windows: bool,
+    ctx: &ExecContext<'_>,
 ) -> BqResult<()> {
     for item in &select.projection {
         if let SelectItem::Wildcard { replace, .. } = item {
@@ -292,7 +293,7 @@ fn validate_select_clauses(
             ));
         }
     }
-    Ok(())
+    check_select(select, order_by, &EvalRow::default(), ctx)
 }
 
 fn execute_select_full(
@@ -305,7 +306,7 @@ fn execute_select_full(
     let has_grouping = select_uses_grouping(select);
     let order_has_windows = order_by.iter().any(|ob| window::expr_has_window(&ob.expr));
     let has_windows = select_has_windows(select) || order_has_windows;
-    validate_select_clauses(select, order_by, has_grouping, has_windows)?;
+    validate_select_clauses(select, order_by, has_grouping, has_windows, ctx)?;
     let scan_limit = compute_early_scan_limit(select, order_by, limit, offset, ctx)?;
     if let Some(res) = try_execute_streaming_select(
         select,
@@ -320,6 +321,7 @@ fn execute_select_full(
         return Ok(res);
     }
     let (mut rows, schema_row, remaining_where) = eval_select_from(select, scan_limit, ctx)?;
+    check_columns(select, order_by, &schema_row, ctx)?;
     ctx.record_rows_scanned(u64::try_from(rows.len()).unwrap_or(u64::MAX));
     if !remaining_where.is_empty() {
         let mut filtered = Vec::new();

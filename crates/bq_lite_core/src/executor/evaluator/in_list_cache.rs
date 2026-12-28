@@ -5,9 +5,9 @@ use crate::error::{BqError, BqResult};
 use crate::executor::context::{ExecContext, RowRef};
 use crate::types::{BqType, BqValue};
 
-use super::eval_node;
 use super::subquery::eval_in_values;
 use super::subquery_cache::{build_in_index_from_values, probe_in_index, CachedSubquery};
+use super::{cast_float_literal, eval_node, is_float_literal_expr};
 
 /// Evaluates `IN (<list>)` and `IN UNNEST(<array>)` with one-time `InLookupIndex`
 /// caching whenever the target expressions are row-independent and pure.
@@ -19,22 +19,22 @@ pub(super) fn eval_in_list_or_unnest_cached(
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let key = std::ptr::from_ref(target) as usize;
-    let lhs_temporal = match target {
-        InTarget::List(_) => temporal_coercion_type(lhs),
+    let literal_type = match target {
+        InTarget::List(_) => literal_target_type(lhs),
         InTarget::Unnest(_) | InTarget::Subquery(_) => None,
     };
 
     if let Ok(cache) = ctx.subquery_cache.try_borrow() {
         match cache.entries.get(&key) {
             Some(CachedSubquery::InList {
-                lhs_temporal: cached_t,
+                literal_type: cached_t,
                 index,
-            }) if *cached_t == lhs_temporal || lhs.is_null() => {
+            }) if *cached_t == literal_type || lhs.is_null() => {
                 return probe_in_index(lhs, negated, index);
             }
             Some(CachedSubquery::Uncacheable) => {
                 let candidates =
-                    eval_in_target_candidates(target, lhs_temporal.as_ref(), row, ctx)?;
+                    eval_in_target_candidates(target, literal_type.as_ref(), row, ctx)?;
                 return eval_in_values(lhs, negated, &candidates);
             }
             _ => {}
@@ -45,13 +45,13 @@ pub(super) fn eval_in_list_or_unnest_cached(
         if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
             cache.entries.insert(key, CachedSubquery::Uncacheable);
         }
-        let candidates = eval_in_target_candidates(target, lhs_temporal.as_ref(), row, ctx)?;
+        let candidates = eval_in_target_candidates(target, literal_type.as_ref(), row, ctx)?;
         return eval_in_values(lhs, negated, &candidates);
     }
 
     let local_impure = Cell::new(false);
     let tracked_ctx = ctx.with_impure_tracker(&local_impure);
-    let candidates = eval_in_target_candidates(target, lhs_temporal.as_ref(), row, &tracked_ctx)?;
+    let candidates = eval_in_target_candidates(target, literal_type.as_ref(), row, &tracked_ctx)?;
     if local_impure.get() {
         ctx.mark_impure();
         if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
@@ -66,7 +66,7 @@ pub(super) fn eval_in_list_or_unnest_cached(
         cache.entries.insert(
             key,
             CachedSubquery::InList {
-                lhs_temporal,
+                literal_type,
                 index,
             },
         );
@@ -76,14 +76,16 @@ pub(super) fn eval_in_list_or_unnest_cached(
 
 #[expect(
     clippy::wildcard_enum_match_arm,
-    reason = "Only temporal BqValue variants trigger string-literal coercion in IN lists"
+    reason = "Only these values give their type to the literals of an IN list"
 )]
-const fn temporal_coercion_type(lhs: &BqValue) -> Option<BqType> {
+const fn literal_target_type(lhs: &BqValue) -> Option<BqType> {
     match lhs {
         BqValue::Date(_) => Some(BqType::Date),
         BqValue::Datetime(_) => Some(BqType::Datetime),
         BqValue::Time(_) => Some(BqType::Time),
         BqValue::Timestamp(_) => Some(BqType::Timestamp),
+        BqValue::Numeric(_) => Some(BqType::Numeric),
+        BqValue::BigNumeric(_) => Some(BqType::BigNumeric),
         _ => None,
     }
 }
@@ -94,7 +96,7 @@ const fn temporal_coercion_type(lhs: &BqValue) -> Option<BqType> {
 )]
 fn eval_in_target_candidates(
     target: &InTarget,
-    lhs_temporal: Option<&BqType>,
+    literal_type: Option<&BqType>,
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<BqValue>> {
@@ -103,7 +105,12 @@ fn eval_in_target_candidates(
             .iter()
             .map(|e| {
                 let v = eval_node(e, row, ctx)?;
-                if let Some(tty) = lhs_temporal {
+                if let Some(tty) = literal_type {
+                    if matches!(tty, BqType::Numeric | BqType::BigNumeric)
+                        && is_float_literal_expr(e)
+                    {
+                        return cast_float_literal(e, v, tty);
+                    }
                     if matches!(e, Expr::Literal(Literal::String(_))) && !v.is_null() {
                         return crate::types::coercion::cast_value(v, tty);
                     }

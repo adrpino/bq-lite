@@ -103,7 +103,18 @@ pub(in crate::executor) fn eval_call_args(
             args.push(mode);
             continue;
         }
-        args.push(super::eval_node(&arg.expr, row, ctx)?);
+        let value = super::eval_node(&arg.expr, row, ctx);
+        let is_single_part = matches!(
+            (upper.rsplit_once('_'), &arg.expr),
+            (Some((_, "ADD" | "SUB")), Expr::Interval { .. })
+        );
+        args.push(value.map_err(|mut error| {
+            if is_single_part && error.message.starts_with("Invalid interval literal. ") {
+                "Interval value must be coercible to INT64 type".clone_into(&mut error.message);
+                super::error_site::mark_error(&arg.expr, &mut error);
+            }
+            error
+        })?);
     }
     arrange_args(upper, call, &mut args)?;
     Ok(args)
@@ -153,7 +164,12 @@ fn validate_date_add_sub_interval_unit(
     call: &FunctionCall,
     args: &[BqValue],
 ) -> BqResult<()> {
-    if matches!(upper, "TIMESTAMP_ADD" | "TIMESTAMP_SUB") {
+    let is_date = matches!(args.first(), Some(BqValue::Date(_)));
+    let is_datetime = matches!(args.first(), Some(BqValue::Datetime(_)));
+    if matches!(upper, "TIMESTAMP_ADD" | "TIMESTAMP_SUB") && !is_date {
+        if is_datetime {
+            return Ok(());
+        }
         if let Some(Expr::Interval { unit, .. }) = call.args.get(1).map(|a| &a.expr) {
             let p = unit.value.to_ascii_uppercase();
             if matches!(p.as_str(), "WEEK" | "MONTH" | "QUARTER" | "YEAR") {
@@ -164,8 +180,10 @@ fn validate_date_add_sub_interval_unit(
         }
         return Ok(());
     }
-    if !matches!(upper, "DATE_ADD" | "DATE_SUB")
-        || matches!(args.first(), Some(BqValue::Datetime(_) | BqValue::Null))
+    if !matches!(
+        upper,
+        "DATE_ADD" | "DATE_SUB" | "TIMESTAMP_ADD" | "TIMESTAMP_SUB"
+    ) || matches!(args.first(), Some(BqValue::Datetime(_) | BqValue::Null))
     {
         return Ok(());
     }

@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use chrono::{Datelike as _, NaiveDate, NaiveDateTime, Timelike as _};
+use super::strftime_flags::FlaggedElement;
+use crate::types::BqTimezone;
+use chrono::{DateTime, Datelike as _, NaiveDate, NaiveDateTime, Timelike as _, Utc};
 
 /// What the formatted value has. Elements for the other parts are printed as written.
 #[derive(Clone, Copy)]
@@ -11,6 +13,14 @@ pub(super) struct FormatParts {
     pub(super) time: bool,
     /// Offset from UTC in seconds, for `TIMESTAMP`.
     pub(super) offset: Option<i32>,
+    /// Zone and instant, for `TIMESTAMP`.
+    pub(super) zoned: Option<(BqTimezone, DateTime<Utc>)>,
+}
+
+impl FormatParts {
+    pub(super) fn is_dst(self) -> bool {
+        self.zoned.is_some_and(|(zone, ts)| zone.is_dst(ts))
+    }
 }
 
 pub(super) fn format_elements(fmt: &str, local: NaiveDateTime, parts: FormatParts) -> String {
@@ -20,6 +30,13 @@ pub(super) fn format_elements(fmt: &str, local: NaiveDateTime, parts: FormatPart
         let (before, element) = rest.split_at(at);
         out.push_str(before);
         let len = element_len(element);
+        if len <= 2 && has_flags(element) {
+            if let Some(flagged) = FlaggedElement::read(element) {
+                flagged.write(&mut out, local, parts);
+                rest = element.get(flagged.len()..).unwrap_or("");
+                continue;
+            }
+        }
         let (element, tail) = element.split_at(len);
         if !write_element(&mut out, element, local, parts) {
             out.push_str(element);
@@ -32,6 +49,12 @@ pub(super) fn format_elements(fmt: &str, local: NaiveDateTime, parts: FormatPart
 
 /// Bytes of the element that starts at the `%` of `text`, including `%E4Y`, `%E*S`, `%E3S`, `%Ez`
 /// and `%:z`.
+/// Whether something comes between the `%` and the letter.
+fn has_flags(element: &str) -> bool {
+    let next = element.as_bytes().get(1);
+    next.is_some_and(|b| matches!(b, b'E' | b'O') || !b.is_ascii_alphabetic())
+}
+
 fn element_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     match (bytes.get(1), bytes.get(2), bytes.get(3)) {
@@ -42,7 +65,7 @@ fn element_len(text: &str) -> usize {
     }
 }
 
-fn write_element(
+pub(super) fn write_element(
     out: &mut String,
     element: &str,
     local: NaiveDateTime,

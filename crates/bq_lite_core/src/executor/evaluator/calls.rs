@@ -490,12 +490,16 @@ fn resolve_udf_args(
             let is_float_lit = arg_expr_opt.is_some_and(is_float_literal_expr);
             let is_str_lit = arg_expr_opt
                 .is_some_and(|e| matches!(e, Expr::Literal(crate::ast::Literal::String(_))));
-            let c = if (is_float_lit && matches!(target, BqType::Numeric | BqType::BigNumeric))
-                || (is_str_lit
-                    && matches!(
-                        target,
-                        BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
-                    )) {
+            let is_decimal = matches!(target, BqType::Numeric | BqType::BigNumeric);
+            let literal = arg_expr_opt.filter(|_| is_float_lit && is_decimal);
+            let c = if let Some(literal) = literal {
+                super::cast_float_literal(literal, raw_val, &target)?
+            } else if is_str_lit
+                && matches!(
+                    target,
+                    BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
+                )
+            {
                 crate::types::coercion::cast_value(raw_val, &target)?
             } else {
                 coerce_value(raw_val, &target)?
@@ -596,7 +600,11 @@ pub(super) fn eval_array_literal(
     let mut types = Vec::with_capacity(elements.len());
     for el in elements {
         let v = eval_node(el, row, ctx)?;
-        types.push(v.infer_type()?);
+        let ty = v.infer_type()?;
+        if matches!(ty, BqType::Array(_)) {
+            return Err(super::static_check::nested_array(el, &ty));
+        }
+        types.push(ty);
         values.push(v);
     }
     let target_elem = match elem_type {
@@ -612,12 +620,14 @@ pub(super) fn eval_array_literal(
         .map(|(v, el)| {
             let is_str_lit = matches!(el, Expr::Literal(crate::ast::Literal::String(_)));
             let is_float_lit = is_float_literal_expr(el);
-            let val = if (is_str_lit
+            let val = if is_float_lit && matches!(target_elem, BqType::Numeric | BqType::BigNumeric)
+            {
+                super::cast_float_literal(el, v, &target_elem)?
+            } else if is_str_lit
                 && matches!(
                     target_elem,
                     BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
-                ))
-                || (is_float_lit && matches!(target_elem, BqType::Numeric | BqType::BigNumeric))
+                )
             {
                 crate::types::coercion::cast_value(v, &target_elem)?
             } else {

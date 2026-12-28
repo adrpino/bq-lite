@@ -140,7 +140,7 @@ pub(in crate::executor) const fn operator_text(op: BinaryOp) -> &'static str {
     clippy::wildcard_enum_match_arm,
     reason = "Only the comparison operators have a name"
 )]
-const fn comparison_name(op: BinaryOp) -> Option<&'static str> {
+pub(in crate::executor) const fn comparison_name(op: BinaryOp) -> Option<&'static str> {
     match op {
         BinaryOp::Eq => Some("Equality"),
         BinaryOp::Neq => Some("Inequality"),
@@ -420,9 +420,10 @@ fn int64_arith(op: BinaryOp, a: i64, b: i64) -> BqResult<BqValue> {
 
 fn eval_cmp(op: BinaryOp, left: &BqValue, right: &BqValue) -> BqResult<BqValue> {
     if matches!(left, BqValue::Json(_)) || matches!(right, BqValue::Json(_)) {
-        return Err(BqError::query(
-            "Equality is not defined for arguments of type JSON",
-        ));
+        return Err(BqError::query(format!(
+            "{} is not defined for arguments of type JSON",
+            comparison_name(op).unwrap_or("Equality")
+        )));
     }
     if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
         return Ok(sql_values_equal(left, right)?.map_or(BqValue::Null, |eq| {

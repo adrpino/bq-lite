@@ -91,6 +91,14 @@ impl BqTimezone {
         }
     }
 
+    pub(crate) fn is_dst(self, ts: DateTime<Utc>) -> bool {
+        if let Self::Iana(tz) = self {
+            return !chrono_tz::OffsetComponents::dst_offset(ts.with_timezone(&tz).offset())
+                .is_zero();
+        }
+        false
+    }
+
     pub(crate) fn local_to_utc(self, dt: NaiveDateTime) -> BqResult<DateTime<Utc>> {
         match self {
             Self::Utc => Ok(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc)),

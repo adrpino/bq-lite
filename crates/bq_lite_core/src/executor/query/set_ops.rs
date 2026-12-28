@@ -3,7 +3,9 @@ use crate::ast::{
     SetQuantifier,
 };
 use crate::error::{BqError, BqResult};
-use crate::executor::evaluator::{cast_float_literal, is_float_literal_expr, values_distinct_eq};
+use crate::executor::evaluator::{
+    cast_float_text, is_float_literal_expr, long_float_text, values_distinct_eq,
+};
 use crate::executor::result::{QueryColumn, QueryResult};
 use crate::types::coercion::{cast_value, coerce_value, common_supertype};
 use crate::types::{BqType, BqValue};
@@ -11,11 +13,12 @@ use crate::types::{BqType, BqValue};
 type AlignedSetInputs = (Vec<QueryColumn>, Vec<Vec<BqValue>>, Vec<Vec<BqValue>>);
 
 /// A column whose values are all constants takes the type of the other side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LiteralColumn {
     No,
     Text,
-    Decimal,
+    /// With the digits that `FLOAT64` does not keep.
+    Decimal(Option<String>),
 }
 
 #[expect(
@@ -30,7 +33,9 @@ pub(super) fn literal_columns(expr: &SetExpr) -> Vec<LiteralColumn> {
             .map(|item| match item {
                 SelectItem::Expr { expr, .. } => match expr.as_ref() {
                     Expr::Literal(Literal::String(_)) => LiteralColumn::Text,
-                    other if is_float_literal_expr(other) => LiteralColumn::Decimal,
+                    other if is_float_literal_expr(other) => {
+                        LiteralColumn::Decimal(long_float_text(other))
+                    }
                     _ => LiteralColumn::No,
                 },
                 SelectItem::Wildcard { .. } => LiteralColumn::No,
@@ -89,22 +94,22 @@ const fn is_decimal_type(ty: &BqType) -> bool {
 fn set_op_pair_supertype(
     lty: &BqType,
     rty: &BqType,
-    l_lit: LiteralColumn,
-    r_lit: LiteralColumn,
+    l_lit: &LiteralColumn,
+    r_lit: &LiteralColumn,
 ) -> BqResult<BqType> {
-    if l_lit == LiteralColumn::Decimal && is_decimal_type(rty) {
+    if matches!(l_lit, LiteralColumn::Decimal(_)) && is_decimal_type(rty) {
         return Ok(rty.clone());
     }
-    if r_lit == LiteralColumn::Decimal && is_decimal_type(lty) {
+    if matches!(r_lit, LiteralColumn::Decimal(_)) && is_decimal_type(lty) {
         return Ok(lty.clone());
     }
     if let Ok(ty) = common_supertype(&[lty.clone(), rty.clone()]) {
         return Ok(ty);
     }
-    if *lty == BqType::String && l_lit == LiteralColumn::Text && is_temporal_type(rty) {
+    if *lty == BqType::String && *l_lit == LiteralColumn::Text && is_temporal_type(rty) {
         return Ok(rty.clone());
     }
-    if *rty == BqType::String && r_lit == LiteralColumn::Text && is_temporal_type(lty) {
+    if *rty == BqType::String && *r_lit == LiteralColumn::Text && is_temporal_type(lty) {
         return Ok(lty.clone());
     }
     common_supertype(&[lty.clone(), rty.clone()])
@@ -124,8 +129,8 @@ fn align_positional(
     }
     let mut cols = Vec::with_capacity(left.columns.len());
     for (idx, (lc, rc)) in left.columns.iter().zip(right.columns.iter()).enumerate() {
-        let l_lit = lit_flags.0.get(idx).copied().unwrap_or(LiteralColumn::No);
-        let r_lit = lit_flags.1.get(idx).copied().unwrap_or(LiteralColumn::No);
+        let l_lit = lit_flags.0.get(idx).unwrap_or(&LiteralColumn::No);
+        let r_lit = lit_flags.1.get(idx).unwrap_or(&LiteralColumn::No);
         let ty = set_op_pair_supertype(&lc.ty, &rc.ty, l_lit, r_lit)?;
         cols.push(QueryColumn::new(lc.name.clone(), ty));
     }
@@ -196,10 +201,10 @@ fn align_by_name_mode(
         let li = left.column_index(&name);
         let ri = right.column_index(&name);
         let l_lit = li
-            .and_then(|idx| lit_flags.0.get(idx).copied())
+            .and_then(|idx| lit_flags.0.get(idx).cloned())
             .unwrap_or(LiteralColumn::No);
         let r_lit = ri
-            .and_then(|idx| lit_flags.1.get(idx).copied())
+            .and_then(|idx| lit_flags.1.get(idx).cloned())
             .unwrap_or(LiteralColumn::No);
         let ty = match (li, ri) {
             (Some(l), Some(r)) => {
@@ -211,7 +216,7 @@ fn align_by_name_mode(
                     .columns
                     .get(r)
                     .ok_or_else(|| BqError::internal("missing right column"))?;
-                set_op_pair_supertype(&lc.ty, &rc.ty, l_lit, r_lit)?
+                set_op_pair_supertype(&lc.ty, &rc.ty, &l_lit, &r_lit)?
             }
             (Some(l), None)
                 if matches!(mode, SetColumnMatchMode::Left | SetColumnMatchMode::Full) =>
@@ -275,12 +280,14 @@ fn coerce_rows(
                 .zip(cols.iter())
                 .enumerate()
                 .map(|(idx, (v, c))| {
-                    let literal = literals.get(idx).copied().unwrap_or(LiteralColumn::No);
+                    let literal = literals.get(idx).unwrap_or(&LiteralColumn::No);
                     let is_text = matches!(v, BqValue::String(_));
-                    if literal == LiteralColumn::Text && is_text && is_temporal_type(&c.ty) {
+                    if *literal == LiteralColumn::Text && is_text && is_temporal_type(&c.ty) {
                         cast_value(v, &c.ty)
-                    } else if literal == LiteralColumn::Decimal && is_decimal_type(&c.ty) {
-                        cast_float_literal(v, &c.ty)
+                    } else if let (LiteralColumn::Decimal(text), true) =
+                        (literal, is_decimal_type(&c.ty))
+                    {
+                        cast_float_text(text.clone(), v, &c.ty)
                     } else {
                         coerce_value(v, &c.ty)
                     }

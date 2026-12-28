@@ -106,7 +106,7 @@ const fn infer_literal_type(lit: &Literal) -> BqType {
         Literal::Null => BqType::UntypedNull,
         Literal::Bool(_) => BqType::Bool,
         Literal::Int(_) => BqType::Int64,
-        Literal::Float(_) => BqType::Float64,
+        Literal::Float(_) | Literal::LongFloat(_) => BqType::Float64,
         Literal::Numeric(_) => BqType::Numeric,
         Literal::BigNumeric(_) => BqType::BigNumeric,
         Literal::String(_) => BqType::String,
@@ -300,11 +300,12 @@ fn infer_fn_type(call: &crate::ast::FunctionCall, row: &EvalRow, ctx: &ExecConte
                 .filter(|ty| matches!(ty, BqType::Numeric | BqType::BigNumeric))
                 .unwrap_or(BqType::Float64)
         }
-        "RANGE" | "IFNULL" | "NULLIF" | "IF" | "COALESCE" | "ARRAY_AGG" | "APPROX_QUANTILES"
-        | "GREATEST" | "LEAST" | "SAFE_ADD" | "SAFE_SUBTRACT" | "SAFE_MULTIPLY" | "DIV" | "MOD"
-        | "ARRAY_CONCAT" | "ARRAY_FIRST" | "ARRAY_LAST" | "GENERATE_ARRAY" | "RANGE_START"
-        | "RANGE_END" | "JSON_QUERY" | "JSON_EXTRACT" | "JSON_QUERY_ARRAY"
-        | "JSON_EXTRACT_ARRAY" | "SPLIT" | "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => {
+        "TIMESTAMP_ADD" | "TIMESTAMP_SUB" | "TIMESTAMP_TRUNC" | "RANGE" | "IFNULL" | "NULLIF"
+        | "IF" | "COALESCE" | "ARRAY_AGG" | "APPROX_QUANTILES" | "GREATEST" | "LEAST"
+        | "SAFE_ADD" | "SAFE_SUBTRACT" | "SAFE_MULTIPLY" | "DIV" | "MOD" | "ARRAY_CONCAT"
+        | "ARRAY_FIRST" | "ARRAY_LAST" | "GENERATE_ARRAY" | "RANGE_START" | "RANGE_END"
+        | "JSON_QUERY" | "JSON_EXTRACT" | "JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY" | "SPLIT"
+        | "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => {
             infer_polymorphic_fn_type(&upper, call, row, ctx)
         }
         _ => lookup_udf_return_type(call, row, ctx).unwrap_or(BqType::String),
@@ -330,9 +331,8 @@ fn infer_fixed_fn_type(upper: &str) -> Option<BqType> {
         "TIME" | "CURRENT_TIME" | "TIME_ADD" | "TIME_SUB" | "TIME_TRUNC" | "PARSE_TIME" => {
             Some(BqType::Time)
         }
-        "TIMESTAMP" | "CURRENT_TIMESTAMP" | "TIMESTAMP_ADD" | "TIMESTAMP_SUB"
-        | "TIMESTAMP_TRUNC" | "TIMESTAMP_BUCKET" | "PARSE_TIMESTAMP" | "TIMESTAMP_SECONDS"
-        | "TIMESTAMP_MILLIS" | "TIMESTAMP_MICROS" => Some(BqType::Timestamp),
+        "TIMESTAMP" | "CURRENT_TIMESTAMP" | "TIMESTAMP_BUCKET" | "PARSE_TIMESTAMP"
+        | "TIMESTAMP_SECONDS" | "TIMESTAMP_MILLIS" | "TIMESTAMP_MICROS" => Some(BqType::Timestamp),
         "MAKE_INTERVAL" | "JUSTIFY_DAYS" | "JUSTIFY_HOURS" | "JUSTIFY_INTERVAL" => {
             Some(BqType::Interval)
         }
@@ -419,6 +419,10 @@ fn infer_polymorphic_fn_type(
     row: &EvalRow,
     ctx: &ExecContext<'_>,
 ) -> BqType {
+    let first_type = || {
+        let first = call.args.first();
+        first.map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx))
+    };
     match upper {
         "IFNULL" | "NULLIF" | "DIV" | "MOD" | "SAFE_ADD" | "SAFE_SUBTRACT" | "SAFE_MULTIPLY" => {
             infer_supertype(call.args.iter().take(2).map(|a| &a.expr), row, ctx)
@@ -437,10 +441,7 @@ fn infer_polymorphic_fn_type(
                 .unwrap_or(BqType::UntypedNull)
         }
         "ARRAY_AGG" | "APPROX_QUANTILES" => {
-            let el = call
-                .args
-                .first()
-                .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx));
+            let el = first_type();
             BqType::array(el).unwrap_or(BqType::UntypedNull)
         }
         "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => {
@@ -449,23 +450,25 @@ fn infer_polymorphic_fn_type(
                     .get(idx)
                     .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx))
             };
-            let (name, ty) = if upper == "APPROX_TOP_COUNT" {
-                ("count", BqType::Int64)
-            } else {
-                ("sum", arg_ty(1))
+            let total = match upper {
+                "APPROX_TOP_COUNT" => StructField::named("count", BqType::Int64),
+                _ => StructField::named("sum", arg_ty(1)),
             };
-            BqType::array(BqType::Struct(vec![
-                StructField::named("value", arg_ty(0)),
-                StructField::named(name, ty),
-            ]))
-            .unwrap_or(BqType::UntypedNull)
+            let fields = vec![StructField::named("value", arg_ty(0)), total];
+            BqType::array(BqType::Struct(fields)).unwrap_or(BqType::UntypedNull)
         }
-        "ARRAY_FIRST" | "ARRAY_LAST" => {
-            let arg0 = call
+        "TIMESTAMP_ADD" | "TIMESTAMP_SUB" | "TIMESTAMP_TRUNC" => {
+            match call
                 .args
                 .first()
-                .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx));
-            if let BqType::Array(el) = arg0 {
+                .map(|a| infer_expr_type(&a.expr, row, ctx))
+            {
+                Some(BqType::Date | BqType::Datetime) => BqType::Datetime,
+                _ => BqType::Timestamp,
+            }
+        }
+        "ARRAY_FIRST" | "ARRAY_LAST" => {
+            if let BqType::Array(el) = first_type() {
                 *el
             } else {
                 BqType::UntypedNull
@@ -482,11 +485,7 @@ fn infer_polymorphic_fn_type(
             BqType::array(elem).unwrap_or(BqType::UntypedNull)
         }
         "RANGE_START" | "RANGE_END" => {
-            let arg0 = call
-                .args
-                .first()
-                .map_or(BqType::UntypedNull, |a| infer_expr_type(&a.expr, row, ctx));
-            if let BqType::Range(r) = arg0 {
+            if let BqType::Range(r) = first_type() {
                 r.to_bq_type()
             } else {
                 BqType::UntypedNull
