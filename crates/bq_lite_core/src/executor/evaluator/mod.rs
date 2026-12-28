@@ -86,13 +86,24 @@ pub(super) fn eval_expr(expr: &Expr, row: &EvalRow, ctx: &ExecContext<'_>) -> Bq
     eval_expr_ref(expr, RowRef::Single(row), ctx)
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`eval_expr_node` covers every variant"
+)]
 pub(super) fn eval_expr_ref(
     expr: &Expr,
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    // Runs for every expression of every row, so the result must not be moved.
-    let mut result = eval_expr_node(expr, row, ctx);
+    // Runs for every expression of every row: the most common ones skip the big dispatch below,
+    // and the result is not moved to add the position of an error.
+    let mut result = match expr {
+        Expr::Literal(lit) => literals::eval_literal(lit),
+        Expr::Ident(id) => resolve_single_ident(&id.value, row, ctx),
+        Expr::CompoundIdent(parts) => resolve_compound_ident(parts, row, ctx),
+        Expr::Binary { left, op, right } => eval_binary_expr(*op, left, right, row, ctx),
+        _ => eval_expr_node(expr, row, ctx),
+    };
     if let Err(error) = &mut result {
         error_site::mark_error(expr, error);
     }
@@ -202,6 +213,18 @@ fn eval_expr_node(expr: &Expr, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResu
     }
 }
 
+/// Kept out of `eval_binary_expr`, which runs for every row.
+#[cold]
+fn check_null_factor(
+    op: crate::ast::BinaryOp,
+    factor: &Expr,
+    row: RowRef<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<()> {
+    let ty = infer_expr_type_public(factor, row.as_eval_row().as_ref(), ctx);
+    ops::check_interval_factor(op, &ty)
+}
+
 fn eval_binary_expr(
     op: crate::ast::BinaryOp,
     left: &Expr,
@@ -247,11 +270,8 @@ fn eval_binary_expr(
         }
     }
     let (l, r) = adapt_literal_operands(left, right, l, r)?;
-    if r.is_null() && matches!(l, BqValue::Interval(_)) {
-        ops::check_interval_factor(
-            op,
-            &infer_expr_type_public(right, row.as_eval_row().as_ref(), ctx),
-        )?;
+    if matches!(l, BqValue::Interval(_)) && r.is_null() {
+        check_null_factor(op, right, row, ctx)?;
     }
     eval_binary(op, l, r)
 }
