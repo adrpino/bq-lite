@@ -2,7 +2,11 @@
 
 use crate::ast::{Expr, Literal};
 use crate::error::{BqError, BqErrorKind, ErrorSite};
+use crate::executor::context::{ExecContext, RowRef};
+use crate::executor::query::any_child_expr;
 use crate::parser::site::site_key;
+
+use super::eval_node;
 
 /// Messages of errors that `BigQuery` finds before it runs the query. Errors that depend on the
 /// data have no position.
@@ -69,12 +73,41 @@ fn error_site(expr: &Expr, error: &BqError) -> Option<ErrorSite> {
         .map(|(_, part)| site(*part))
 }
 
-/// Keeps the innermost expression: the outer ones see an error that is marked already.
+/// Finds the innermost part of `expr` that fails with `error`, by evaluating the parts again.
 #[cold]
-pub(super) fn mark_error(expr: &Expr, error: &mut BqError) {
-    if error.site.is_none() && error.span.is_none() {
+pub(super) fn mark_failed_part(
+    expr: &Expr,
+    row: RowRef<'_>,
+    ctx: &ExecContext<'_>,
+    error: &mut BqError,
+) {
+    if error.site.is_some() || error.span.is_some() || !has_position(error) {
+        return;
+    }
+    any_child_expr(expr, &mut |part| {
+        let Err(found) = eval_node(part, row, ctx) else {
+            return false;
+        };
+        if found.message != error.message {
+            return false;
+        }
+        error.site = found.site;
+        mark_failed_part(part, row, ctx, error);
+        true
+    });
+    if error.site.is_none() {
         error.site = error_site(expr, error);
     }
+}
+
+fn has_position(error: &BqError) -> bool {
+    let is_literal_error = LOCATED_LITERALS
+        .iter()
+        .any(|start| error.message.starts_with(start));
+    is_literal_error
+        || LOCATED
+            .iter()
+            .any(|(start, _)| error.message.starts_with(start))
 }
 
 /// Finds the position of the error in the query.

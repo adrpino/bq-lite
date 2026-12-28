@@ -165,6 +165,14 @@ query_benches! {
         "SELECT ARRAY_LENGTH(items), items[OFFSET(5)], ARRAY_LENGTH(ARRAY_REVERSE(items)) FROM bench.lists";
     unnest_big_arrays: 1 x "SELECT SUM(x) FROM bench.lists, UNNEST(items) AS x";
 
+    // The cost of each expression: many small ones per row
+    expr_comparisons: 1 x
+        "SELECT COUNTIF(val > 1 AND val < 9000 AND grp >= 0 AND grp <> 7 AND id > 0 AND val <> grp) FROM bench.facts";
+    expr_nested_arithmetic: 1 x "SELECT SUM(((val + 1) * 2 - (grp + 3)) * ((id - 4) + (val - 5))) FROM bench.facts";
+    expr_nested_case: 1 x
+        "SELECT SUM(CASE WHEN val < 10 THEN 1 WHEN grp = 3 THEN 2 WHEN val > 9000 THEN CASE WHEN grp > 9 THEN 3 ELSE 4 END ELSE 5 END)
+         FROM bench.facts";
+
     // Dates, formats and JSON
     date_add_and_diff: 1 x
         "SELECT DATE_ADD(day, INTERVAL 3 DAY), DATE_DIFF(DATE '2024-01-01', day, MONTH), DATE_TRUNC(day, WEEK) FROM bench.facts";

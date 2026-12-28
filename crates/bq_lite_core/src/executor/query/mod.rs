@@ -21,6 +21,7 @@ mod cte_refs;
 mod exec_util;
 pub(in crate::executor) use agg_top::eval_hll_extract;
 pub(in crate::executor) use exec_util::hash_row_cols;
+pub(in crate::executor) use qualify_alias::any_child_expr;
 mod from;
 mod from_unnest;
 mod governance;

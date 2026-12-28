@@ -318,7 +318,10 @@ fn check_field_access_type(ty: &BqType, field: &str) -> BqResult<()> {
     }
 }
 
-fn any_child_expr(expr: &Expr, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
+pub(in crate::executor) fn any_child_expr(
+    expr: &Expr,
+    pred: &mut impl FnMut(&Expr) -> bool,
+) -> bool {
     match expr {
         Expr::Function(call) => {
             call.args.iter().any(|a| pred(&a.expr))

@@ -9,7 +9,7 @@ use crate::types::coercion::{coerce_value, common_supertype};
 use crate::types::{BqStructFieldValue, BqType, BqValue};
 
 use super::lambda::infer_expr_col_name;
-use super::{coerce_to_expr_supertype_ref, eval_expr, eval_expr_ref, is_float_literal_expr};
+use super::{coerce_to_expr_supertype_ref, eval_expr, eval_node, is_float_literal_expr};
 
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -167,7 +167,7 @@ fn try_eval_json_value_borrowed(
     if let Expr::Literal(crate::ast::Literal::String(path)) = &path_arg.expr {
         return Some(eval_json_value_borrowed(doc_ref, path, legacy));
     }
-    let path_val = match eval_expr_ref(&path_arg.expr, row, ctx) {
+    let path_val = match eval_node(&path_arg.expr, row, ctx) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -250,10 +250,10 @@ fn eval_if_short_circuit(
     let [cond_arg, t_arg, f_arg] = call.args.as_slice() else {
         return Err(BqError::query("IF expects 3 arguments"));
     };
-    let cond = eval_expr_ref(&cond_arg.expr, row, ctx)?;
+    let cond = eval_node(&cond_arg.expr, row, ctx)?;
     let val = match cond {
-        BqValue::Bool(true) => eval_expr_ref(&t_arg.expr, row, ctx)?,
-        BqValue::Bool(false) | BqValue::Null => eval_expr_ref(&f_arg.expr, row, ctx)?,
+        BqValue::Bool(true) => eval_node(&t_arg.expr, row, ctx)?,
+        BqValue::Bool(false) | BqValue::Null => eval_node(&f_arg.expr, row, ctx)?,
         other => {
             return Err(BqError::query(format!(
                 "IF condition must be BOOL, got {}",
@@ -276,8 +276,8 @@ fn eval_range_call_typed(
     let [s_arg, e_arg] = call.args.as_slice() else {
         return Err(BqError::query("RANGE expects 2 arguments"));
     };
-    let start = eval_expr_ref(&s_arg.expr, row, ctx)?;
-    let end = eval_expr_ref(&e_arg.expr, row, ctx)?;
+    let start = eval_node(&s_arg.expr, row, ctx)?;
+    let end = eval_node(&e_arg.expr, row, ctx)?;
     if start.is_null() && end.is_null() {
         let owned = row.as_eval_row();
         let t1 = infer_expr_type_public(&s_arg.expr, owned.as_ref(), ctx);
@@ -311,7 +311,7 @@ fn eval_coalesce_short_circuit(
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     for arg in &call.args {
-        let val = eval_expr_ref(&arg.expr, row, ctx)?;
+        let val = eval_node(&arg.expr, row, ctx)?;
         if !val.is_null() {
             if call
                 .args
@@ -335,9 +335,9 @@ fn eval_ifnull_short_circuit(
     let [a_arg, b_arg] = call.args.as_slice() else {
         return Err(BqError::query("IFNULL expects 2 arguments"));
     };
-    let a = eval_expr_ref(&a_arg.expr, row, ctx)?;
+    let a = eval_node(&a_arg.expr, row, ctx)?;
     let val = if a.is_null() {
-        eval_expr_ref(&b_arg.expr, row, ctx)?
+        eval_node(&b_arg.expr, row, ctx)?
     } else {
         a
     };
@@ -352,8 +352,8 @@ fn eval_nullif_typed(
     let [a_arg, b_arg] = call.args.as_slice() else {
         return Err(BqError::query("NULLIF expects 2 arguments"));
     };
-    let a = eval_expr_ref(&a_arg.expr, row, ctx)?;
-    let b = eval_expr_ref(&b_arg.expr, row, ctx)?;
+    let a = eval_node(&a_arg.expr, row, ctx)?;
+    let b = eval_node(&b_arg.expr, row, ctx)?;
     super::reject_arrays("NULLIF", &a)?;
     if matches!(a, BqValue::Interval(_)) {
         return Err(BqError::query("Unsupported type in function NULL_IF"));
@@ -595,7 +595,7 @@ pub(super) fn eval_array_literal(
     let mut values = Vec::with_capacity(elements.len());
     let mut types = Vec::with_capacity(elements.len());
     for el in elements {
-        let v = eval_expr_ref(el, row, ctx)?;
+        let v = eval_node(el, row, ctx)?;
         types.push(v.infer_type()?);
         values.push(v);
     }
@@ -671,7 +671,7 @@ pub(super) fn eval_struct_literal(
 ) -> BqResult<BqValue> {
     let mut out = Vec::with_capacity(fields.len());
     for field in fields {
-        let value = eval_expr_ref(&field.expr, row, ctx)?;
+        let value = eval_node(&field.expr, row, ctx)?;
         let name = field
             .name
             .as_ref()

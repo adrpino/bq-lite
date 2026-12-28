@@ -321,10 +321,11 @@ Reproduce locally (containers and pulled images are cleaned up automatically on 
 ./scripts/bench-emulators.sh --platform linux/amd64
 ```
 
-Every pull request runs the engine benchmarks (`crates/bq_lite_core/benches/engine_bench.rs`) on its own code and on `main`, and fails when one is more than 20% slower. Run them locally with:
+Every pull request runs the engine benchmarks (`crates/bq_lite_core/benches/engine_bench.rs`) on its own code and on `main`, and fails when one is more than 20% slower. Run the same comparison locally with:
 
 ```bash
-cargo bench -p bq-lite-core --bench engine_bench
+./scripts/bench-compare.sh main                    # all benchmarks
+./scripts/bench-compare.sh main expr_ case_        # only these
 ```
 
 ## Embedded Rust Usage (`bq-lite-core`)

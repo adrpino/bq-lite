@@ -6,7 +6,7 @@ use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::types::BqValue;
 
 use super::subquery_cache::eval_in_subquery;
-use super::{eval_expr, eval_expr_ref, literals, ops};
+use super::{eval_expr, eval_node, literals, ops};
 
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -20,13 +20,13 @@ pub(super) fn eval_like_quantified_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let lhs = eval_expr_ref(expr, row, ctx)?;
+    let lhs = eval_node(expr, row, ctx)?;
     let patterns = match target {
         InTarget::List(exprs) => exprs
             .iter()
-            .map(|e| eval_expr_ref(e, row, ctx))
+            .map(|e| eval_node(e, row, ctx))
             .collect::<BqResult<Vec<_>>>()?,
-        InTarget::Unnest(arr_expr) => match eval_expr_ref(arr_expr, row, ctx)? {
+        InTarget::Unnest(arr_expr) => match eval_node(arr_expr, row, ctx)? {
             BqValue::Null => Vec::new(),
             BqValue::Array(items) => items,
             other => {
@@ -112,7 +112,7 @@ pub(super) fn eval_in_expr(
         Some(Ok(v)) => v,
         Some(Err(e)) => return Err(e),
         None => {
-            owned_lhs = eval_expr_ref(expr, row, ctx)?;
+            owned_lhs = eval_node(expr, row, ctx)?;
             &owned_lhs
         }
     };
@@ -172,8 +172,8 @@ pub(super) fn eval_subscript(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let base = eval_expr_ref(expr, row, ctx)?;
-    let idx_val = eval_expr_ref(index, row, ctx)?;
+    let base = eval_node(expr, row, ctx)?;
+    let idx_val = eval_node(index, row, ctx)?;
     eval_subscript_values(base, kind, idx_val)
 }
 
@@ -267,9 +267,9 @@ pub(super) fn eval_extract(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let val = eval_expr_ref(expr, row, ctx)?;
+    let val = eval_node(expr, row, ctx)?;
     let tz_val = time_zone
-        .map(|tz_e| eval_expr_ref(tz_e, row, ctx))
+        .map(|tz_e| eval_node(tz_e, row, ctx))
         .transpose()?;
     eval_extract_value(part, val, tz_val.as_ref())
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the benchmark times of two builds: compare_benches.py <base_bin> <head_bin>
+"""Compare the benchmark times of two builds: compare_benches.py <base_bin> <head_bin> [name...]
 
 The builds take turns on the same machine, so changes in its speed affect both. A benchmark
 fails when it is slower than the limit in most rounds and also over all rounds. Each round
@@ -45,7 +45,7 @@ def run(binary: str, is_base: bool) -> dict[str, Sample]:
     env = dict(os.environ)
     if is_base:
         env["BENCH_SKIP_UNSUPPORTED"] = "1"
-    args = ["--bench", "--color", "never", "--sample-count", str(SAMPLES), "--sample-size", "1"]
+    args = ["--bench", "--color", "never", "--sample-count", str(SAMPLES), "--sample-size", "1", *sys.argv[3:]]
     done = subprocess.run([binary, *args], capture_output=True, text=True, env=env)
     samples = parse_samples(done.stdout)
     if done.returncode != 0 or not samples:
@@ -72,7 +72,7 @@ def judge(base: list[Sample], head: list[Sample]) -> tuple[float, str]:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         sys.exit(__doc__)
     binaries = {"base": sys.argv[1], "head": sys.argv[2]}
     times: dict[str, dict[str, list[Sample]]] = {"base": {}, "head": {}}

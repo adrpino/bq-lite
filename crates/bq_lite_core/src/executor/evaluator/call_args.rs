@@ -103,7 +103,7 @@ pub(in crate::executor) fn eval_call_args(
             args.push(mode);
             continue;
         }
-        args.push(super::eval_expr_ref(&arg.expr, row, ctx)?);
+        args.push(super::eval_node(&arg.expr, row, ctx)?);
     }
     arrange_args(upper, call, &mut args)?;
     Ok(args)
@@ -124,7 +124,7 @@ pub(in crate::executor) fn eval_static_call(
             ))))
         }
         ("HLL_COUNT.EXTRACT", [arg]) => {
-            let sketch = super::eval_expr_ref(&arg.expr, row, ctx)?;
+            let sketch = super::eval_node(&arg.expr, row, ctx)?;
             crate::executor::query::eval_hll_extract(&sketch).map(Some)
         }
         ("PERCENTILE_CONT" | "PERCENTILE_DISC", _) => Err(BqError::query(format!(

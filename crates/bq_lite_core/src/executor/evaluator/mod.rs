@@ -86,26 +86,16 @@ pub(super) fn eval_expr(expr: &Expr, row: &EvalRow, ctx: &ExecContext<'_>) -> Bq
     eval_expr_ref(expr, RowRef::Single(row), ctx)
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "`eval_expr_node` covers every variant"
-)]
+/// Evaluates a whole expression. Its parts use `eval_node`: looking for the position of an error
+/// in each of them would slow down every row.
 pub(super) fn eval_expr_ref(
     expr: &Expr,
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    // Runs for every expression of every row: the most common ones skip the big dispatch below,
-    // and the result is not moved to add the position of an error.
-    let mut result = match expr {
-        Expr::Literal(lit) => literals::eval_literal(lit),
-        Expr::Ident(id) => resolve_single_ident(&id.value, row, ctx),
-        Expr::CompoundIdent(parts) => resolve_compound_ident(parts, row, ctx),
-        Expr::Binary { left, op, right } => eval_binary_expr(*op, left, right, row, ctx),
-        _ => eval_expr_node(expr, row, ctx),
-    };
+    let mut result = eval_node(expr, row, ctx);
     if let Err(error) = &mut result {
-        error_site::mark_error(expr, error);
+        error_site::mark_failed_part(expr, row, ctx, error);
     }
     result
 }
@@ -114,7 +104,7 @@ pub(super) fn eval_expr_ref(
     clippy::too_many_lines,
     reason = "Single dispatch table over all Expr AST variants"
 )]
-fn eval_expr_node(expr: &Expr, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
+fn eval_node(expr: &Expr, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
     match expr {
         Expr::Literal(lit) => literals::eval_literal(lit),
         Expr::Ident(id) => resolve_single_ident(&id.value, row, ctx),
@@ -122,10 +112,10 @@ fn eval_expr_node(expr: &Expr, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResu
         Expr::Parameter(_) | Expr::PositionalParam(_) | Expr::SystemVar(_) => {
             eval_param_or_sysvar(expr, ctx)
         }
-        Expr::Grouped(inner) => eval_expr_ref(inner, row, ctx),
+        Expr::Grouped(inner) => eval_node(inner, row, ctx),
         Expr::Unary { op, expr } => eval_unary_expr(*op, expr, row, ctx),
         Expr::Binary { left, op, right } => eval_binary_expr(*op, left, right, row, ctx),
-        Expr::Is { expr, test } => Ok(eval_is_test(&eval_expr_ref(expr, row, ctx)?, *test)),
+        Expr::Is { expr, test } => Ok(eval_is_test(&eval_node(expr, row, ctx)?, *test)),
         Expr::Between {
             expr,
             negated,
@@ -175,7 +165,7 @@ fn eval_expr_node(expr: &Expr, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResu
         } => eval_struct_literal(explicit_type.as_ref(), fields, row, ctx),
         Expr::Subscript { expr, kind, index } => eval_subscript(expr, *kind, index, row, ctx),
         Expr::FieldAccess { expr, field } => {
-            access_struct_field(&eval_expr_ref(expr, row, ctx)?, &field.value)
+            access_struct_field(&eval_node(expr, row, ctx)?, &field.value)
         }
         Expr::Extract {
             part,
@@ -233,19 +223,19 @@ fn eval_binary_expr(
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     if matches!(op, crate::ast::BinaryOp::And | crate::ast::BinaryOp::Or) {
-        let l = eval_expr_ref(left, row, ctx)?;
+        let l = eval_node(left, row, ctx)?;
         let lb = to_opt_bool(&l)?;
         if (op == crate::ast::BinaryOp::And && lb == Some(false))
             || (op == crate::ast::BinaryOp::Or && lb == Some(true))
         {
             return Ok(BqValue::Bool(lb.unwrap_or(false)));
         }
-        let r = eval_expr_ref(right, row, ctx)?;
+        let r = eval_node(right, row, ctx)?;
         let rb = to_opt_bool(&r)?;
         return Ok(combine_logical(op, lb, rb));
     }
-    let mut l = eval_expr_ref(left, row, ctx)?;
-    let mut r = eval_expr_ref(right, row, ctx)?;
+    let mut l = eval_node(left, row, ctx)?;
+    let mut r = eval_node(right, row, ctx)?;
     if matches!(
         op,
         crate::ast::BinaryOp::Eq
@@ -326,7 +316,7 @@ fn eval_interval_expr(
 ) -> BqResult<BqValue> {
     let is_str_literal = matches!(value, Expr::Literal(crate::ast::Literal::String(_)))
         || matches!(value, Expr::Ident(id) if ctx.catalog.get_constant(&id.value).is_some());
-    let val = eval_expr_ref(value, row, ctx)?;
+    let val = eval_node(value, row, ctx)?;
     if val.is_null() {
         return Ok(BqValue::Null);
     }
@@ -357,7 +347,7 @@ fn eval_unary_expr(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let val = eval_expr_ref(expr, row, ctx)?;
+    let val = eval_node(expr, row, ctx)?;
     eval_unary(op, val)
 }
 
@@ -517,9 +507,9 @@ fn eval_between(
     row: RowRef<'_>,
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
-    let mut v = eval_expr_ref(expr, row, ctx)?;
-    let mut l = eval_expr_ref(low, row, ctx)?;
-    let mut h = eval_expr_ref(high, row, ctx)?;
+    let mut v = eval_node(expr, row, ctx)?;
+    let mut l = eval_node(low, row, ctx)?;
+    let mut h = eval_node(high, row, ctx)?;
     let is_lit_str = |e: &Expr| matches!(e, Expr::Literal(crate::ast::Literal::String(_)));
     let temporal_ty = [&v, &l, &h].iter().find_map(|val| {
         #[expect(
@@ -566,8 +556,8 @@ fn eval_like_expr(
     if let Some(res) = literals::try_eval_like_borrowed(expr, negated, pattern, row) {
         return res;
     }
-    let val = eval_expr_ref(expr, row, ctx)?;
-    let pat = eval_expr_ref(pattern, row, ctx)?;
+    let val = eval_node(expr, row, ctx)?;
+    let pat = eval_node(pattern, row, ctx)?;
     if val.is_null() || pat.is_null() {
         return Ok(BqValue::Null);
     }
@@ -614,9 +604,9 @@ fn eval_cast_expr(
     ctx: &ExecContext<'_>,
 ) -> BqResult<BqValue> {
     let (expr, ty, safe, format, time_zone) = cast;
-    let val = eval_expr_ref(expr, row, ctx)?;
-    let fmt_val = format.map(|f| eval_expr_ref(f, row, ctx)).transpose()?;
-    let tz_val = time_zone.map(|z| eval_expr_ref(z, row, ctx)).transpose()?;
+    let val = eval_node(expr, row, ctx)?;
+    let fmt_val = format.map(|f| eval_node(f, row, ctx)).transpose()?;
+    let tz_val = time_zone.map(|z| eval_node(z, row, ctx)).transpose()?;
     reject_cast_to_json(expr, &val, ty, row, ctx)?;
     match cast_fmt::eval_cast_with_format(val, ty, fmt_val, tz_val) {
         Ok(v) => Ok(v),
