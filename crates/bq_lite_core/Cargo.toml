@@ -42,8 +42,13 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+divan = "0.1"
 proptest = "1"
 tempfile = "3"
+
+[[bench]]
+name = "engine_bench"
+harness = false
 
 [lints]
 workspace = true
