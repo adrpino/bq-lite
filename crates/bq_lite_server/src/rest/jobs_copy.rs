@@ -8,6 +8,7 @@ use bq_lite_core::parser::parse_script;
 use bq_lite_core::{BqError, BqResult, BqValue, Engine, ForkMergeStatus, QueryResult};
 use serde_json::Value as JsonValue;
 
+use super::query_scope::QueryScope;
 use crate::state::ServerState;
 
 use super::jobs_dest::apply_query_destination;
@@ -92,7 +93,7 @@ impl QueryExecOutcome {
 ///   remain atomic on failure.
 pub(super) struct ParallelQueryReq {
     pub sql: String,
-    pub default_ds: Option<String>,
+    pub scope: QueryScope,
     pub named: BTreeMap<String, BqValue>,
     pub pos: Vec<BqValue>,
     pub dest: Option<(String, JsonValue)>,
@@ -123,7 +124,7 @@ pub(super) async fn execute_query_parallel(
                 let res = execute_single_query_lock_free(
                     state,
                     req.sql,
-                    req.default_ds,
+                    req.scope,
                     req.named,
                     req.pos,
                     req.dest,
@@ -142,7 +143,7 @@ pub(super) async fn execute_query_parallel(
                 let res = execute_ctas_lock_free(
                     state,
                     (**ct).clone(),
-                    req.default_ds,
+                    req.scope,
                     req.named,
                     req.pos,
                     req.progress,
@@ -155,7 +156,7 @@ pub(super) async fn execute_query_parallel(
                 let res = super::gcs::execute_export_data_async(
                     state,
                     (**ed).clone(),
-                    req.default_ds,
+                    req.scope,
                     req.named,
                     req.pos,
                     req.cancel,
@@ -319,7 +320,7 @@ fn run_sql_and_dest(
     let qr = run_sql_on_fork(
         fork,
         &req.sql,
-        req.default_ds.clone(),
+        &req.scope,
         &req.named,
         &req.pos,
         req.script_parent.as_ref().map(|p| (state, p)),
@@ -340,7 +341,7 @@ fn run_sql_and_dest(
 async fn execute_single_query_lock_free(
     state: &ServerState,
     sql: String,
-    default_ds: Option<String>,
+    scope: QueryScope,
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
     dest: Option<(String, JsonValue)>,
@@ -354,9 +355,7 @@ async fn execute_single_query_lock_free(
     let qr = tokio::task::spawn_blocking(move || {
         snapshot.set_query_progress(progress);
         snapshot.set_cancel_flag(cancel.clone());
-        if default_ds.is_some() {
-            snapshot.catalog_mut().set_default_dataset(default_ds);
-        }
+        scope.apply(snapshot.catalog_mut());
         let qr = snapshot.query_with_params(&sql, &named, &pos)?;
         drop(snapshot);
         if let Some((project_id, query_cfg)) = dest {
@@ -384,7 +383,7 @@ async fn execute_single_query_lock_free(
 async fn execute_ctas_lock_free(
     state: &ServerState,
     ct: CreateTableStmt,
-    default_ds: Option<String>,
+    scope: QueryScope,
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
     progress: Option<Arc<bq_lite_core::executor::QueryProgress>>,
@@ -396,9 +395,7 @@ async fn execute_ctas_lock_free(
     let qr = tokio::task::spawn_blocking(move || {
         snapshot.set_query_progress(progress);
         snapshot.set_cancel_flag(cancel.clone());
-        if default_ds.is_some() {
-            snapshot.catalog_mut().set_default_dataset(default_ds);
-        }
+        scope.apply(snapshot.catalog_mut());
         let prepared = match snapshot.prepare_ctas_with_params(&ct, &named, &pos) {
             Ok(p) => p,
             Err(err) => {
@@ -442,14 +439,14 @@ async fn execute_ctas_lock_free(
 pub(super) async fn dry_run_sql_async(
     state: &ServerState,
     sql: String,
-    default_ds: Option<String>,
+    scope: QueryScope,
     named: BTreeMap<String, BqValue>,
     pos: Vec<BqValue>,
 ) -> BqResult<QueryResult> {
     let mut fork = state.engine.read().fork_isolated();
     let st = state.clone();
     tokio::task::spawn_blocking(move || {
-        let res = run_sql_on_fork(&mut fork, &sql, default_ds, &named, &pos, None);
+        let res = run_sql_on_fork(&mut fork, &sql, &scope, &named, &pos, None);
         drop(fork);
         st.engine.write().storage_mut().gc_orphaned_chunks();
         res
@@ -475,17 +472,14 @@ fn reject_script_only_statement(stmts: &[Statement]) -> BqResult<()> {
 fn run_sql_on_fork(
     fork: &mut Engine,
     sql: &str,
-    default_ds: Option<String>,
+    scope: &QueryScope,
     named: &BTreeMap<String, BqValue>,
     pos: &[BqValue],
     observer_ctx: Option<(&ServerState, &ScriptParentCtx)>,
 ) -> BqResult<QueryResult> {
-    let prev_ds = fork.catalog().default_dataset().map(str::to_owned);
     let stmts = parse_script(sql)?;
     reject_script_only_statement(&stmts)?;
-    if default_ds.is_some() {
-        fork.catalog_mut().set_default_dataset(default_ds);
-    }
+    let previous = scope.apply(fork.catalog_mut());
     let res = if stmts.len() == 1 && matches!(stmts.first(), Some(Statement::Query(_))) {
         fork.query_with_params(sql, named, pos)
     } else if let Some((state, parent)) = observer_ctx.filter(|_| is_script_stmts(&stmts)) {
@@ -501,6 +495,6 @@ fn run_sql_on_fork(
         fork.clear_temp_objects();
         r
     };
-    fork.catalog_mut().set_default_dataset(prev_ds);
+    previous.restore(fork.catalog_mut());
     res
 }

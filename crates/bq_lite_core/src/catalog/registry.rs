@@ -93,6 +93,11 @@ impl Catalog {
         self.default_dataset = ds;
     }
 
+    /// Sets the project that dataset names without a project resolve against.
+    pub fn set_default_project(&mut self, project: impl Into<String>) {
+        self.default_project = project.into();
+    }
+
     pub fn ensure_project(&mut self, project: &str) -> &mut ProjectMeta {
         let arc = self
             .projects

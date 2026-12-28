@@ -9,6 +9,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
+use super::query_scope::QueryScope;
 use crate::state::{JobRecord, JobScriptMeta, JobStatus, ServerState};
 use crate::wire_json::{bq_error_response, encode_schema, WireFormatOptions, WireRows};
 
@@ -57,11 +58,7 @@ pub(super) async fn sync_query(
         .and_then(JsonValue::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(10_000);
-    let default_ds = body
-        .get("defaultDataset")
-        .and_then(|d| d.get("datasetId"))
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned);
+    let scope = QueryScope::of_request(&project_id, body.get("defaultDataset"));
 
     let (named_params, pos_params) = match parse_query_params(&body) {
         Ok(p) => p,
@@ -69,7 +66,7 @@ pub(super) async fn sync_query(
     };
 
     if dry_run {
-        return match dry_run_sql_async(&state, sql.to_owned(), default_ds, named_params, pos_params)
+        return match dry_run_sql_async(&state, sql.to_owned(), scope, named_params, pos_params)
             .await
         {
             Ok(qr) => {
@@ -97,7 +94,7 @@ pub(super) async fn sync_query(
     });
     let req = ParallelQueryReq {
         sql: sql.to_owned(),
-        default_ds,
+        scope,
         named: named_params,
         pos: pos_params,
         dest: None,
@@ -400,11 +397,7 @@ async fn run_insert_query_job(
         .and_then(|c| c.get("dryRun"))
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let default_ds = query_cfg
-        .get("defaultDataset")
-        .and_then(|d| d.get("datasetId"))
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned);
+    let scope = QueryScope::of_request(&project_id, query_cfg.get("defaultDataset"));
     let (named_params, pos_params) = match parse_query_params(query_cfg) {
         Ok(p) => p,
         Err(err) => return bq_error_response(&err),
@@ -423,7 +416,7 @@ async fn run_insert_query_job(
     if dry_run {
         return run_dry_run_query_job(
             state,
-            (project_id, job_id, location, sql, default_ds),
+            (project_id, job_id, location, sql, scope),
             named_params,
             pos_params,
             stored_cfg,
@@ -453,7 +446,7 @@ async fn run_insert_query_job(
         state.clone(),
         script_parent,
         sql,
-        default_ds,
+        scope,
         named_params,
         pos_params,
         dest,
@@ -511,7 +504,7 @@ fn spawn_query_job_worker(
     bg_state: ServerState,
     parent_ctx: ScriptParentCtx,
     sql: String,
-    default_ds: Option<String>,
+    scope: QueryScope,
     named_params: std::collections::BTreeMap<String, bq_lite_core::BqValue>,
     pos_params: Vec<bq_lite_core::BqValue>,
     dest: Option<(String, JsonValue)>,
@@ -523,7 +516,7 @@ fn spawn_query_job_worker(
     tokio::spawn(async move {
         let req = ParallelQueryReq {
             sql,
-            default_ds,
+            scope,
             named: named_params,
             pos: pos_params,
             dest,
@@ -548,15 +541,15 @@ fn spawn_query_job_worker(
 
 async fn run_dry_run_query_job(
     state: &ServerState,
-    meta: (String, String, String, String, Option<String>),
+    meta: (String, String, String, String, QueryScope),
     named_params: std::collections::BTreeMap<String, bq_lite_core::BqValue>,
     pos_params: Vec<bq_lite_core::BqValue>,
     stored_cfg: Option<JsonValue>,
 ) -> Response {
-    let (project_id, job_id, location, sql, default_ds) = meta;
+    let (project_id, job_id, location, sql, scope) = meta;
     let started = Utc::now();
     let (result, error) =
-        match dry_run_sql_async(state, sql.clone(), default_ds, named_params, pos_params).await {
+        match dry_run_sql_async(state, sql.clone(), scope, named_params, pos_params).await {
             Ok(qr) => (Some(std::sync::Arc::new(qr)), None),
             Err(err) => (None, Some(*err)),
         };

@@ -336,11 +336,7 @@ pub(super) fn expr_subcols_covered_by_keys(expr: &Expr, keys: &GroupedKeys<'_>) 
         return false;
     }
     let mut saw_col = false;
-    if check_subcols_covered(inner, keys, &mut saw_col) {
-        saw_col
-    } else {
-        false
-    }
+    check_subcols_covered(inner, keys, &mut saw_col) && saw_col
 }
 
 #[expect(

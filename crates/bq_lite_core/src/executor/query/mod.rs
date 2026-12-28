@@ -361,9 +361,9 @@ fn execute_select_full(
     };
 
     if select.distinct {
-        let (deduped_proj, _) = dedup_eval_rows_with_sources(projected, qualify_src)?;
+        let (deduped_proj, _) =
+            dedup_eval_rows_with_sources(projected, std::mem::take(&mut qualify_src))?;
         projected = deduped_proj;
-        qualify_src = Vec::new();
     }
 
     if effective_order.is_empty() {
