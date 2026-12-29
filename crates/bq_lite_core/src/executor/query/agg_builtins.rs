@@ -8,12 +8,13 @@ use crate::executor::evaluator::{compare_values, eval_expr, values_distinct_eq};
 use crate::types::{BqType, BqValue};
 
 use super::agg_approx::{
-    eval_any_value, eval_approx_count_distinct, eval_approx_quantiles, eval_array_concat_agg,
-    eval_avg, eval_bitwise_bytes_agg, eval_bivariate_stat_agg, eval_stat_agg, sum_collected_values,
-    try_stream_sum, BivariateStatKind,
+    eval_any_value, eval_approx_quantiles, eval_array_concat_agg, eval_avg, eval_bitwise_bytes_agg,
+    eval_bivariate_stat_agg, eval_stat_agg, sum_collected_values, try_stream_sum,
+    BivariateStatKind,
 };
 use super::agg_array::{build_array_agg_spec, ArrayAggAcc};
-use super::agg_top::{eval_approx_top, eval_extreme_by, eval_hll_agg, TieOrder};
+use super::agg_hll::{eval_approx_count_distinct, eval_hll_agg};
+use super::agg_top::{eval_approx_top, eval_extreme_by, TieOrder};
 use super::exec_util::{hash_single_value, RowSlice};
 use super::sort::sort_with_order_keys;
 

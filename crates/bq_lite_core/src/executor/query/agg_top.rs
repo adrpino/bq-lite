@@ -1,7 +1,7 @@
-//! `MAX_BY`, `MIN_BY`, `APPROX_TOP_COUNT`, `APPROX_TOP_SUM` and `HLL_COUNT.*`.
+//! `MAX_BY`, `MIN_BY`, `APPROX_TOP_COUNT` and `APPROX_TOP_SUM`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::ast::FunctionCall;
 use crate::error::{BqError, BqResult};
@@ -12,7 +12,7 @@ use crate::types::{BqStructFieldValue, BqValue};
 use super::agg_approx::sum_collected_values;
 use super::exec_util::{hash_single_value, RowSlice};
 
-fn arg_expr<'a>(
+pub(super) fn arg_expr<'a>(
     name: &str,
     call: &'a FunctionCall,
     position: usize,
@@ -206,109 +206,4 @@ fn top_groups(
             })
             .collect(),
     ))
-}
-
-const SKETCH_HEADER: &[u8] = b"bqlite-hll1";
-const HASH_LEN: usize = 8;
-
-/// A sketch holds the sorted hashes of the distinct values. Its bytes are not the ones `BigQuery`
-/// writes, so sketches cannot be exchanged between the two.
-fn encode_sketch(hashes: &BTreeSet<[u8; HASH_LEN]>) -> BqValue {
-    let mut out = SKETCH_HEADER.to_vec();
-    for hash in hashes {
-        out.extend_from_slice(hash);
-    }
-    BqValue::Bytes(out)
-}
-
-fn decode_sketch(name: &str, sketch: &BqValue) -> BqResult<BTreeSet<[u8; HASH_LEN]>> {
-    let invalid = || BqError::semantic(format!("Invalid or incompatible sketch in {name}"));
-    let BqValue::Bytes(raw) = sketch else {
-        return Err(BqError::query(format!(
-            "No matching signature for aggregate function {name}"
-        )));
-    };
-    let body = raw.strip_prefix(SKETCH_HEADER).ok_or_else(invalid)?;
-    if body.len() % HASH_LEN != 0 {
-        return Err(invalid());
-    }
-    body.chunks_exact(HASH_LEN)
-        .map(|chunk| <[u8; HASH_LEN]>::try_from(chunk).map_err(|_| invalid()))
-        .collect()
-}
-
-fn sketch_size(hashes: &BTreeSet<[u8; HASH_LEN]>) -> BqValue {
-    BqValue::Int64(i64::try_from(hashes.len()).unwrap_or(i64::MAX))
-}
-
-pub(in crate::executor) fn eval_hll_extract(sketch: &BqValue) -> BqResult<BqValue> {
-    if sketch.is_null() {
-        return Ok(BqValue::Int64(0));
-    }
-    decode_sketch("HLL_COUNT.EXTRACT", sketch).map(|hashes| sketch_size(&hashes))
-}
-
-pub(super) fn eval_hll_agg(
-    name: &str,
-    call: &FunctionCall,
-    rows: RowSlice<'_>,
-    ctx: &ExecContext<'_>,
-) -> BqResult<BqValue> {
-    let input = arg_expr(name, call, 0)?;
-    let is_init = name == "HLL_COUNT.INIT";
-    if let Some(precision) = call.args.get(1).filter(|_| is_init) {
-        let value = eval_expr(&precision.expr, &EvalRow::default(), ctx)?;
-        if !matches!(value, BqValue::Int64(10..=24)) {
-            return Err(BqError::query(
-                "Argument 2 to HLL_COUNT.INIT must be between 10 and 24",
-            ));
-        }
-    }
-    let mut hashes = BTreeSet::new();
-    let mut seen = false;
-    for row in rows.iter() {
-        let value = eval_expr(input, row, ctx)?;
-        if value.is_null() {
-            continue;
-        }
-        seen = true;
-        if !is_init {
-            hashes.append(&mut decode_sketch(name, &value)?);
-        } else if matches!(
-            value,
-            BqValue::Int64(_)
-                | BqValue::Numeric(_)
-                | BqValue::BigNumeric(_)
-                | BqValue::String(_)
-                | BqValue::StringCi(_)
-                | BqValue::Bytes(_)
-        ) {
-            hashes.insert(stable_hash(&value));
-        } else {
-            return Err(BqError::query(format!(
-                "No matching signature for aggregate function {name}\n  Argument types: {}",
-                value.infer_type()?
-            )));
-        }
-    }
-    Ok(match name {
-        "HLL_COUNT.MERGE" => sketch_size(&hashes),
-        _ if seen => encode_sketch(&hashes),
-        _ => BqValue::Null,
-    })
-}
-
-/// Sketches can be stored, so the hash must not change between runs.
-fn stable_hash(value: &BqValue) -> [u8; HASH_LEN] {
-    use sha2::{Digest, Sha256};
-    let digest = if let BqValue::Bytes(raw) = value {
-        Sha256::digest(raw)
-    } else {
-        Sha256::digest(value.to_string().as_bytes())
-    };
-    let mut out = [0; HASH_LEN];
-    for (slot, byte) in out.iter_mut().zip(digest.iter()) {
-        *slot = *byte;
-    }
-    out
 }
