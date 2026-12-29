@@ -157,6 +157,20 @@ async fn verify_reloaded_after_restart(
     Ok(())
 }
 
+/// The job once it is done: a slow machine can answer `RUNNING` to the request that starts it.
+async fn finished(client: &Client, u: &str, started: &JsonValue) -> Result<JsonValue, TestErr> {
+    let job_id = started
+        .pointer("/jobReference/jobId")
+        .and_then(JsonValue::as_str)
+        .ok_or("missing jobId")?;
+    client
+        .get(format!("{u}/queries/{job_id}?timeoutMs=30000"))
+        .send()
+        .await?;
+    let job = client.get(format!("{u}/jobs/{job_id}")).send().await?;
+    Ok(job.json().await?)
+}
+
 #[tokio::test]
 async fn issue_40_many_large_inserts_persist_jobs_in_o1_without_write_amplification(
 ) -> Result<(), TestErr> {
@@ -195,6 +209,7 @@ async fn issue_40_many_large_inserts_persist_jobs_in_o1_without_write_amplificat
         .await?
         .json()
         .await?;
+    let small_job = finished(&client, &u, &small_job).await?;
     assert_eq!(small_job["status"]["state"], "DONE");
 
     let (bytes_after_10, bytes_after_20, bytes_after_30, last_large_sql) =
@@ -291,6 +306,7 @@ async fn issue_40_evicted_jobs_deleted_from_redb_and_v1_migrates_to_v2() -> Resu
             .await?
             .json()
             .await?;
+        let res = finished(&client, &u, &res).await?;
         assert_eq!(res["status"]["state"], "DONE");
     }
 

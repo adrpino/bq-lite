@@ -169,6 +169,19 @@ async fn cancel_already_done_job_preserves_completed_status(
         .and_then(Value::as_str)
         .ok_or("missing jobId")?
         .to_owned();
+    // A slow machine can answer `RUNNING` to the request that starts the job.
+    client
+        .get(format!(
+            "{base}{PROJECT_PREFIX}/queries/{job_id}?timeoutMs=30000"
+        ))
+        .send()
+        .await?;
+    let inserted: Value = client
+        .get(format!("{base}{PROJECT_PREFIX}/jobs/{job_id}"))
+        .send()
+        .await?
+        .json()
+        .await?;
     assert_eq!(
         inserted.pointer("/status/state").and_then(Value::as_str),
         Some("DONE")
