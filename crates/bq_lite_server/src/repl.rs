@@ -250,9 +250,12 @@ fn handle_dot_command(
         return Ok(false);
     }
     if let Some(target) = cmd.strip_prefix(".schema ") {
+        let Some((dataset, table)) = target.trim().split_once('.') else {
+            writeln!(out, "Usage: .schema <ds.tbl>")?;
+            return Ok(false);
+        };
         let qr = eng.query(&format!(
-            "SELECT column_name, data_type, is_nullable FROM INFORMATION_SCHEMA.COLUMNS WHERE CONCAT(table_schema, '.', table_name) = '{}'",
-            target.trim()
+            "SELECT column_name, data_type, is_nullable FROM `{dataset}`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = '{table}'"
         ))?;
         render_table(&qr, out)?;
         return Ok(false);

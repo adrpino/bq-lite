@@ -167,6 +167,7 @@ fn collect_field_paths(
             BqType::String,
             BqValue::String(ty.to_string()),
         ),
+        super::collation::name_binding(qual, ty),
     ]));
     let inner = match ty {
         BqType::Array(el) => el.as_ref(),

@@ -1452,3 +1452,8 @@
 {"sql": "SELECT STRUCT(CAST('nan' AS FLOAT64), 1) = STRUCT(CAST('nan' AS FLOAT64), 1), STRUCT(DATE '2024-01-01', INTERVAL 24 HOUR) = STRUCT(DATE '2024-01-01', INTERVAL 1 DAY);", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["false", "true"]]}
 {"sql": "SELECT STRUCT(1, 2) = STRUCT(1, 2, 3);", "error": "No matching signature for operator = for argument types: STRUCT<INT64, INT64>, STRUCT<INT64, INT64, INT64>", "our_wording": true}
 {"sql": "SELECT STRUCT(1, 'a') = STRUCT('a', 1);", "error": "No matching signature for operator = for argument types: STRUCT<INT64, STRING>, STRUCT<STRING, INT64>", "our_wording": true}
+{"sql": "SELECT * FROM INFORMATION_SCHEMA.COLUMNS", "error": "Table \"INFORMATION_SCHEMA.COLUMNS\" must be qualified with a dataset (e.g. dataset.table)."}
+{"sql": "SELECT * FROM INFORMATION_SCHEMA.TABLES", "error": "Table \"INFORMATION_SCHEMA.TABLES\" must be qualified with a dataset (e.g. dataset.table)."}
+{"sql": "SELECT k, COUNT(*) n FROM (SELECT COLLATE(x,'und:ci') k FROM UNNEST(['aB','Ab','AB']) x) GROUP BY k", "schema": ["k:STRING", "n:INTEGER"], "rows": [["aB", "3"]]}
+{"sql": "SELECT k, COUNT(*) n FROM (SELECT COLLATE(x,'und:ci') k FROM UNNEST(['ab','AB','aB','Ab']) x) GROUP BY k", "schema": ["k:STRING", "n:INTEGER"], "rows": [["ab", "4"]]}
+{"sql": "SELECT DISTINCT COLLATE(x,'und:ci') k FROM UNNEST(['B','b','a','A','B']) x ORDER BY k", "schema": ["k:STRING"], "rows": [["a"], ["B"]]}
