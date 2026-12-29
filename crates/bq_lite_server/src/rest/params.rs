@@ -148,6 +148,7 @@ fn decode_param_value(val_json: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime

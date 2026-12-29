@@ -26,7 +26,9 @@ pub(crate) fn bq_value_to_json(val: &BqValue, strict: bool) -> BqResult<JsonValu
         BqValue::Float64(f) => float_to_json(*f, strict),
         BqValue::Numeric(n) => Ok(decimal_str_to_json(&n.to_string(), n.to_f64())),
         BqValue::BigNumeric(bn) => Ok(decimal_str_to_json(&bn.to_string(), bn.to_f64())),
-        BqValue::String(s) | BqValue::Geography(s) => Ok(JsonValue::String(s.clone())),
+        BqValue::String(s) | BqValue::StringCi(s) | BqValue::Geography(s) => {
+            Ok(JsonValue::String(s.clone()))
+        }
         BqValue::Bytes(b) => Ok(JsonValue::String(BASE64.encode(b))),
         BqValue::Date(d) => Ok(JsonValue::String(d.format("%Y-%m-%d").to_string())),
         BqValue::Datetime(dt) => Ok(JsonValue::String(format_datetime_text(*dt, 'T'))),

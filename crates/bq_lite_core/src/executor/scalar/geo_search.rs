@@ -259,7 +259,7 @@ fn eval_search(args: Vec<BqValue>) -> BqResult<BqValue> {
 
 fn collect_search_text(val: &BqValue, out: &mut String) {
     match val {
-        BqValue::String(s) => {
+        BqValue::String(s) | BqValue::StringCi(s) => {
             out.push(' ');
             out.push_str(s);
         }

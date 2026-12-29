@@ -115,7 +115,9 @@ fn bq_value_estimated_bytes(val: &BqValue) -> usize {
         | BqValue::Timestamp(_)
         | BqValue::Interval(_) => base,
         BqValue::BigNumeric(_) => base + 64,
-        BqValue::String(s) | BqValue::Geography(s) => base.saturating_add(s.len()),
+        BqValue::String(s) | BqValue::StringCi(s) | BqValue::Geography(s) => {
+            base.saturating_add(s.len())
+        }
         BqValue::Bytes(b) => base.saturating_add(b.len()),
         BqValue::Json(j) => base.saturating_add(json_estimated_bytes(j)),
         BqValue::Range(r) => {

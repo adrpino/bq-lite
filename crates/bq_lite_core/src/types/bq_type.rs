@@ -55,6 +55,8 @@ pub enum BqType {
     Numeric,
     BigNumeric,
     String,
+    /// `STRING` with the collation `und:ci`.
+    StringCi,
     Bytes,
     Date,
     Datetime,
@@ -77,6 +79,25 @@ impl BqType {
         Ok(Self::Array(Box::new(elem)))
     }
 
+    /// The type with the collation `und:ci` on every `STRING` in it.
+    #[must_use]
+    pub fn with_und_ci(self) -> Self {
+        if self == Self::String {
+            return Self::StringCi;
+        }
+        if let Self::Array(elem) = self {
+            return Self::Array(Box::new(elem.with_und_ci()));
+        }
+        if let Self::Struct(fields) = self {
+            let fields = fields.into_iter().map(|field| StructField {
+                name: field.name,
+                ty: field.ty.with_und_ci(),
+            });
+            return Self::Struct(fields.collect());
+        }
+        self
+    }
+
     /// Constructs a `STRUCT<...>` type.
     #[must_use]
     pub const fn structure(fields: Vec<StructField>) -> Self {
@@ -96,6 +117,7 @@ impl BqType {
             | Self::Numeric
             | Self::BigNumeric
             | Self::String
+            | Self::StringCi
             | Self::Bytes
             | Self::Time
             | Self::Interval
@@ -112,7 +134,7 @@ impl BqType {
     /// `BigQuery` REST API v2 schema `type` string.
     pub const fn rest_type_name(&self) -> &'static str {
         match self {
-            Self::UntypedNull | Self::String => "STRING",
+            Self::UntypedNull | Self::String | Self::StringCi => "STRING",
             Self::Bool => "BOOLEAN",
             Self::Int64 => "INTEGER",
             Self::Float64 => "FLOAT",
@@ -157,7 +179,7 @@ impl fmt::Display for BqType {
             Self::Float64 => f.write_str("FLOAT64"),
             Self::Numeric => f.write_str("NUMERIC"),
             Self::BigNumeric => f.write_str("BIGNUMERIC"),
-            Self::String => f.write_str("STRING"),
+            Self::String | Self::StringCi => f.write_str("STRING"),
             Self::Bytes => f.write_str("BYTES"),
             Self::Date => f.write_str("DATE"),
             Self::Datetime => f.write_str("DATETIME"),

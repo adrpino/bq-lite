@@ -3,11 +3,13 @@ use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::executor::query::infer_expr_type_public;
 use crate::executor::scalar::{
-    eval_format_typed, eval_json_value_borrowed, eval_scalar_builtin, is_scalar_registered,
+    eval_format_typed, eval_json_value_borrowed, eval_scalar_builtin, has_collation,
+    is_scalar_registered,
 };
-use crate::types::coercion::{coerce_value, common_supertype};
+use crate::types::coercion::coerce_value;
 use crate::types::{BqStructFieldValue, BqType, BqValue};
 
+use super::call_args::{infer_array_elem_type, reject_collated_args};
 use super::lambda::infer_expr_col_name;
 use super::{coerce_to_expr_supertype_ref, eval_expr, eval_node, is_float_literal_expr};
 
@@ -533,6 +535,7 @@ fn eval_user_scalar_udf(
     let empty = EvalRow::default();
     match &cf.body {
         crate::ast::FunctionBody::Expr(body_expr) => {
+            reject_collated_args(cf, call, args)?;
             let _guard = ctx.enter_frame(crate::executor::context::FrameKey::udf(&routine_ref))?;
             let mut sub_ctx = ctx.with_outer(&empty);
             for (param, val) in cf.params.iter().zip(resolved_args.iter()) {
@@ -552,13 +555,18 @@ fn eval_user_scalar_udf(
         }
         crate::ast::FunctionBody::Code(js_code) => {
             ctx.mark_impure();
-            eval_js_udf_dispatch(
+            let result = eval_js_udf_dispatch(
                 &fn_name,
                 &cf.params,
                 &resolved_args,
                 js_code,
                 cf.returns.as_ref(),
-            )
+            )?;
+            Ok(if args.iter().any(has_collation) {
+                result.with_und_ci()
+            } else {
+                result
+            })
         }
         crate::ast::FunctionBody::Query(_) => Err(BqError::query(format!(
             "'{fn_name}' is a table-valued function"
@@ -641,36 +649,6 @@ pub(super) fn eval_array_literal(
         })
         .collect::<BqResult<Vec<_>>>()?;
     Ok(BqValue::Array(coerced))
-}
-
-fn infer_array_elem_type(types: &mut [BqType], elements: &[Expr]) -> BqResult<BqType> {
-    super::adapt_literal_types(elements.iter(), types);
-    if let Ok(t) = common_supertype(types) {
-        return Ok(t);
-    }
-    let temporal = types.iter().find(|t| {
-        matches!(
-            t,
-            BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
-        )
-    });
-    if let Some(temp_ty) = temporal {
-        let adjusted: Vec<BqType> = types
-            .iter()
-            .zip(elements.iter())
-            .map(|(t, el)| {
-                if *t == BqType::String
-                    && matches!(el, Expr::Literal(crate::ast::Literal::String(_)))
-                {
-                    temp_ty.clone()
-                } else {
-                    t.clone()
-                }
-            })
-            .collect();
-        return common_supertype(&adjusted);
-    }
-    common_supertype(types)
 }
 
 pub(super) fn eval_struct_literal(

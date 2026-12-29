@@ -177,6 +177,7 @@ fn collect_field_paths(
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime

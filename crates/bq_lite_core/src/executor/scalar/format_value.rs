@@ -199,7 +199,7 @@ fn format_t_literal(val: &BqValue) -> String {
         BqValue::Float64(f) => format!("CAST(\"{}\" AS FLOAT64)", format_float64(*f)),
         BqValue::Numeric(n) => format!("NUMERIC \"{n}\""),
         BqValue::BigNumeric(bn) => format!("BIGNUMERIC \"{bn}\""),
-        BqValue::String(s) => quote_string(s),
+        BqValue::String(s) | BqValue::StringCi(s) => quote_string(s),
         BqValue::Bytes(b) => {
             let quote = literal_quote(b.contains(&b'"'), b.contains(&b'\''));
             format!("b{quote}{}{quote}", encode_bytes_literal(b, Some(quote)))

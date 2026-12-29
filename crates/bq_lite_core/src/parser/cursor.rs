@@ -15,6 +15,8 @@ pub(super) struct Parser {
     source: String,
     /// Inside `EXCEPTION WHEN ERROR THEN`, where `RAISE` alone is allowed.
     pub(super) in_handler: bool,
+    /// Inside the type of a table column, where `COLLATE` is allowed.
+    pub(super) in_column_type: bool,
     /// The first error of the current statement that is not a syntax error.
     deferred: Option<Box<BqError>>,
     /// Where every expression is, when a failed query is read again to find the error.
@@ -33,6 +35,7 @@ impl Parser {
             in_handler: false,
             deferred: None,
             sites: None,
+            in_column_type: false,
         }
     }
 
@@ -47,6 +50,7 @@ impl Parser {
             in_handler: false,
             deferred: None,
             sites: None,
+            in_column_type: false,
         }
     }
 
@@ -112,6 +116,12 @@ impl Parser {
     pub(super) fn defer(&mut self, message: impl Into<String>, span: SourceSpan) {
         if self.deferred.is_none() {
             self.deferred = Some(BqError::query(message).with_span(span));
+        }
+    }
+
+    pub(super) fn defer_without_position(&mut self, message: impl Into<String>) {
+        if self.deferred.is_none() {
+            self.deferred = Some(BqError::query(message));
         }
     }
 

@@ -1,11 +1,52 @@
-use crate::ast::{DataTypeAst, StructFieldAst};
+use crate::ast::{Collation, DataTypeAst, StructFieldAst};
 use crate::error::{BqError, BqResult};
+use crate::types::collation::UND_CI;
 
 use super::cursor::Parser;
 use super::token::TokenKind;
 
 pub(super) fn parse_data_type(p: &mut Parser) -> BqResult<DataTypeAst> {
-    p.with_depth(parse_data_type_inner)
+    let mut ty = p.with_depth(parse_data_type_inner)?;
+    let collate = p.current_span();
+    if p.in_column_type && p.eat_kw("COLLATE") {
+        let wanted = parse_collation(p)?;
+        if let DataTypeAst::String { collation, .. } = &mut ty {
+            *collation = wanted;
+        } else {
+            let name = ty.to_bq_type()?;
+            p.defer(
+                format!(
+                    "COLLATE can only be applied to columns or expressions of type STRING, \
+                     but was applied to {name}"
+                ),
+                collate,
+            );
+        }
+    }
+    Ok(ty)
+}
+
+/// The type of a table column, where `STRING` can have `COLLATE`.
+pub(super) fn parse_column_type(p: &mut Parser) -> BqResult<DataTypeAst> {
+    let outer = std::mem::replace(&mut p.in_column_type, true);
+    let ty = parse_data_type(p);
+    p.in_column_type = outer;
+    ty
+}
+
+pub(super) fn parse_collation(p: &mut Parser) -> BqResult<Collation> {
+    let span = p.current_span();
+    let TokenKind::String(name) = p.advance().kind else {
+        return Err(BqError::syntax("Expected string literal", span));
+    };
+    match name.as_str() {
+        "" => Ok(Collation::Binary),
+        UND_CI => Ok(Collation::UndCi),
+        _ => {
+            p.defer_without_position(format!("Collation '{name}' is unsupported."));
+            Ok(Collation::Unset)
+        }
+    }
 }
 
 fn parse_data_type_inner(p: &mut Parser) -> BqResult<DataTypeAst> {
@@ -22,8 +63,12 @@ fn parse_data_type_inner(p: &mut Parser) -> BqResult<DataTypeAst> {
         "BIGNUMERIC" | "BIGDECIMAL" => parse_precision_scale(p, true),
         "STRING" => Ok(DataTypeAst::String {
             max_len: parse_optional_len(p)?,
+            collation: Collation::Unset,
         }),
-        "ROUNDING_MODE" => Ok(DataTypeAst::String { max_len: None }),
+        "ROUNDING_MODE" => Ok(DataTypeAst::String {
+            max_len: None,
+            collation: Collation::Unset,
+        }),
         "BYTES" => Ok(DataTypeAst::Bytes {
             max_len: parse_optional_len(p)?,
         }),

@@ -179,6 +179,9 @@ fn eval_array_concat(args: Vec<BqValue>) -> BqResult<BqValue> {
             _ => return Err(BqError::query("ARRAY_CONCAT expects ARRAY arguments")),
         }
     }
+    if out.iter().any(|item| matches!(item, BqValue::StringCi(_))) {
+        out = out.into_iter().map(BqValue::with_und_ci).collect();
+    }
     Ok(BqValue::Array(out))
 }
 

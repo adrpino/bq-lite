@@ -248,6 +248,11 @@
 {"sql": "SELECT HLL_COUNT.MERGE(s) FROM (SELECT HLL_COUNT.INIT(x) AS s FROM UNNEST([1,2,2]) x UNION ALL SELECT HLL_COUNT.INIT(x) FROM UNNEST([2,3]) x)", "schema": ["f0_:INTEGER"], "rows": [["3"]]}
 {"sql": "SELECT HLL_COUNT.EXTRACT(HLL_COUNT.MERGE_PARTIAL(s)) FROM (SELECT HLL_COUNT.INIT(x) AS s FROM UNNEST(['a','b']) x UNION ALL SELECT HLL_COUNT.INIT(x) FROM UNNEST(['b','c']) x)", "schema": ["f0_:INTEGER"], "rows": [["3"]]}
 {"sql": "SELECT HLL_COUNT.INIT(x) IS NULL, HLL_COUNT.EXTRACT(NULL) FROM UNNEST([1]) x WHERE FALSE", "schema": ["f0_:BOOLEAN", "f1_:INTEGER"], "rows": [["true", "0"]]}
+{"sql": "SELECT COLLATE('A', 'und:ci') = 'a', COLLATE('A', 'und:ci') = 'B', COLLATE('A', 'und:ci') < 'b', COLLATE('A', '') = 'a', COLLATE('A', 'und:ci')", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN", "f4_:STRING"], "rows": [["true", "false", "true", "false", "A"]]}
+{"sql": "SELECT COLLATE('A', 'zz')", "error": "Collation 'zz' in collate function is not supported.", "position": ""}
+{"sql": "SELECT COLLATE('A', 'und:ci') IN ('a'), COLLATE('A','und:ci') LIKE 'a', STARTS_WITH(COLLATE('Abc','und:ci'),'a'), UPPER(COLLATE('Abc','und:ci')) = 'abc'", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["true", "true", "true", "true"]]}
+{"sql": "SELECT x FROM UNNEST(['b','A','a']) x ORDER BY COLLATE(x, 'und:ci'), x", "schema": ["x:STRING"], "rows": [["A"], ["a"], ["b"]]}
+{"sql": "SELECT COUNT(DISTINCT COLLATE(x,'und:ci')) FROM UNNEST(['b','A','a']) x", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
 {"sql": "SELECT 1 > NULL", "error": "Operands of > cannot be literal NULL", "position": "1:12"}
 {"sql": "SELECT 1 >= NULL", "error": "Operands of >= cannot be literal NULL", "position": "1:13"}
 {"sql": "SELECT 1 <= NULL", "error": "Operands of <= cannot be literal NULL", "position": "1:13"}
@@ -674,6 +679,7 @@
 {"sql": "SELECT 1; DECLARE x INT64 DEFAULT 0;", "error": "Variable declarations are allowed only at the start of a block or script", "position": "1:11"}
 {"sql": "SELECT DATETIME '2026-02-01 00:00:00';", "schema": ["f0_:DATETIME"], "rows": [["2026-02-01T00:00:00"]]}
 {"sql": "SELECT TO_JSON_STRING(TO_JSON(100.0)), TO_JSON_STRING(-42.0);", "schema": ["f0_:STRING", "f1_:STRING"], "rows": [["100.0", "-42"]]}
+{"sql": "SELECT COLLATE('A', 'und:ci') = 'a';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
 {"sql": "SELECT NET.REG_DOMAIN('https://a.example.co.uk/x'), NET.PUBLIC_SUFFIX('a.co.uk');", "schema": ["f0_:STRING", "f1_:STRING"], "rows": [["example.co.uk", "co.uk"]]}
 {"sql": "SELECT CAST(1.0 AS JSON);", "error": "Invalid cast from FLOAT64 to JSON", "position": "1:13"}
 {"sql": "SELECT FORMAT('%s', NULL);", "error": "Invalid type for argument 2 to FORMAT; Expected STRING; Got INT64", "position": "1:8"}
@@ -983,6 +989,248 @@
 {"sql": "SELECT ABS();", "error": "No matching signature for function ABS with no arguments", "our_wording": true}
 {"sql": "SELECT ABS(1, 2);", "error": "No matching signature for function ABS", "our_wording": true}
 {"sql": "SELECT PARSE_DATE('%Y');", "error": "No matching signature for function PARSE_DATE", "our_wording": true}
+{"sql": "SELECT COLLATE('A','und:ci') = 'a', COLLATE('A','und:ci') < 'b', COLLATE('A','') = 'a';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "true", "false"]]}
+{"sql": "SELECT COLLATE('A','und:ci') IN ('a','b'), COLLATE('A','und:ci') BETWEEN 'a' AND 'b', COLLATE('A','und:ci') LIKE 'a%';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "true", "true"]]}
+{"sql": "SELECT COLLATE(x,'und:ci') AS k, COUNT(*) AS n FROM UNNEST(['a','A','b']) x GROUP BY k ORDER BY k;", "schema": ["k:STRING", "n:INTEGER"], "rows": [["a", "2"], ["b", "1"]]}
+{"sql": "SELECT DISTINCT COLLATE(x,'und:ci') AS k FROM UNNEST(['a','A','b']) x ORDER BY k;", "schema": ["k:STRING"], "rows": [["a"], ["b"]]}
+{"sql": "SELECT x FROM UNNEST(['b','A','a','B','c']) x ORDER BY COLLATE(x,'und:ci'), x;", "schema": ["x:STRING"], "rows": [["A"], ["a"], ["B"], ["b"], ["c"]]}
+{"sql": "SELECT x FROM UNNEST(['b','A','a','B','c']) x ORDER BY x COLLATE 'und:ci', x;", "error": "COLLATE is not supported", "position": "1:58"}
+{"sql": "SELECT COUNT(DISTINCT COLLATE(x,'und:ci')) FROM UNNEST(['a','A','b']) x;", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT MIN(COLLATE(x,'und:ci')), MAX(COLLATE(x,'und:ci')) FROM UNNEST(['b','A','C']) x;", "schema": ["f0_:STRING", "f1_:STRING"], "rows": [["A", "C"]]}
+{"sql": "SELECT STRPOS(COLLATE('XaY','und:ci'),'A'), INSTR(COLLATE('XaY','und:ci'),'A'), STARTS_WITH(COLLATE('Abc','und:ci'),'aB'), ENDS_WITH(COLLATE('abC','und:ci'),'Bc');", "schema": ["f0_:INTEGER", "f1_:INTEGER", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["2", "2", "true", "true"]]}
+{"sql": "SELECT REPLACE(COLLATE('abAB','und:ci'),'a','z'), SPLIT(COLLATE('1a2A3','und:ci'),'a');", "schema": ["f0_:STRING", "f1_:STRING[]"], "rows": [["zbzB", ["1", "2", "3"]]]}
+{"sql": "SELECT CONTAINS_SUBSTR(COLLATE('Abc','und:ci'),'B'), REGEXP_CONTAINS(COLLATE('Abc','und:ci'),'a');", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:54"}
+{"sql": "SELECT CONCAT(COLLATE('A','und:ci'),'b') = 'aB', UPPER(COLLATE('A','und:ci')) = 'a', LEFT(COLLATE('Ab','und:ci'),1) = 'a';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "true", "true"]]}
+{"sql": "SELECT COLLATE('A','und:ci') = COLLATE('a','');", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE('A','und:ci') = COLLATE('a','und:cs');", "error": "Collation conflict: \"und:cs\" vs. \"und:ci\". Collation on argument 2 (\"und:cs\") in function = is not compatible with other arguments", "our_wording": true}
+{"sql": "SELECT COLLATE('A','en-US');", "error": "Collation 'en-US' in collate function is not supported.", "position": ""}
+{"sql": "SELECT COLLATE('A','unicode:ci');", "error": "Collation 'unicode:ci' in collate function is not supported.", "position": ""}
+{"sql": "SELECT COLLATE('A','binary') = 'a';", "error": "Collation 'binary' in collate function is not supported.", "position": ""}
+{"sql": "SELECT COLLATE('A','bad');", "error": "Collation 'bad' in collate function is not supported.", "position": ""}
+{"sql": "SELECT COLLATE('A', NULL);", "error": "The second argument of COLLATE() must be a string literal", "position": "1:8"}
+{"sql": "SELECT COLLATE('A', CONCAT('und',':ci'));", "error": "The second argument of COLLATE() must be a string literal", "position": "1:8"}
+{"sql": "SELECT COLLATE(1,'und:ci');", "error": "No matching signature for function COLLATE", "position": "1:8"}
+{"sql": "SELECT COLLATE(b'a','und:ci');", "error": "No matching signature for function COLLATE", "position": "1:8"}
+{"sql": "SELECT COLLATE(CAST(NULL AS STRING),'und:ci') = 'a';", "schema": ["f0_:BOOLEAN"], "rows": [[null]]}
+{"sql": "SELECT TO_JSON_STRING(COLLATE('A','und:ci')), LENGTH(COLLATE('A','und:ci'));", "schema": ["f0_:STRING", "f1_:INTEGER"], "rows": [["\"A\"", "1"]]}
+{"sql": "SELECT CASE COLLATE('A','und:ci') WHEN 'a' THEN 1 ELSE 2 END, NULLIF(COLLATE('A','und:ci'),'a'), IF(COLLATE('A','und:ci')='a',1,2);", "schema": ["f0_:INTEGER", "f1_:STRING", "f2_:INTEGER"], "rows": [["1", null, "1"]]}
+{"sql": "SELECT IFNULL(COLLATE('A','und:ci'),'b') = 'a', COALESCE(NULL,COLLATE('A','und:ci')) = 'a', GREATEST(COLLATE('A','und:ci'),'b'), LEAST(COLLATE('B','und:ci'),'a');", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:STRING", "f3_:STRING"], "rows": [["true", "true", "b", "a"]]}
+{"sql": "SELECT CAST(COLLATE('A','und:ci') AS STRING) = 'a', SAFE_CAST(COLLATE('A','und:ci') AS STRING) = 'a';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["false", "false"]]}
+{"sql": "SELECT COLLATE('A','und:ci') IS DISTINCT FROM 'a', COLLATE('A','und:ci') != 'a';", "error": "Function '$is_distinct_from' with collation 'und:ci' is not supported.", "position": ""}
+{"sql": "SELECT s.k = 'a' FROM (SELECT AS STRUCT COLLATE('A','und:ci') AS k) s;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT k = 'a' FROM (SELECT COLLATE('A','und:ci') AS k);", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "WITH a AS (SELECT COLLATE('A','und:ci') k), b AS (SELECT 'a' k) SELECT COUNT(*) FROM a JOIN b ON a.k = b.k;", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "WITH a AS (SELECT COLLATE('A','und:ci') k), b AS (SELECT 'a' k) SELECT COUNT(*) FROM a JOIN b USING (k);", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "SELECT COLLATE('A','und:ci') AS k UNION DISTINCT SELECT 'a';", "schema": ["k:STRING"], "rows": [["A"]]}
+{"sql": "SELECT COLLATE('A','und:ci') AS k INTERSECT DISTINCT SELECT 'a';", "schema": ["k:STRING"], "rows": [["A"]]}
+{"sql": "SELECT COLLATE('A','und:ci') AS k EXCEPT DISTINCT SELECT 'a';", "schema": ["k:STRING"], "rows": []}
+{"sql": "SELECT x, RANK() OVER (ORDER BY COLLATE(x,'und:ci')) r FROM UNNEST(['a','A','b']) x ORDER BY x;", "schema": ["x:STRING", "r:INTEGER"], "rows": [["A", "1"], ["a", "1"], ["b", "3"]]}
+{"sql": "SELECT x, COUNT(*) OVER (PARTITION BY COLLATE(x,'und:ci')) r FROM UNNEST(['a','A','b']) x ORDER BY x;", "schema": ["x:STRING", "r:INTEGER"], "rows": [["A", "2"], ["a", "2"], ["b", "1"]]}
+{"sql": "SELECT 'a' IN UNNEST([COLLATE('A','und:ci')]);", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT [COLLATE('A','und:ci')][OFFSET(0)] = 'a';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE('É','und:ci') = 'é', COLLATE('É','und:ci') = 'e', COLLATE('ß','und:ci') = 'SS', COLLATE('İ','und:ci') = 'i', COLLATE('a ','und:ci') = 'A', COLLATE('ａ','und:ci') = 'a', COLLATE('Σ','und:ci') = 'ς';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN", "f4_:BOOLEAN", "f5_:BOOLEAN", "f6_:BOOLEAN"], "rows": [["true", "false", "false", "false", "false", "true", "true"]]}
+{"sql": "SELECT x FROM UNNEST(['_','a','B','1','Z','é','e','f','-',' ','']) x ORDER BY COLLATE(x,'und:ci');", "schema": ["x:STRING"], "rows": [[""], [" "], ["_"], ["-"], ["1"], ["a"], ["B"], ["e"], ["é"], ["f"], ["Z"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci', b STRING); INSERT INTO t VALUES ('A','A'),('a','a'); SELECT COUNT(*) FROM t WHERE a = 'a';", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "CREATE TEMP TABLE t AS SELECT COLLATE('A','und:ci') AS a; SELECT a = 'a' FROM t;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci'); INSERT INTO t VALUES ('A'); UPDATE t SET a = 'x' WHERE a = 'a'; SELECT a FROM t;", "schema": ["a:STRING"], "rows": [["x"]]}
+{"sql": "CREATE TEMP TABLE t (a INT64 COLLATE 'und:ci'); SELECT 1;", "error": "Query error: COLLATE can only be applied to columns or expressions of type STRING, but was applied to INT64", "position": "1:30"}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'bad'); SELECT 1;", "error": "Query error: Collation 'bad' is unsupported.", "position": "1:1"}
+{"sql": "SELECT 'a' COLLATE 'und:ci' = 'A';", "error": "Syntax error: Expected end of input but got keyword COLLATE", "our_wording": true}
+{"sql": "SELECT STRING_AGG(COLLATE(x,'und:ci'), ',' ORDER BY x) = 'A,B' FROM UNNEST(['a','b']) x;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT ANY_VALUE(COLLATE(x,'und:ci')) = 'A', ARRAY_AGG(COLLATE(x,'und:ci'))[OFFSET(0)] = 'A' FROM UNNEST(['a']) x;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "SELECT TYPEOF(COLLATE('A','und:ci'));", "schema": ["f0_:STRING"], "rows": [["STRING"]]}
+{"sql": "SELECT COLLATE('A','und:ci') || 'b' = 'aB', LOWER(COLLATE('A','und:ci')) = 'A', TRIM(COLLATE(' A ','und:ci')) = 'a', SUBSTR(COLLATE('Ab','und:ci'),1,1) = 'a';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["true", "true", "true", "true"]]}
+{"sql": "SELECT CHAR_LENGTH(COLLATE('Ab','und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT BYTE_LENGTH(COLLATE('Ab','und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT ASCII(COLLATE('Ab','und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["65"]]}
+{"sql": "SELECT UNICODE(COLLATE('Ab','und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["65"]]}
+{"sql": "SELECT TO_CODE_POINTS(COLLATE('Ab','und:ci'))[OFFSET(0)];", "schema": ["f0_:INTEGER"], "rows": [["65"]]}
+{"sql": "SELECT TO_JSON(COLLATE('Ab','und:ci'));", "schema": ["f0_:JSON"], "rows": [["\"Ab\""]]}
+{"sql": "SELECT PARSE_JSON(COLLATE('1','und:ci'));", "schema": ["f0_:JSON"], "rows": [["1"]]}
+{"sql": "SELECT SAFE_CONVERT_BYTES_TO_STRING(CAST(COLLATE('Ab','und:ci') AS BYTES)) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT MD5(COLLATE('Ab','und:ci')) = MD5('Ab');", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT FARM_FINGERPRINT(COLLATE('Ab','und:ci')) = FARM_FINGERPRINT('Ab');", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT REVERSE(COLLATE('Ab','und:ci')) = 'ba';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT REPEAT(COLLATE('Ab','und:ci'),2) = 'abab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT LPAD(COLLATE('Ab','und:ci'),3,'x') = 'xab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT RPAD(COLLATE('Ab','und:ci'),3,'x') = 'abx';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT LTRIM(COLLATE('Ab','und:ci'),'a') = 'b';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT RTRIM(COLLATE('Ab','und:ci'),'B') = 'a';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT TRIM(COLLATE('Ab','und:ci'),'a') = 'b';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT RIGHT(COLLATE('Ab','und:ci'),1) = 'B';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT INITCAP(COLLATE('Ab','und:ci')) = 'ab';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT TRANSLATE(COLLATE('Ab','und:ci'),'A','x') = 'XB';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT SOUNDEX(COLLATE('Ab','und:ci')) = 'a100';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT NORMALIZE(COLLATE('Ab','und:ci')) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT NORMALIZE_AND_CASEFOLD(COLLATE('Ab','und:ci')) = 'AB';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT REGEXP_EXTRACT(COLLATE('Ab','und:ci'),'A') = 'a';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT REGEXP_REPLACE(COLLATE('Ab','und:ci'),'A','x') = 'XB';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT REGEXP_INSTR(COLLATE('Ab','und:ci'),'A');", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT REGEXP_EXTRACT_ALL(COLLATE('Ab','und:ci'),'A')[OFFSET(0)] = 'a';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT CONTAINS_SUBSTR(COLLATE('Ab','und:ci'),'B');", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT FORMAT('%s',COLLATE('Ab','und:ci')) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT FORMAT('%t',COLLATE('Ab','und:ci')) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT SPLIT(COLLATE('A,b','und:ci'))[OFFSET(0)] = 'a';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT ARRAY_TO_STRING([COLLATE('Ab','und:ci')],',') = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT STRING_AGG(COLLATE('Ab','und:ci')) = 'ab';", "error": "Aggregate function STRING_AGG not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT ERROR(COLLATE('Ab','und:ci'));", "error": "Ab", "position": ""}
+{"sql": "SELECT CAST(COLLATE('Ab','und:ci') AS BYTES) = b'Ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT CAST(COLLATE('5','und:ci') AS INT64);", "schema": ["f0_:INTEGER"], "rows": [["5"]]}
+{"sql": "SELECT PARSE_DATE('%Y',COLLATE('2024','und:ci'));", "schema": ["f0_:DATE"], "rows": [["2024-01-01"]]}
+{"sql": "SELECT FORMAT_DATE(COLLATE('Ab','und:ci'),DATE '2024-01-01') = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT JSON_VALUE(COLLATE('{\"a\":\"B\"}','und:ci'),'$.a') = 'b';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT JSON_EXTRACT_SCALAR(COLLATE('{\"a\":\"B\"}','und:ci'),'$.a') = 'b';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT SAFE.SUBSTR(COLLATE('Ab','und:ci'),1,1) = 'a';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT EDIT_DISTANCE(COLLATE('Ab','und:ci'),'ab');", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "SELECT TO_HEX(CAST(COLLATE('Ab','und:ci') AS BYTES));", "schema": ["f0_:STRING"], "rows": [["4162"]]}
+{"sql": "SELECT FROM_HEX(COLLATE('ab','und:ci'));", "schema": ["f0_:BYTES"], "rows": [["qw=="]]}
+{"sql": "SELECT FROM_BASE64(COLLATE('YQ==','und:ci'));", "schema": ["f0_:BYTES"], "rows": [["YQ=="]]}
+{"sql": "SELECT NET.HOST(COLLATE('http://A.com','und:ci')) = 'a.com';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT STRUCT(COLLATE('Ab','und:ci') AS a) = STRUCT('ab' AS a);", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT [COLLATE('Ab','und:ci')][SAFE_OFFSET(0)] = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT IF(TRUE,'Ab',COLLATE('Ab','und:ci')) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT IF(FALSE,COLLATE('Ab','und:ci'),'Ab') = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT CASE WHEN FALSE THEN COLLATE('Ab','und:ci') ELSE 'Ab' END = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COALESCE(COLLATE(CAST(NULL AS STRING),'und:ci'),'Ab') = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT NULLIF(COLLATE('Ab','und:ci'),'x') = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE('Ab','und:ci') IS NOT DISTINCT FROM 'ab';", "error": "Function '$is_not_distinct_from' with collation 'und:ci' is not supported.", "position": ""}
+{"sql": "SELECT COLLATE('Ab','und:ci') LIKE 'AB';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE('Ab','und:ci') LIKE '_b';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE('Ab','und:ci') LIKE ANY ('x','AB');", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE('Ab','und:ci') NOT IN ('ab');", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT COLLATE('Ab','und:ci') IN (SELECT 'ab');", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT 'ab' IN (SELECT COLLATE('Ab','und:ci'));", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT (SELECT COLLATE('Ab','und:ci')) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT EXISTS(SELECT 1 FROM UNNEST(['ab']) x WHERE x = COLLATE('Ab','und:ci'));", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT CONCAT('x',COLLATE('Ab','und:ci')) = 'XAB';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE(COLLATE('Ab','und:ci'),'') = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT COLLATE(COLLATE('Ab','und:ci'),'und:ci') = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT COLLATE('A','und:cs') = 'a';", "error": "Collation 'und:cs' in collate function is not supported.", "position": ""}
+{"sql": "SELECT LENGTH(COLLATE('A','und:cs'));", "error": "Collation 'und:cs' in collate function is not supported.", "position": ""}
+{"sql": "SELECT RANGE_BUCKET(COLLATE('Ab','und:ci'),['aa','ab','ac']);", "error": "Function 'range_bucket' with collation 'und:ci' is not supported.", "position": ""}
+{"sql": "SELECT GREATEST(COLLATE('Ab','und:ci'),'AB');", "schema": ["f0_:STRING"], "rows": [["Ab"]]}
+{"sql": "SELECT STARTS_WITH('Abc',COLLATE('Ab','und:ci'));", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT STRPOS('xAB',COLLATE('Ab','und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT REPLACE('xAB',COLLATE('Ab','und:ci'),'y');", "schema": ["f0_:STRING"], "rows": [["xy"]]}
+{"sql": "SELECT REPLACE('xAB','AB',COLLATE('Ab','und:ci')) = 'XAB';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT SPLIT('xABy',COLLATE('Ab','und:ci'));", "schema": ["f0_:STRING[]"], "rows": [[["x", "y"]]]}
+{"sql": "SELECT ARRAY_CONCAT([COLLATE('Ab','und:ci')],['ab'])[OFFSET(1)] = 'AB';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT ARRAY_REVERSE([COLLATE('Ab','und:ci')])[OFFSET(0)] = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT ARRAY_LENGTH(ARRAY(SELECT DISTINCT x FROM UNNEST([COLLATE('Ab','und:ci'),'ab']) x));", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "SELECT APPROX_COUNT_DISTINCT(COLLATE('Ab','und:ci'));", "error": "Aggregate function APPROX_COUNT_DISTINCT not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT APPROX_TOP_COUNT(COLLATE('Ab','und:ci'),1)[OFFSET(0)].value = 'ab';", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "our_wording": true}
+{"sql": "SELECT MAX(COLLATE('Ab','und:ci')) = 'ab';", "error": "Aggregate function MAX not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT ANY_VALUE(COLLATE('Ab','und:ci')) = 'ab';", "error": "Aggregate function ANY_VALUE not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT COUNTIF(COLLATE('Ab','und:ci') = 'ab');", "error": "Aggregate function COUNTIF not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT ARRAY_AGG(COLLATE('Ab','und:ci'))[OFFSET(0)] = 'ab';", "error": "Aggregate function ARRAY_AGG not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT LOGICAL_OR(COLLATE('Ab','und:ci') = 'ab');", "error": "Aggregate function LOGICAL_OR not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT MAX_BY(1,COLLATE('Ab','und:ci'));", "error": "Aggregate function BIGQUERYGOOGLESQL:MAX_BY not allowed in SELECT without FROM clause", "our_wording": true}
+{"sql": "SELECT FIRST_VALUE(COLLATE('Ab','und:ci')) OVER () = 'ab';", "error": "Analytic function not allowed in SELECT without FROM clause"}
+{"sql": "SELECT LAG(COLLATE('Ab','und:ci'),0) OVER (ORDER BY 1) = 'ab';", "error": "Analytic function not allowed in SELECT without FROM clause"}
+{"sql": "SELECT INSTR(COLLATE('straße','und:ci'),'E'), STRPOS(COLLATE('aXbXc','und:ci'),'xc');", "schema": ["f0_:INTEGER", "f1_:INTEGER"], "rows": [["6", "4"]]}
+{"sql": "SELECT REPLACE(COLLATE('AaAb','und:ci'),'aa','-'), REPLACE(COLLATE('éE','und:ci'),'e','-'), REPLACE(COLLATE('ab','und:ci'),'','-');", "schema": ["f0_:STRING", "f1_:STRING", "f2_:STRING"], "rows": [["-Ab", "é-", "ab"]]}
+{"sql": "SELECT COLLATE('a','und:ci') < 'B', 'a' < 'B', COLLATE('b','und:ci') < 'B', COLLATE('a','und:ci') <= 'A';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["true", "false", "false", "true"]]}
+{"sql": "SELECT JSON_QUERY(COLLATE('{\"a\":\"B\"}','und:ci'),'$.a');", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT JSON_EXTRACT(COLLATE('{\"a\":\"B\"}','und:ci'),'$.a');", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT JSON_VALUE_ARRAY(COLLATE('[\"B\"]','und:ci'));", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT JSON_EXTRACT_ARRAY(COLLATE('[\"B\"]','und:ci'));", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT JSON_QUERY_ARRAY(COLLATE('[\"B\"]','und:ci'));", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT TO_JSON_STRING(COLLATE('Ab','und:ci')) = '\"ab\"';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT FORMAT_TIMESTAMP(COLLATE('Ab','und:ci'),TIMESTAMP '2024-01-01') = 'ab', FORMAT_TIME(COLLATE('Ab','und:ci'),TIME '01:00:00') = 'ab';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "SELECT TO_HEX(b'ab') = COLLATE('Ab','und:ci'), STRING(DATE '2024-01-01') = COLLATE('Ab','und:ci');", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["false", "false"]]}
+{"sql": "SELECT NET.REG_DOMAIN(COLLATE('http://A.com','und:ci')) = 'A.COM', NET.PUBLIC_SUFFIX(COLLATE('http://A.com','und:ci')) = 'COM';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "SELECT SPLIT(COLLATE('Ab','und:ci'),'')[OFFSET(0)] = 'a';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT CODE_POINTS_TO_STRING(TO_CODE_POINTS(COLLATE('Ab','und:ci'))) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT SAFE_CAST(COLLATE('Ab','und:ci') AS INT64), CAST(COLLATE('true','und:ci') AS BOOL);", "schema": ["f0_:INTEGER", "f1_:BOOLEAN"], "rows": [[null, "true"]]}
+{"sql": "SELECT COLLATE('Ab','und:ci') NOT LIKE 'AB', COLLATE('Ab','und:ci') LIKE '', COLLATE('Ab','und:ci') LIKE '%', COLLATE('Ab','und:ci') LIKE 'a%B%', COLLATE('Ab','und:ci') LIKE '__', COLLATE('Ab','und:ci') LIKE '___', COLLATE('a%b','und:ci') LIKE 'A\\\\%B', 'Ab' LIKE COLLATE('Ab','und:ci');", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN", "f4_:BOOLEAN", "f5_:BOOLEAN", "f6_:BOOLEAN", "f7_:BOOLEAN"], "rows": [["false", "false", "true", "true", "true", "false", "true", "true"]]}
+{"sql": "SELECT COLLATE('Ab','und:ci') LIKE ALL ('a%','%B'), COLLATE('Ab','und:ci') LIKE SOME ('x','%B');", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "SELECT ARRAY_TO_STRING(['a'],COLLATE('Ab','und:ci')) = 'A';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT x, ROW_NUMBER() OVER (PARTITION BY COLLATE(x,'und:ci') ORDER BY x) FROM UNNEST(['b','A','a','B']) x ORDER BY 1;", "schema": ["x:STRING", "f0_:INTEGER"], "rows": [["A", "1"], ["B", "1"], ["a", "2"], ["b", "2"]]}
+{"sql": "SELECT x, FIRST_VALUE(COLLATE(x,'und:ci')) OVER (ORDER BY x) = 'a' FROM UNNEST(['b','A','a','B']) x ORDER BY 1;", "schema": ["x:STRING", "f0_:BOOLEAN"], "rows": [["A", "true"], ["B", "true"], ["a", "true"], ["b", "true"]]}
+{"sql": "SELECT x, MIN(COLLATE(x,'und:ci')) OVER () = 'a', MAX(COLLATE(x,'und:ci')) OVER () = 'B', COUNT(DISTINCT COLLATE(x,'und:ci')) OVER () FROM UNNEST(['b','A','a','B']) x ORDER BY 1;", "schema": ["x:STRING", "f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:INTEGER"], "rows": [["A", "true", "true", "2"], ["B", "true", "true", "2"], ["a", "true", "true", "2"], ["b", "true", "true", "2"]]}
+{"sql": "SELECT MIN(COLLATE(x,'und:ci')) = 'a', MAX(COLLATE(x,'und:ci')) = 'B', APPROX_COUNT_DISTINCT(COLLATE(x,'und:ci')) FROM UNNEST(['b','A','a','B']) x;", "error": "Function 'approx_count_distinct' with collation 'und:ci' is not supported.", "position": ""}
+{"sql": "SELECT ARRAY_AGG(DISTINCT COLLATE(x,'und:ci') ORDER BY COLLATE(x,'und:ci')) FROM UNNEST(['b','a']) x;", "schema": ["f0_:STRING[]"], "rows": [[["a", "b"]]]}
+{"sql": "SELECT ARRAY_LENGTH(ARRAY_AGG(DISTINCT COLLATE(x,'und:ci'))), COUNT(DISTINCT x) FROM UNNEST(['b','A','a','B']) x;", "schema": ["f0_:INTEGER", "f1_:INTEGER"], "rows": [["2", "4"]]}
+{"sql": "SELECT STRING_AGG(DISTINCT COLLATE(x,'und:ci'), ',' ORDER BY COLLATE(x,'und:ci')) FROM UNNEST(['b','a']) x;", "schema": ["f0_:STRING"], "rows": [["a,b"]]}
+{"sql": "SELECT APPROX_QUANTILES(COLLATE(x,'und:ci'),1) FROM UNNEST(['b','A','a','B']) x;", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT APPROX_TOP_COUNT(COLLATE(x,'und:ci'),1) FROM UNNEST(['b','A','a','B']) x;", "error": "Collation is not allowed on argument 1 (\"und:ci\"). Use COLLATE(arg, '') to remove collation", "position": "1:8"}
+{"sql": "SELECT MAX_BY(x,COLLATE(x,'und:ci')) IN ('b','B'), MIN_BY(COLLATE(x,'und:ci'),x) = 'a' FROM UNNEST(['b','A','a','B']) x;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "SELECT COUNT(*) FROM UNNEST(['b','A','a','B']) x JOIN UNNEST(['a','c']) y ON COLLATE(x,'und:ci') = y;", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT COUNT(*) FROM UNNEST(['b','A','a','B']) x LEFT JOIN UNNEST(['a','c']) y ON COLLATE(x,'und:ci') = y WHERE y IS NOT NULL;", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT COUNT(*) FROM UNNEST(['b','A','a','B']) x WHERE COLLATE(x,'und:ci') IN ('a');", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT COUNT(*) FROM UNNEST(['b','A','a','B']) x WHERE COLLATE(x,'und:ci') IN (SELECT 'A');", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT COUNT(*) FROM UNNEST(['b','A','a','B']) x WHERE x IN (SELECT COLLATE('A','und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT COUNT(*) FROM UNNEST(['b','A','a','B']) x WHERE EXISTS (SELECT 1 FROM UNNEST(['a']) y WHERE y = COLLATE(x,'und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "SELECT (SELECT COUNT(*) FROM UNNEST(['a','A']) y WHERE y = COLLATE(x,'und:ci')) c, x FROM UNNEST(['b','A','a','B']) x ORDER BY x;", "schema": ["c:INTEGER", "x:STRING"], "rows": [["2", "A"], ["0", "B"], ["2", "a"], ["0", "b"]]}
+{"sql": "SELECT k = 'A' FROM (SELECT 'x' AS k UNION ALL SELECT COLLATE('a','und:ci')) ORDER BY 1;", "schema": ["f0_:BOOLEAN"], "rows": [["false"], ["true"]]}
+{"sql": "SELECT COUNT(*) FROM (SELECT 'a' AS k UNION DISTINCT SELECT COLLATE('A','und:ci'));", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "SELECT * FROM (SELECT x, 1 AS v FROM UNNEST(['b','A','a','B']) x) PIVOT(SUM(v) FOR COLLATE(x,'und:ci') IN ('a','b'));", "error": "Collation is not supported in a PIVOT clause yet", "position": "1:84"}
+{"sql": "SELECT COLLATE(x,'und:ci') AS k, SUM(1) FROM UNNEST(['b','A','a','B']) x GROUP BY ROLLUP(k) ORDER BY k;", "schema": ["k:STRING", "f0_:INTEGER"], "rows": [[null, "4"], ["A", "2"], ["b", "2"]]}
+{"sql": "SELECT ARRAY(SELECT AS STRUCT COLLATE('Ab','und:ci') AS k)[OFFSET(0)].k = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "SELECT NULLIF('Ab',COLLATE('Ab','und:ci')), NULLIF(COLLATE('Ab','und:ci'),'aB');", "schema": ["f0_:STRING", "f1_:STRING"], "rows": [[null, null]]}
+{"sql": "DECLARE v STRING DEFAULT COLLATE('Ab','und:ci'); SELECT v = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "DECLARE v STRING; SET v = COLLATE('Ab','und:ci'); SELECT v = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "SELECT COLLATE(COLLATE('Ab','und:ci'), ''), COLLATE('a');", "error": "No matching signature for function COLLATE", "position": "1:45"}
+{"sql": "SELECT COLLATE('a','UND:CI') = 'A';", "error": "Collation 'UND:CI' in collate function is not supported.", "position": ""}
+{"sql": "SELECT SAFE.COLLATE('a','und:ci') = 'A';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING(3) COLLATE 'und:ci' NOT NULL); INSERT INTO t VALUES ('Ab'); SELECT a = 'ab' FROM t;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (a ARRAY<STRING COLLATE 'und:ci'>, s STRUCT<x STRING COLLATE 'und:ci'>); INSERT INTO t VALUES (['Ab'], STRUCT('Ab')); SELECT a[OFFSET(0)] = 'ab', s.x = 'ab' FROM t;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE ''); INSERT INTO t VALUES ('Ab'); SELECT a = 'ab' FROM t;", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE '', b STRING, c ARRAY<STRING>, d STRUCT<x STRING>) DEFAULT COLLATE 'und:ci'; INSERT INTO t VALUES ('Ab','Ab',['Ab'],STRUCT('Ab')); SELECT a = 'ab', b = 'ab', c[OFFSET(0)] = 'ab', d.x = 'ab' FROM t;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["false", "true", "true", "true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING) DEFAULT COLLATE 'und:ci' AS SELECT 'Ab'; SELECT a = 'ab' FROM t;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t DEFAULT COLLATE 'und:ci' AS SELECT 'Ab' AS a; SELECT a = 'ab' FROM t;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci'); ALTER TABLE t ADD COLUMN b STRING COLLATE 'und:ci'; INSERT INTO t VALUES ('Ab','Ab'); SELECT b = 'ab' FROM t;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci', b INT64); INSERT INTO t VALUES ('Ab',1); MERGE t USING (SELECT 'AB' AS a) s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = 2; SELECT * FROM t;", "schema": ["a:STRING", "b:INTEGER"], "rows": [["Ab", "2"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci'); INSERT INTO t VALUES ('Ab'),('x'); DELETE FROM t WHERE a = 'AB'; SELECT a FROM t;", "schema": ["a:STRING"], "rows": [["x"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci'); INSERT INTO t VALUES ('Ab'); CREATE TEMP TABLE u AS SELECT * FROM t; CREATE TEMP TABLE w LIKE t; INSERT INTO w SELECT 'Cd'; SELECT u.a = 'ab', w.a = 'cd' FROM u CROSS JOIN w;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "CREATE TEMP FUNCTION f(s STRING) AS (s = 'ab'); SELECT f(COLLATE('Ab','und:ci'));", "error": "Annotations on arguments of SQL functions are not supported, but found annotations on argument s", "position": "1:58"}
+{"sql": "CREATE TEMP FUNCTION f(s STRING) RETURNS STRING LANGUAGE js AS 'return s;'; SELECT f(COLLATE('Ab','und:ci')) = 'ab';", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2),(NULL,3); CREATE TEMP TABLE s (k STRING, w INT64); INSERT s VALUES ('aB',10),('AB',20),('CD',30),('x',40); SELECT s.k, v, w FROM s JOIN t ON s.k = t.k ORDER BY w;", "schema": ["k:STRING", "v:INTEGER", "w:INTEGER"], "rows": [["aB", "1", "10"], ["AB", "1", "20"], ["CD", "2", "30"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2),(NULL,3); CREATE TEMP TABLE s (k STRING, w INT64); INSERT s VALUES ('aB',10),('AB',20),('CD',30),('x',40); SELECT s.k, v, w FROM t JOIN s ON s.k = t.k AND w > 10 ORDER BY w;", "schema": ["k:STRING", "v:INTEGER", "w:INTEGER"], "rows": [["AB", "1", "20"], ["CD", "2", "30"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2),(NULL,3); CREATE TEMP TABLE s (k STRING, w INT64); INSERT s VALUES ('aB',10),('x',40); SELECT w, v FROM s FULL JOIN t USING (k) ORDER BY w, v;", "schema": ["w:INTEGER", "v:INTEGER"], "rows": [[null, "2"], [null, "3"], ["10", "1"], ["40", null]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2),(NULL,3); CREATE TEMP TABLE s (k STRING, w INT64); INSERT s VALUES ('aB',10),('x',40); SELECT w FROM s WHERE k IN (SELECT k FROM t WHERE k IS NOT NULL) ORDER BY 1;", "schema": ["w:INTEGER"], "rows": [["10"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2),(NULL,3); CREATE TEMP TABLE s (k STRING, w INT64); INSERT s VALUES ('aB',10),('x',40); SELECT v FROM t WHERE k IN (SELECT k FROM s) ORDER BY 1;", "schema": ["v:INTEGER"], "rows": [["1"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2),(NULL,3); CREATE TEMP TABLE s (k STRING, w INT64); INSERT s VALUES ('aB',10),('x',40); SELECT w FROM s WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = s.k) ORDER BY 1;", "schema": ["w:INTEGER"], "rows": [["40"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2),(NULL,3); CREATE TEMP TABLE s (k STRING, w INT64); INSERT s VALUES ('aB',10),('AB',5),('x',40); SELECT v, (SELECT SUM(w) FROM s WHERE s.k = t.k) FROM t ORDER BY 1;", "schema": ["v:INTEGER", "f0_:INTEGER"], "rows": [["1", "15"], ["2", null], ["3", null]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2); MERGE t USING (SELECT 'AB' AS k, 7 AS v UNION ALL SELECT 'zz', 8) s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v) VALUES (k, v); SELECT k, v FROM t ORDER BY v;", "schema": ["k:STRING", "v:INTEGER"], "rows": [["cd", "2"], ["Ab", "7"], ["zz", "8"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('Ab',1),('cd',2); UPDATE t SET k = 'XY' WHERE k = 'AB'; DELETE t WHERE k = 'CD'; SELECT k, k = 'xy' FROM t;", "schema": ["k:STRING", "f0_:BOOLEAN"], "rows": [["XY", "true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', g INT64, v INT64); INSERT t VALUES ('b',1,1),('B',1,2),('b',2,4); SELECT g, SUM(v), COUNT(*) FROM t GROUP BY k, g ORDER BY g;", "schema": ["g:INTEGER", "f0_:INTEGER", "f1_:INTEGER"], "rows": [["1", "3", "2"], ["2", "4", "1"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('b',1),('A',2),('C',3),('a',4); SELECT v, SUM(v) OVER (PARTITION BY k), DENSE_RANK() OVER (ORDER BY k) FROM t ORDER BY v;", "schema": ["v:INTEGER", "f0_:INTEGER", "f1_:INTEGER"], "rows": [["1", "1", "2"], ["2", "6", "1"], ["3", "3", "3"], ["4", "6", "1"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('b',1),('A',2),('C',3),('d',4); SELECT k FROM t ORDER BY k DESC LIMIT 3;", "schema": ["k:STRING"], "rows": [["d"], ["C"], ["b"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci', v INT64); INSERT t VALUES ('b',1),('A',2),('C',3),('a',4); SELECT v FROM t WHERE TRUE QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) = 1 ORDER BY v;", "schema": ["v:INTEGER"], "rows": [["1"], ["2"], ["3"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); SELECT COUNT(*), MAX(k) = 'a' FROM t;", "schema": ["f0_:INTEGER", "f1_:BOOLEAN"], "rows": [["0", null]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'); CREATE TEMP TABLE u AS SELECT UPPER(k) AS a, [k] AS b, STRUCT(k AS f) AS c, CAST(k AS STRING) AS d FROM t; SELECT a = 'ab', b[OFFSET(0)] = 'ab', c.f = 'ab', d = 'ab' FROM u;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["true", "true", "true", "false"]]}
+{"sql": "CREATE TEMP TABLE u DEFAULT COLLATE 'und:ci' AS SELECT 'Ab' AS a, ['Ab'] AS b, STRUCT('Ab' AS f) AS c, 1 AS n; SELECT a = 'ab', b[OFFSET(0)] = 'ab', c.f = 'ab', n FROM u;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "n:INTEGER"], "rows": [["true", "true", "true", "1"]]}
+{"sql": "CREATE TEMP TABLE u (a STRING COLLATE '', b STRING) DEFAULT COLLATE 'und:ci'; INSERT u VALUES ('Ab','Ab'); SELECT a = 'ab', b = 'ab' FROM u;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["false", "true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'); SELECT ['x', k][OFFSET(0)] = 'X', 'AB' IN UNNEST([k]), k IN UNNEST(['AB']) FROM t;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "true", "true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'); SELECT STRUCT(k AS a, 1 AS b) = STRUCT('AB' AS a, 1 AS b), (k, 1) IN (('AB', 1)) FROM t;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'); SELECT k LIKE ANY UNNEST(['x','A_']), k NOT LIKE ALL ('x','y') FROM t;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN"], "rows": [["true", "true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'); SELECT IFNULL(k,'x') = 'ab', CASE WHEN TRUE THEN 'Ab' ELSE k END = 'ab', IF(FALSE,k,'Ab') = 'ab' FROM t;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "true", "true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'); SELECT LAG(k) OVER (ORDER BY k) IS NULL, ANY_VALUE(k) OVER () = 'AB', STRING_AGG(k) OVER () = 'AB' FROM t;", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "true", "true"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'),('AB'); SELECT COUNT(*) FROM (SELECT DISTINCT k FROM t);", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'),('AB'); SELECT COUNT(*) FROM (SELECT k FROM t INTERSECT DISTINCT SELECT 'ab');", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'),('AB'); SELECT COUNT(*) FROM (SELECT k FROM t EXCEPT DISTINCT SELECT 'ab');", "schema": ["f0_:INTEGER"], "rows": [["0"]]}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'),('AB'); SELECT TO_JSON_STRING(t), TO_JSON(k), FORMAT('%s|%T', k, k) FROM t ORDER BY 1;", "schema": ["f0_:STRING", "f1_:JSON", "f2_:STRING"], "rows": [["{\"k\":\"AB\"}", "\"AB\"", "AB|\"AB\""], ["{\"k\":\"Ab\"}", "\"Ab\"", "Ab|\"Ab\""]]}
+{"sql": "CREATE TEMP TABLE t (k STRING(2) COLLATE 'und:ci'); INSERT t VALUES ('Abc');", "error": "Query error: Field k: STRING(2) has maximum length 2 but got a value with length 3", "position": "1:53"}
+{"sql": "CREATE TEMP TABLE t (k STRING COLLATE 'und:ci' DEFAULT 'Zz', n INT64); INSERT t (n) VALUES (1); ALTER TABLE t ADD COLUMN m STRING COLLATE 'und:ci'; UPDATE t SET m = 'Qq' WHERE k = 'zz'; SELECT k, m = 'qq' FROM t;", "schema": ["k:STRING", "f0_:BOOLEAN"], "rows": [["Zz", "true"]]}
+{"sql": "WITH a AS (SELECT COLLATE('Ab','und:ci') AS k), b AS (SELECT k FROM a UNION ALL SELECT 'AB') SELECT COUNT(DISTINCT k) FROM b;", "schema": ["f0_:INTEGER"], "rows": [["1"]]}
+{"sql": "SELECT COLLATE(NULL,'und:ci'), COLLATE('','und:ci') = '', COLLATE('a','und:ci') || 'B' = 'ab', LENGTH(COLLATE('Ab','und:ci'));", "schema": ["f0_:STRING", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:INTEGER"], "rows": [[null, "true", "true", "2"]]}
+{"sql": "SELECT RANGE_BUCKET(COLLATE('b','und:ci'), ['A','C']);", "error": "Function 'range_bucket' with collation 'und:ci' is not supported.", "position": ""}
+{"sql": "SELECT STRPOS('xAbc', COLLATE('aB','und:ci')), REPLACE('aAbA','a',COLLATE('-','und:ci')), SPLIT('1x2X3',COLLATE('x','und:ci'));", "schema": ["f0_:INTEGER", "f1_:STRING", "f2_:STRING[]"], "rows": [["2", "--b-", ["1", "2", "3"]]]}
+{"sql": "SELECT COLLATE('a%b','und:ci') LIKE 'A\\\\%B', COLLATE('axb','und:ci') LIKE 'A\\\\%B', COLLATE('é','und:ci') LIKE 'É', COLLATE('a\\nB','und:ci') LIKE 'A%b';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["true", "false", "true", "true"]]}
+{"sql": "SELECT MAX(k) FROM (SELECT COLLATE(x,'und:ci') AS k FROM UNNEST(['b','A']) x) HAVING MAX(k) = 'B';", "schema": ["f0_:STRING"], "rows": [["b"]]}
+{"sql": "SELECT x FROM UNNEST([STRUCT(COLLATE('b','und:ci') AS k), STRUCT('A' AS k)]) AS x ORDER BY x.k;", "schema": ["x:RECORD"], "rows": [[["A"]], [["b"]]]}
+{"sql": "SELECT * FROM (SELECT 1 AS a, 2 AS b) UNPIVOT(v FOR n IN (a, b)) WHERE COLLATE(n,'und:ci') = 'A';", "schema": ["v:INTEGER", "n:STRING"], "rows": [["1", "a"]]}
+{"sql": "SELECT CAST(COLLATE('2024-01-01','und:ci') AS DATE), DATE '2024-01-01' = CAST(COLLATE('2024-01-01','und:ci') AS DATE), PARSE_DATE('%F', COLLATE('2024-01-01','und:ci'));", "schema": ["f0_:DATE", "f1_:BOOLEAN", "f2_:DATE"], "rows": [["2024-01-01", "true", "2024-01-01"]]}
+{"sql": "SELECT SHA256(COLLATE('a','und:ci')) = SHA256('a'), SHA256(COLLATE('A','und:ci')) = SHA256('a'), FARM_FINGERPRINT(COLLATE('A','und:ci')) = FARM_FINGERPRINT('a');", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "false", "false"]]}
+{"sql": "SELECT ARRAY_LENGTH(ARRAY_CONCAT_AGG([COLLATE(x,'und:ci')])), LOGICAL_AND(COLLATE(x,'und:ci') = 'a') FROM UNNEST(['a','A']) x;", "schema": ["f0_:INTEGER", "f1_:BOOLEAN"], "rows": [["2", "true"]]}
+{"sql": "SELECT COLLATE('a','und:ci') < 'B', COLLATE('B','und:ci') > 'a', COLLATE('a','und:ci') <= 'A', COLLATE('a','und:ci') != 'A';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN", "f3_:BOOLEAN"], "rows": [["true", "true", "true", "false"]]}
+{"sql": "CREATE TEMP FUNCTION f(s ANY TYPE) AS (s = 'ab'); SELECT f(COLLATE('Ab','und:ci'));", "error": "Annotations on arguments of SQL functions are not supported, but found annotations on argument s", "position": "1:60"}
+{"sql": "SELECT COLLATE('Ab','und:ci') = @@time_zone;", "schema": ["f0_:BOOLEAN"], "rows": [["false"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci'); CREATE TEMP TABLE u LIKE t; INSERT u VALUES ('Ab'); SELECT a = 'ab' FROM u;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci'); INSERT t VALUES ('Ab'); CREATE TEMP TABLE u COPY t; SELECT a = 'ab' FROM u;", "schema": ["f0_:BOOLEAN"], "rows": [["true"]]}
+{"sql": "CREATE TEMP TABLE t (a STRING COLLATE 'und:ci'); INSERT t VALUES ('b'),('A'); EXECUTE IMMEDIATE \"SELECT a FROM t WHERE a = ?\" USING 'a';", "schema": ["a:STRING"], "rows": [["A"]]}
+{"sql": "SELECT IF(TRUE, COLLATE('Ab','und:ci'), NULL) = 'ab', COALESCE('Ab', COLLATE('x','und:ci')) = 'ab', GREATEST('b', COLLATE('A','und:ci')) = 'B';", "schema": ["f0_:BOOLEAN", "f1_:BOOLEAN", "f2_:BOOLEAN"], "rows": [["true", "true", "true"]]}
 {"sql": "SELECT APPROX_TOP_COUNT(x, 5) FROM UNNEST([2,NULL,1,NULL,2,1]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["2", "2"], ["1", "2"], [null, "2"]]]]}
 {"sql": "SELECT APPROX_TOP_COUNT(x, 5) FROM UNNEST([NULL,1,3]) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["3", "1"], ["1", "1"], [null, "1"]]]]}
 {"sql": "SELECT APPROX_TOP_COUNT(x, 9) FROM UNNEST(['b','B','é','a','Z','10','9']) x;", "schema": ["f0_:RECORD[]"], "rows": [[[["é", "1"], ["b", "1"], ["a", "1"], ["Z", "1"], ["B", "1"], ["9", "1"], ["10", "1"]]]]}

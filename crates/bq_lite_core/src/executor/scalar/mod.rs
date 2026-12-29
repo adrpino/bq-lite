@@ -2,6 +2,7 @@ mod array_extra;
 mod array_util;
 mod bytes_codec;
 mod bytes_fn;
+mod collated;
 mod datetime;
 mod datetime_calc;
 mod datetime_extra;
@@ -42,6 +43,9 @@ use crate::types::BqValue;
 
 pub(in crate::executor) use crate::types::{parse_compound_interval, single_unit_interval};
 pub(in crate::executor) use bytes_codec::{decode_base32, encode_base32};
+pub(in crate::executor) use collated::{
+    collation_not_allowed, collation_not_supported, has_collation, keeps_collation,
+};
 pub(in crate::executor) use datetime_calc::parse_week_start_weekday as week_start;
 pub(in crate::executor) use datetime_extra::timestamp_to_tz_naive;
 pub(in crate::executor) use float_digits::{
@@ -142,6 +146,25 @@ pub fn is_scalar_registered(name: &str) -> bool {
 }
 
 pub(super) fn eval_scalar_builtin(
+    name: &str,
+    args: Vec<BqValue>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<Option<BqValue>> {
+    if args.iter().any(has_collation) && !keeps_values(name) {
+        return collated::eval_collated(name, args, ctx);
+    }
+    eval_scalar_plain(name, args, ctx)
+}
+
+/// Functions that return some of their arguments and compare them as `=` and `<` do.
+fn keeps_values(name: &str) -> bool {
+    name == "GREATEST"
+        || name == "LEAST"
+        || name == "ERROR"
+        || (name.starts_with("ARRAY_") && name != "ARRAY_TO_STRING")
+}
+
+fn eval_scalar_plain(
     name: &str,
     args: Vec<BqValue>,
     ctx: &ExecContext<'_>,

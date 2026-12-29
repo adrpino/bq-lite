@@ -142,6 +142,7 @@ const fn value_time(value: &BqValue) -> Option<NaiveDateTime> {
         | BqValue::Numeric(_)
         | BqValue::BigNumeric(_)
         | BqValue::String(_)
+        | BqValue::StringCi(_)
         | BqValue::Bytes(_)
         | BqValue::Time(_)
         | BqValue::Interval(_)

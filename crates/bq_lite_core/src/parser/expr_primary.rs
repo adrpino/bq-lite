@@ -126,7 +126,7 @@ fn parse_ident_primary(p: &mut Parser, word: String, span: SourceSpan) -> BqResu
     if super::token::is_reserved_keyword(&word) {
         let callable_kw = matches!(
             upper.as_str(),
-            "LEFT" | "RIGHT" | "GROUPING" | "IF" | "RANGE"
+            "LEFT" | "RIGHT" | "GROUPING" | "IF" | "RANGE" | "COLLATE"
         ) && matches!(p.peek_n(1).kind, TokenKind::LParen);
         if !callable_kw {
             return Err(BqError::syntax(

@@ -17,7 +17,9 @@ pub fn can_implicitly_coerce(from: &BqType, to: &BqType) -> bool {
         (BqType::Int64, BqType::Numeric | BqType::BigNumeric | BqType::Float64)
         | (BqType::Numeric, BqType::BigNumeric | BqType::Float64)
         | (BqType::BigNumeric, BqType::Float64)
-        | (BqType::Date, BqType::Datetime) => true,
+        | (BqType::Date, BqType::Datetime)
+        | (BqType::String, BqType::StringCi)
+        | (BqType::StringCi, BqType::String) => true,
         (BqType::Array(a), BqType::Array(b)) => can_implicitly_coerce(a, b),
         (BqType::Struct(fa), BqType::Struct(fb)) => can_coerce_struct(fa, fb),
         _ => false,
@@ -53,6 +55,9 @@ fn supertype_pair(a: &BqType, b: &BqType) -> BqResult<BqType> {
     }
     match (a, b) {
         (BqType::Date, BqType::Datetime) | (BqType::Datetime, BqType::Date) => Ok(BqType::Datetime),
+        (BqType::String, BqType::StringCi) | (BqType::StringCi, BqType::String) => {
+            Ok(BqType::StringCi)
+        }
         (BqType::Array(ea), BqType::Array(eb)) => BqType::array(supertype_pair(ea, eb)?),
         (BqType::Struct(fa), BqType::Struct(fb)) => struct_supertype(fa, fb),
         _ => Err(BqError::query(format!(
@@ -114,6 +119,7 @@ pub fn cast_value(val: BqValue, target: &BqType) -> BqResult<BqValue> {
     if val.is_null() || matches!(target, BqType::UntypedNull) {
         return Ok(BqValue::Null);
     }
+    let val = val.without_collation();
     match target {
         BqType::Bool => cast_to_bool(val),
         BqType::Int64 => cast_to_int64(val),
@@ -121,6 +127,7 @@ pub fn cast_value(val: BqValue, target: &BqType) -> BqResult<BqValue> {
         BqType::Numeric => cast_to_numeric(val),
         BqType::BigNumeric => cast_to_bignumeric(val),
         BqType::String => cast_to_string(val),
+        BqType::StringCi => cast_to_string(val).map(BqValue::with_und_ci),
         BqType::Bytes => cast_to_bytes(val),
         BqType::Date => cast_to_date(val),
         BqType::Datetime => cast_to_datetime(val),

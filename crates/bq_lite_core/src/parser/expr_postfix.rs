@@ -254,6 +254,12 @@ fn expr_to_ident(expr: Expr, p: &Parser) -> BqResult<Ident> {
 pub(super) fn parse_order_by_expr(p: &mut Parser) -> BqResult<OrderByExpr> {
     p.record_next(SiteKind::OrderItem);
     let expr = parse_expr(p)?;
+    let collate = p.current_span();
+    if p.is_kw("COLLATE") && matches!(p.peek_n(1).kind, TokenKind::String(_)) {
+        p.advance();
+        p.advance();
+        p.defer("COLLATE is not supported", collate);
+    }
     let asc = if p.eat_kw("ASC") {
         Some(true)
     } else if p.eat_kw("DESC") {

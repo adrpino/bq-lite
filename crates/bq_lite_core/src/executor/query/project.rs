@@ -197,6 +197,7 @@ pub(super) const fn value_matches_primitive_type(val: &BqValue, ty: &BqType) -> 
             | (BqValue::Numeric(_), BqType::Numeric)
             | (BqValue::BigNumeric(_), BqType::BigNumeric)
             | (BqValue::String(_), BqType::String)
+            | (BqValue::StringCi(_), BqType::StringCi)
             | (BqValue::Bytes(_), BqType::Bytes)
             | (BqValue::Date(_), BqType::Date)
             | (BqValue::Datetime(_), BqType::Datetime)
@@ -249,6 +250,7 @@ pub(super) fn has_untyped_null(ty: &BqType) -> bool {
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime
@@ -399,6 +401,7 @@ fn expand_struct_wildcard(
         | BqValue::Numeric(_)
         | BqValue::BigNumeric(_)
         | BqValue::String(_)
+        | BqValue::StringCi(_)
         | BqValue::Bytes(_)
         | BqValue::Date(_)
         | BqValue::Datetime(_)

@@ -304,6 +304,7 @@ fn check_field_access_type(ty: &BqType, field: &str) -> BqResult<()> {
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime

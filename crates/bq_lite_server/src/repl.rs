@@ -117,6 +117,7 @@ fn bq_value_to_cli_json(val: &BqValue) -> JsonValue {
         BqValue::Numeric(_)
         | BqValue::BigNumeric(_)
         | BqValue::String(_)
+        | BqValue::StringCi(_)
         | BqValue::Bytes(_)
         | BqValue::Date(_)
         | BqValue::Datetime(_)

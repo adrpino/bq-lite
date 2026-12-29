@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use crate::ast::{FunctionCall, HavingKind};
+use crate::ast::{Expr, FunctionCall, HavingKind};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::executor::evaluator::{compare_values, eval_expr, values_distinct_eq};
-use crate::types::BqValue;
+use crate::types::{BqType, BqValue};
 
 use super::agg_approx::{
     eval_any_value, eval_approx_count_distinct, eval_approx_quantiles, eval_array_concat_agg,
@@ -68,6 +68,29 @@ pub(super) fn is_aggregate_name(name: &str) -> bool {
     AGGREGATE_FUNCTIONS.contains(&upper.as_str())
 }
 
+fn reject_collated_approx(
+    upper: &str,
+    call: &FunctionCall,
+    rows: RowSlice<'_>,
+    ctx: &ExecContext<'_>,
+) -> BqResult<()> {
+    let Some(arg) = call.args.first() else {
+        return Ok(());
+    };
+    let sample = rows.first().cloned().unwrap_or_default();
+    if super::type_infer::infer_expr_type(&arg.expr, &sample, ctx) != BqType::StringCi {
+        return Ok(());
+    }
+    Err(if upper == "APPROX_COUNT_DISTINCT" {
+        crate::executor::scalar::collation_not_supported("approx_count_distinct")
+    } else {
+        crate::executor::evaluator::error_at(
+            &Expr::Function(Box::new(call.clone())),
+            crate::executor::scalar::collation_not_allowed(),
+        )
+    })
+}
+
 pub(super) fn eval_aggregate_call(
     call: &FunctionCall,
     rows: RowSlice<'_>,
@@ -94,6 +117,9 @@ pub(super) fn eval_aggregate_call(
             owned_upper.as_str()
         }
     };
+    if upper.starts_with("APPROX_") {
+        reject_collated_approx(upper, call, rows, ctx)?;
+    }
     match upper {
         "COUNT" => eval_count(call, rows, ctx),
         "COUNTIF" => eval_countif(call, rows, ctx),
@@ -208,7 +234,7 @@ fn eval_count(call: &FunctionCall, rows: RowSlice<'_>, ctx: &ExecContext<'_>) ->
     let Some(arg) = call.args.first() else {
         return Err(BqError::query("COUNT requires 1 argument"));
     };
-    if matches!(arg.expr, crate::ast::Expr::Star) {
+    if matches!(arg.expr, Expr::Star) {
         return Ok(BqValue::Int64(
             i64::try_from(rows.len()).unwrap_or(i64::MAX),
         ));
@@ -312,7 +338,7 @@ fn eval_min_max(
 fn filter_rows_by_having(
     rows: RowSlice<'_>,
     kind: HavingKind,
-    having_expr: &crate::ast::Expr,
+    having_expr: &Expr,
     ctx: &ExecContext<'_>,
 ) -> BqResult<Vec<EvalRow>> {
     let mut best_key: Option<BqValue> = None;
@@ -397,15 +423,16 @@ fn join_string_or_bytes(vals: Vec<BqValue>, delim: Option<BqValue>) -> BqResult<
         }
         return Ok(BqValue::Bytes(out));
     }
+    let has_collation = matches!(vals.first(), Some(BqValue::StringCi(_)));
     let sep = match delim {
         None => ",".to_owned(),
-        Some(BqValue::String(s)) => s,
+        Some(BqValue::String(s) | BqValue::StringCi(s)) => s,
         _ => return Err(BqError::query("STRING_AGG delimiter must be STRING")),
     };
     let joined = vals
         .into_iter()
         .map(|v| match v {
-            BqValue::String(s) => Ok(s),
+            BqValue::String(s) | BqValue::StringCi(s) => Ok(s),
             other => Err(BqError::query(format!(
                 "STRING_AGG expects STRING, got {}",
                 other.infer_type()?
@@ -413,7 +440,12 @@ fn join_string_or_bytes(vals: Vec<BqValue>, delim: Option<BqValue>) -> BqResult<
         })
         .collect::<BqResult<Vec<_>>>()?
         .join(&sep);
-    Ok(BqValue::String(joined))
+    let joined = BqValue::String(joined);
+    Ok(if has_collation {
+        joined.with_und_ci()
+    } else {
+        joined
+    })
 }
 
 #[expect(
@@ -439,7 +471,7 @@ fn eval_string_agg(
                     "Argument 2 to STRING_AGG must be non-NULL",
                 ));
             }
-            v @ (BqValue::String(_) | BqValue::Bytes(_)) => Some(v),
+            v @ (BqValue::String(_) | BqValue::StringCi(_) | BqValue::Bytes(_)) => Some(v),
             _ => {
                 return Err(BqError::query(
                     "STRING_AGG delimiter must be STRING or BYTES",

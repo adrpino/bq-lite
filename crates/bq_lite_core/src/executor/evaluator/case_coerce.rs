@@ -83,6 +83,7 @@ const fn value_matches_bq_type(val: &BqValue, ty: &crate::types::BqType) -> bool
             | (BqValue::Int64(_), BqType::Int64)
             | (BqValue::Float64(_), BqType::Float64)
             | (BqValue::String(_), BqType::String)
+            | (BqValue::StringCi(_), BqType::StringCi)
             | (BqValue::Bool(_), BqType::Bool)
             | (BqValue::Bytes(_), BqType::Bytes)
             | (BqValue::Date(_), BqType::Date)

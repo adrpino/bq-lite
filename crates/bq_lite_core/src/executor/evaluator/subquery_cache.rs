@@ -13,6 +13,7 @@ use crate::executor::result::QueryResult;
 use crate::types::{BqStructFieldValue, BqValue};
 
 use super::exists_decorr::{try_build_correlated_exists, CorrelatedExistsPlan};
+use super::in_index::{probe_collated, value_to_in_key};
 use super::ops;
 use super::scalar_decorr::{try_build_correlated_scalar, CorrelatedScalarPlan, SubqueryKind};
 use super::subquery::eval_in_values;
@@ -207,7 +208,10 @@ pub(super) fn eval_exists_subquery(
             Some(CachedSubquery::ExistsCorrelated { outer_schema, plan })
                 if outer_schema.matches(row) =>
             {
-                return Ok(BqValue::Bool(plan.probe(row, ctx)?));
+                match plan.probe(row, ctx)? {
+                    Some(matched) => return Ok(BqValue::Bool(matched)),
+                    None => is_uncacheable = true,
+                }
             }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
@@ -220,7 +224,10 @@ pub(super) fn eval_exists_subquery(
         return Ok(BqValue::Bool(!res.rows.is_empty()));
     }
     if let Some(plan) = try_build_correlated_exists(q, &row_ref.schema, ctx) {
-        let matched = plan.probe(row, ctx)?;
+        let Some(matched) = plan.probe(row, ctx)? else {
+            let res = execute_query(q, &ctx.with_outer(row_ref))?;
+            return Ok(BqValue::Bool(!res.rows.is_empty()));
+        };
         if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
             cache.entries.insert(
                 key,
@@ -262,7 +269,10 @@ pub(super) fn eval_scalar_subquery_cached(
             Some(CachedSubquery::ScalarCorrelated { outer_schema, plan })
                 if outer_schema.matches(row) =>
             {
-                return plan.probe(row, ctx);
+                match plan.probe(row, ctx)? {
+                    Some(value) => return Ok(value),
+                    None => is_uncacheable = true,
+                }
             }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
@@ -275,7 +285,9 @@ pub(super) fn eval_scalar_subquery_cached(
         return extract_scalar_result(res);
     }
     if let Some(plan) = try_build_correlated_scalar(q, SubqueryKind::Scalar, &row_ref.schema, ctx) {
-        let val = plan.probe(row, ctx)?;
+        let Some(val) = plan.probe(row, ctx)? else {
+            return extract_scalar_result(execute_query(q, &ctx.with_outer(row_ref))?);
+        };
         if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
             cache.entries.insert(
                 key,
@@ -317,7 +329,10 @@ pub(super) fn eval_array_subquery_cached(
             Some(CachedSubquery::ArrayCorrelated { outer_schema, plan })
                 if outer_schema.matches(row) =>
             {
-                return plan.probe(row, ctx);
+                match plan.probe(row, ctx)? {
+                    Some(value) => return Ok(value),
+                    None => is_uncacheable = true,
+                }
             }
             Some(CachedSubquery::Uncacheable) => is_uncacheable = true,
             _ => {}
@@ -330,7 +345,9 @@ pub(super) fn eval_array_subquery_cached(
         return extract_array_result(res);
     }
     if let Some(plan) = try_build_correlated_scalar(q, SubqueryKind::Array, &row_ref.schema, ctx) {
-        let val = plan.probe(row, ctx)?;
+        let Some(val) = plan.probe(row, ctx)? else {
+            return extract_array_result(execute_query(q, &ctx.with_outer(row_ref))?);
+        };
         if let Ok(mut cache) = ctx.subquery_cache.try_borrow_mut() {
             cache.entries.insert(
                 key,
@@ -523,6 +540,9 @@ pub(super) fn probe_in_index(
     negated: bool,
     index: &InLookupIndex,
 ) -> BqResult<BqValue> {
+    if matches!(lhs, BqValue::StringCi(_)) {
+        return probe_collated(lhs, negated, index);
+    }
     match index {
         InLookupIndex::Empty => Ok(BqValue::Bool(negated)),
         InLookupIndex::Int64 { set, has_null } => probe_int64_index(lhs, negated, set, *has_null),
@@ -662,35 +682,4 @@ fn probe_hashed_index(
     } else {
         BqValue::Bool(negated)
     })
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::wildcard_enum_match_arm,
-    reason = "Numeric hash buckets normalize to canonical IEEE-754 bits and verify exact equality on probe"
-)]
-pub(super) fn value_to_in_key(val: &BqValue) -> Option<InHashKey> {
-    match val {
-        BqValue::Bool(b) => Some(InHashKey::Bool(*b)),
-        BqValue::Int64(n) => Some(InHashKey::Num(canonical_f64_bits(*n as f64))),
-        BqValue::Float64(f) => Some(InHashKey::Num(canonical_f64_bits(*f))),
-        BqValue::Numeric(n) => Some(InHashKey::Num(canonical_f64_bits(n.to_f64()))),
-        BqValue::BigNumeric(n) => Some(InHashKey::Num(canonical_f64_bits(n.to_f64()))),
-        BqValue::String(s) => Some(InHashKey::String(s.clone())),
-        BqValue::Bytes(b) => Some(InHashKey::Bytes(b.clone())),
-        BqValue::Date(d) => d.and_hms_opt(0, 0, 0).map(InHashKey::Datetime),
-        BqValue::Datetime(dt) => Some(InHashKey::Datetime(*dt)),
-        BqValue::Time(t) => Some(InHashKey::Time(*t)),
-        BqValue::Timestamp(ts) => Some(InHashKey::Timestamp(*ts)),
-        _ => None,
-    }
-}
-
-fn canonical_f64_bits(f: f64) -> u64 {
-    let bits = f.to_bits();
-    if bits == (-0.0_f64).to_bits() {
-        0.0_f64.to_bits()
-    } else {
-        bits
-    }
 }

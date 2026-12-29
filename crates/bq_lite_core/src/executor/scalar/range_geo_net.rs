@@ -70,6 +70,7 @@ fn eval_range_ctor(args: Vec<BqValue>) -> BqResult<BqValue> {
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Time
         | BqType::Interval

@@ -126,7 +126,9 @@ impl Serialize for WireVal<'_> {
             BqValue::Float64(f) => serializer.serialize_str(&float64_text(*f)),
             BqValue::Numeric(n) => serializer.collect_str(n),
             BqValue::BigNumeric(bn) => serializer.collect_str(bn),
-            BqValue::String(s) | BqValue::Geography(s) => serializer.serialize_str(s),
+            BqValue::String(s) | BqValue::StringCi(s) | BqValue::Geography(s) => {
+                serializer.serialize_str(s)
+            }
             BqValue::Bytes(b) => serializer.serialize_str(&BASE64.encode(b)),
             BqValue::Date(d) => serializer.collect_str(&d.format("%Y-%m-%d")),
             BqValue::Datetime(dt) => serializer.serialize_str(&datetime_text(dt)),

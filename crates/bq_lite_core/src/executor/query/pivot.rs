@@ -28,6 +28,10 @@ pub(super) fn apply_pivot(
     validate_pivot_aggregates(spec)?;
     let sample = rows.first().or(schema_row);
     let for_ty = infer_pivot_for_type(sample, spec, ctx)?;
+    if for_ty == BqType::StringCi {
+        let error = BqError::query("Collation is not supported in a PIVOT clause yet");
+        return Err(crate::executor::evaluator::error_at(&spec.for_expr, error));
+    }
     if is_ungroupable_type(&for_ty) {
         return Err(BqError::query(format!(
             "Type {for_ty} cannot be used as a FOR expression because it is not groupable"
@@ -173,6 +177,7 @@ fn is_ungroupable_type(ty: &BqType) -> bool {
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime

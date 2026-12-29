@@ -155,6 +155,9 @@ query_benches! {
     string_functions: 1 x
         "SELECT UPPER(name), SUBSTR(name, 3, 5), REPLACE(name, '-', '_'), LENGTH(name) FROM bench.facts";
     compare_strings: 1 x "SELECT COUNTIF(name < 'item-5'), COUNTIF(name = 'item-31-odd') FROM bench.facts";
+    collated_strings: 1 x
+        "SELECT COUNTIF(COLLATE(name, 'und:ci') = 'ITEM-31-ODD'), COUNTIF(COLLATE(name, 'und:ci') LIKE 'ITEM-9%') FROM bench.facts";
+    collated_group_by: 1 x "SELECT COUNT(*) FROM (SELECT 1 FROM bench.facts GROUP BY COLLATE(name, 'und:ci'))";
     cast_mostly_null_column: 1 x
         "SELECT CAST(sparse AS INT64), CAST(sparse AS FLOAT64), SAFE_CAST(sparse AS NUMERIC) FROM bench.facts";
     cast_numbers_and_text: 1 x "SELECT CAST(val AS STRING), CAST(CAST(id AS STRING) AS INT64) FROM bench.facts";

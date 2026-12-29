@@ -21,6 +21,7 @@ fn col_to_proto(name: &str, ty: &BqType, nullable: bool) -> TableFieldSchema {
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime
@@ -57,7 +58,9 @@ fn col_to_proto(name: &str, ty: &BqType, nullable: bool) -> TableFieldSchema {
                 })
                 .collect(),
         ),
-        BqType::String | BqType::UntypedNull | BqType::Array(_) => (1, Vec::new()),
+        BqType::String | BqType::StringCi | BqType::UntypedNull | BqType::Array(_) => {
+            (1, Vec::new())
+        }
     };
     TableFieldSchema {
         name: name.to_owned(),

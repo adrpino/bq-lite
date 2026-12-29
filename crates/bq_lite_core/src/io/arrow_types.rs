@@ -20,6 +20,7 @@ pub fn bq_type_to_arrow(ty: &BqType) -> DataType {
     match ty {
         BqType::UntypedNull
         | BqType::String
+        | BqType::StringCi
         | BqType::Interval
         | BqType::Json
         | BqType::Geography => DataType::Utf8,
@@ -112,6 +113,7 @@ pub(super) fn build_arrow_array(ty: &BqType, vals: &[&BqValue]) -> BqResult<Arra
         BqType::Range(elem) => build_range_array(*elem, vals),
         BqType::UntypedNull
         | BqType::String
+        | BqType::StringCi
         | BqType::Interval
         | BqType::Json
         | BqType::Geography => Ok(build_string_array(vals)),

@@ -121,6 +121,10 @@ fn hash_bq_value(val: &BqValue, h: &mut DefaultHasher) {
             3_u8.hash(h);
             s.hash(h);
         }
+        BqValue::StringCi(s) => {
+            19_u8.hash(h);
+            crate::types::collation::key_ci(s).hash(h);
+        }
         BqValue::Bytes(b) => {
             4_u8.hash(h);
             b.hash(h);

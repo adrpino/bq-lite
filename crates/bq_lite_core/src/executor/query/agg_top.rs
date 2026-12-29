@@ -98,6 +98,12 @@ pub(super) fn eval_approx_top(
     let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
     for row in rows.iter() {
         let value = eval_expr(value_expr, row, ctx)?;
+        if matches!(value, BqValue::StringCi(_)) {
+            return Err(crate::executor::evaluator::error_at(
+                &crate::ast::Expr::Function(Box::new(call.clone())),
+                crate::executor::scalar::collation_not_allowed(),
+            ));
+        }
         let weight = if by_sum {
             eval_expr(arg_expr(name, call, 1)?, row, ctx)?
         } else {
@@ -274,6 +280,7 @@ pub(super) fn eval_hll_agg(
                 | BqValue::Numeric(_)
                 | BqValue::BigNumeric(_)
                 | BqValue::String(_)
+                | BqValue::StringCi(_)
                 | BqValue::Bytes(_)
         ) {
             hashes.insert(stable_hash(&value));

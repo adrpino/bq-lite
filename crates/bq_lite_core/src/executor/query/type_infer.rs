@@ -277,10 +277,47 @@ fn infer_binary_type(
 
 fn infer_fn_type(call: &crate::ast::FunctionCall, row: &EvalRow, ctx: &ExecContext<'_>) -> BqType {
     let upper = call.name.normalized_parts().join(".").to_ascii_uppercase();
-    if let Some(fixed) = infer_fixed_fn_type(&upper) {
+    if upper == "COLLATE" {
+        let removes = matches!(
+            call.args.get(1).map(|arg| &arg.expr),
+            Some(Expr::Literal(Literal::String(name))) if name.is_empty()
+        );
+        return if removes {
+            BqType::String
+        } else {
+            BqType::StringCi
+        };
+    }
+    let ty = infer_plain_fn_type(&upper, call, row, ctx);
+    let is_list = matches!(&ty, BqType::Array(elem) if **elem == BqType::String);
+    let is_text = is_list || ty == BqType::String;
+    let has_collation = is_text
+        && crate::executor::scalar::keeps_collation(&upper)
+        && call
+            .args
+            .iter()
+            .any(|arg| is_collated(&infer_expr_type(&arg.expr, row, ctx)));
+    match (has_collation, is_list) {
+        (false, _) => ty,
+        (true, false) => BqType::StringCi,
+        (true, true) => BqType::Array(Box::new(BqType::StringCi)),
+    }
+}
+
+fn is_collated(ty: &BqType) -> bool {
+    *ty == BqType::StringCi || matches!(ty, BqType::Array(elem) if **elem == BqType::StringCi)
+}
+
+fn infer_plain_fn_type(
+    upper: &str,
+    call: &crate::ast::FunctionCall,
+    row: &EvalRow,
+    ctx: &ExecContext<'_>,
+) -> BqType {
+    if let Some(fixed) = infer_fixed_fn_type(upper) {
         return fixed;
     }
-    match upper.as_str() {
+    match upper {
         "SUM" | "MIN" | "MAX" | "ANY_VALUE" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
         | "LAG" | "LEAD" | "SAFE_NEGATE" | "ARRAY_REVERSE" | "ARRAY_SLICE" | "ARRAY_FILTER"
         | "RANGE_INTERSECT" | "MAX_BY" | "MIN_BY" | "PERCENTILE_DISC" => call
@@ -305,9 +342,7 @@ fn infer_fn_type(call: &crate::ast::FunctionCall, row: &EvalRow, ctx: &ExecConte
         | "SAFE_ADD" | "SAFE_SUBTRACT" | "SAFE_MULTIPLY" | "DIV" | "MOD" | "ARRAY_CONCAT"
         | "ARRAY_FIRST" | "ARRAY_LAST" | "GENERATE_ARRAY" | "RANGE_START" | "RANGE_END"
         | "JSON_QUERY" | "JSON_EXTRACT" | "JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY" | "SPLIT"
-        | "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => {
-            infer_polymorphic_fn_type(&upper, call, row, ctx)
-        }
+        | "APPROX_TOP_COUNT" | "APPROX_TOP_SUM" => infer_polymorphic_fn_type(upper, call, row, ctx),
         _ => lookup_udf_return_type(call, row, ctx).unwrap_or(BqType::String),
     }
 }

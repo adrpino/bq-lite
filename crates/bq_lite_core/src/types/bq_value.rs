@@ -162,6 +162,8 @@ pub enum BqValue {
     Numeric(BqNumeric),
     BigNumeric(Box<BqBigNumeric>),
     String(String),
+    /// `STRING` with the collation `und:ci`.
+    StringCi(String),
     Bytes(Vec<u8>),
     Date(NaiveDate),
     Datetime(NaiveDateTime),
@@ -176,6 +178,36 @@ pub enum BqValue {
 }
 
 impl BqValue {
+    /// The text of a `STRING`, with or without collation.
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        if let Self::String(text) | Self::StringCi(text) = self {
+            Some(text)
+        } else {
+            None
+        }
+    }
+
+    /// Removes the collation of a `STRING`; other values stay the same.
+    #[must_use]
+    pub fn without_collation(self) -> Self {
+        if let Self::StringCi(text) = self {
+            Self::String(text)
+        } else {
+            self
+        }
+    }
+
+    /// Adds the collation `und:ci` to a `STRING`; other values stay the same.
+    #[must_use]
+    pub fn with_und_ci(self) -> Self {
+        if let Self::String(text) = self {
+            Self::StringCi(text)
+        } else {
+            self
+        }
+    }
+
     #[must_use]
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
@@ -191,6 +223,7 @@ impl BqValue {
             Self::Numeric(_) => Ok(BqType::Numeric),
             Self::BigNumeric(_) => Ok(BqType::BigNumeric),
             Self::String(_) => Ok(BqType::String),
+            Self::StringCi(_) => Ok(BqType::StringCi),
             Self::Bytes(_) => Ok(BqType::Bytes),
             Self::Date(_) => Ok(BqType::Date),
             Self::Datetime(_) => Ok(BqType::Datetime),
@@ -241,7 +274,7 @@ impl fmt::Display for BqValue {
             Self::Float64(v) => f.write_str(&format_float64(*v)),
             Self::Numeric(v) => write!(f, "{v}"),
             Self::BigNumeric(v) => write!(f, "{v}"),
-            Self::String(v) | Self::Geography(v) => f.write_str(v),
+            Self::String(v) | Self::StringCi(v) | Self::Geography(v) => f.write_str(v),
             Self::Bytes(v) => f.write_str(&BASE64.encode(v)),
             Self::Date(v) => write!(f, "{}", v.format("%Y-%m-%d")),
             Self::Datetime(v) => f.write_str(&format_datetime_text(*v, ' ')),

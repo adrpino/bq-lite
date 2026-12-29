@@ -8,6 +8,7 @@ mod cast_temporal;
 mod error_site;
 mod exists_decorr;
 mod exists_scope;
+mod in_index;
 mod in_list_cache;
 mod lambda;
 mod literal_types;
@@ -31,7 +32,7 @@ use calls::{eval_array_literal, eval_function_expr, eval_struct_literal};
 pub(super) use calls::{is_date_part_arg_pos, lookup_udf_return_type, validate_json_extract_path};
 use case_coerce::eval_case_expr;
 pub(in crate::executor) use case_coerce::{coerce_to_expr_supertype, coerce_to_expr_supertype_ref};
-pub(in crate::executor) use error_site::locate_error;
+pub(in crate::executor) use error_site::{error_at, locate_error};
 pub(super) use lambda::infer_expr_col_name;
 pub(super) use ops::{
     combine_logical, compare_values, eval_binary, eval_is_test, eval_unary, to_opt_bool,
@@ -72,9 +73,7 @@ pub(super) fn eval_in_values(
     subquery::eval_in_values(lhs, negated, candidates)
 }
 
-pub(super) fn like_match_values(text: &str, pattern: &str) -> bool {
-    literals::eval_like(text, pattern)
-}
+pub(super) use literals::like_values;
 
 pub(in crate::executor) use call_args::{
     arrange_args, eval_call_args, eval_static_call, normalization_mode,
@@ -569,10 +568,9 @@ fn eval_like_expr(
     if val.is_null() || pat.is_null() {
         return Ok(BqValue::Null);
     }
-    let (BqValue::String(s), BqValue::String(p)) = (val, pat) else {
+    let Some(matched) = like_values(&val, &pat) else {
         return Err(BqError::query("LIKE requires STRING operands"));
     };
-    let matched = literals::eval_like(&s, &p);
     Ok(BqValue::Bool(if negated { !matched } else { matched }))
 }
 
