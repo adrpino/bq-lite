@@ -174,6 +174,7 @@ fn update_nested_path(
                 | BqType::Numeric
                 | BqType::BigNumeric
                 | BqType::String
+                | BqType::StringCi
                 | BqType::Bytes
                 | BqType::Date
                 | BqType::Datetime
@@ -275,6 +276,7 @@ fn update_array_element(
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime

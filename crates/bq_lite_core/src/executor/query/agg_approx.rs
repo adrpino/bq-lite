@@ -388,27 +388,6 @@ pub(super) fn eval_approx_quantiles(
     Ok(BqValue::Array(out))
 }
 
-pub(super) fn eval_approx_count_distinct(
-    call: &FunctionCall,
-    rows: RowSlice<'_>,
-    ctx: &ExecContext<'_>,
-) -> BqResult<BqValue> {
-    let [val_arg] = call.args.as_slice() else {
-        return Err(BqError::query("APPROX_COUNT_DISTINCT expects 1 argument"));
-    };
-    let mut vals = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
-        let v = eval_expr(&val_arg.expr, row, ctx)?;
-        if !v.is_null() {
-            vals.push(v);
-        }
-    }
-    dedup_values(&mut vals)?;
-    Ok(BqValue::Int64(
-        i64::try_from(vals.len()).unwrap_or(i64::MAX),
-    ))
-}
-
 pub(super) fn sort_approx_values(vals: &mut [BqValue]) -> BqResult<()> {
     let mut sort_err: Option<Box<BqError>> = None;
     vals.sort_by(|a, b| {

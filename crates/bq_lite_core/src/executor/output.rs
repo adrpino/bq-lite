@@ -43,6 +43,7 @@ fn contains_array(ty: &BqType) -> bool {
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Bytes
         | BqType::Date
         | BqType::Datetime
@@ -108,6 +109,7 @@ fn null_element_trail(value: &BqValue, path: &str) -> Option<String> {
         | BqValue::Numeric(_)
         | BqValue::BigNumeric(_)
         | BqValue::String(_)
+        | BqValue::StringCi(_)
         | BqValue::Bytes(_)
         | BqValue::Date(_)
         | BqValue::Datetime(_)

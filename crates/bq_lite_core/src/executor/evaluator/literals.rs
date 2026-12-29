@@ -3,6 +3,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use crate::ast::Literal;
 use crate::error::{BqError, BqResult};
 use crate::executor::scalar::{parse_json_document, WideNumbers};
+use crate::types::collation::{compare_ci, equal_ci, like_ci};
 use crate::types::{
     check_max_6_frac_digits, parse_naive_datetime, parse_time_str, parse_timestamp_str,
     validate_bq_date, BqBigNumeric, BqNumeric, BqValue,
@@ -158,6 +159,18 @@ fn eval_like_general(mut t: &str, mut p: &str) -> bool {
 }
 
 /// Evaluates `LIKE` with `%`, `_`, and `\` backslash escape support in O(1) memory.
+/// `LIKE` of two values that are not NULL. `None` when one is not a `STRING`.
+pub(in crate::executor) fn like_values(text: &BqValue, pattern: &BqValue) -> Option<bool> {
+    let has_collation =
+        matches!(text, BqValue::StringCi(_)) || matches!(pattern, BqValue::StringCi(_));
+    let (text, pattern) = (text.as_text()?, pattern.as_text()?);
+    Some(if has_collation {
+        like_ci(text, pattern)
+    } else {
+        eval_like(text, pattern)
+    })
+}
+
 pub(super) fn eval_like(text: &str, pattern: &str) -> bool {
     if let Some(res) = try_fast_like(text, pattern) {
         return res;
@@ -220,6 +233,7 @@ pub(super) fn try_eval_like_borrowed(
             let matched = eval_like(s, pat);
             Some(Ok(BqValue::Bool(if negated { !matched } else { matched })))
         }
+        BqValue::StringCi(s) => Some(Ok(BqValue::Bool(like_ci(s, pat) != negated))),
         _ => Some(Err(BqError::query("LIKE requires STRING operands"))),
     }
 }
@@ -284,6 +298,7 @@ pub(super) fn eval_range_literal(
         | crate::types::BqType::Numeric
         | crate::types::BqType::BigNumeric
         | crate::types::BqType::String
+        | crate::types::BqType::StringCi
         | crate::types::BqType::Bytes
         | crate::types::BqType::Time
         | crate::types::BqType::Interval
@@ -379,7 +394,12 @@ pub(super) fn validate_type_params(
         return Ok(());
     }
     match (val, ast_ty) {
-        (BqValue::String(s), DataTypeAst::String { max_len: Some(max) }) => {
+        (
+            BqValue::String(s) | BqValue::StringCi(s),
+            DataTypeAst::String {
+                max_len: Some(max), ..
+            },
+        ) => {
             let len = u64::try_from(s.chars().count()).unwrap_or(u64::MAX);
             if len > *max {
                 return Err(BqError::semantic(format!(
@@ -471,6 +491,8 @@ pub(super) fn try_fast_sql_equal(a: &BqValue, b: &BqValue) -> Option<bool> {
         (BqValue::BigNumeric(x), BqValue::BigNumeric(y)) => Some(x == y),
         (BqValue::String(x), BqValue::String(y))
         | (BqValue::Geography(x), BqValue::Geography(y)) => Some(x == y),
+        (BqValue::StringCi(x), BqValue::String(y) | BqValue::StringCi(y))
+        | (BqValue::String(x), BqValue::StringCi(y)) => Some(equal_ci(x, y)),
         (BqValue::Bytes(x), BqValue::Bytes(y)) => Some(x == y),
         (BqValue::Date(x), BqValue::Date(y)) => Some(x == y),
         (BqValue::Datetime(x), BqValue::Datetime(y)) => Some(x == y),
@@ -499,6 +521,8 @@ pub(super) fn try_fast_compare(a: &BqValue, b: &BqValue) -> BqResult<FastCompare
         (BqValue::Numeric(x), BqValue::Numeric(y)) => x.partial_cmp(y),
         (BqValue::BigNumeric(x), BqValue::BigNumeric(y)) => x.partial_cmp(y),
         (BqValue::String(x), BqValue::String(y)) => x.partial_cmp(y),
+        (BqValue::StringCi(x), BqValue::String(y) | BqValue::StringCi(y))
+        | (BqValue::String(x), BqValue::StringCi(y)) => Some(compare_ci(x, y)),
         (BqValue::Bytes(x), BqValue::Bytes(y)) => x.partial_cmp(y),
         (BqValue::Date(x), BqValue::Date(y)) => x.partial_cmp(y),
         (BqValue::Datetime(x), BqValue::Datetime(y)) => x.partial_cmp(y),

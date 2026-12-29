@@ -81,6 +81,7 @@ impl Writer<'_> {
             | BqValue::Bool(_)
             | BqValue::Float64(_)
             | BqValue::String(_)
+            | BqValue::StringCi(_)
             | BqValue::Bytes(_)
             | BqValue::Date(_)
             | BqValue::Datetime(_)

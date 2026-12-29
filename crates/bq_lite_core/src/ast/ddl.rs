@@ -46,6 +46,8 @@ pub struct CreateTableStmt {
     pub constraints: Vec<TableConstraint>,
     pub source_table: Option<ObjectName>,
     pub system_time: Option<Expr>,
+    /// `DEFAULT COLLATE` of the table, for columns that come from the query.
+    pub default_collation: super::Collation,
     pub partition_by: Option<Expr>,
     pub cluster_by: Vec<Ident>,
     pub options: Vec<OptionEntry>,

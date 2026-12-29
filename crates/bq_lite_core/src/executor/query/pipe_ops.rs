@@ -221,6 +221,7 @@ pub(super) fn pipe_limit(
             | BqValue::Numeric(_)
             | BqValue::BigNumeric(_)
             | BqValue::String(_)
+            | BqValue::StringCi(_)
             | BqValue::Bytes(_)
             | BqValue::Date(_)
             | BqValue::Datetime(_)

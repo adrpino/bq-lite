@@ -3,6 +3,7 @@ mod ddl;
 mod dml;
 mod engine;
 mod evaluator;
+mod hll;
 #[cfg(feature = "js-udf")]
 mod js_udf;
 mod metadata;

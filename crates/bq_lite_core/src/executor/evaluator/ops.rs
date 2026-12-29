@@ -58,6 +58,16 @@ pub(in crate::executor) fn eval_binary(
 ) -> BqResult<BqValue> {
     match op {
         BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom
+            if matches!(left, BqValue::StringCi(_)) || matches!(right, BqValue::StringCi(_)) =>
+        {
+            let name = if op == BinaryOp::IsDistinctFrom {
+                "$is_distinct_from"
+            } else {
+                "$is_not_distinct_from"
+            };
+            return Err(crate::executor::scalar::collation_not_supported(name));
+        }
+        BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom
             if matches!(left, BqValue::Array(_)) || matches!(right, BqValue::Array(_)) =>
         {
             let name = if op == BinaryOp::IsDistinctFrom {
@@ -221,6 +231,10 @@ pub(in crate::executor) fn combine_logical(
 fn eval_concat(left: BqValue, right: BqValue) -> BqResult<BqValue> {
     match (left, right) {
         (BqValue::String(a), BqValue::String(b)) => Ok(BqValue::String(format!("{a}{b}"))),
+        (left @ BqValue::StringCi(_), right @ (BqValue::String(_) | BqValue::StringCi(_)))
+        | (left @ BqValue::String(_), right @ BqValue::StringCi(_)) => {
+            Ok(BqValue::StringCi(format!("{left}{right}")))
+        }
         (BqValue::Bytes(mut a), BqValue::Bytes(b)) => {
             a.extend_from_slice(&b);
             Ok(BqValue::Bytes(a))

@@ -261,7 +261,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | Function | Status | Notes |
 |---|---|---|
 | `ANY_VALUE` | `implemented` | Supports `HAVING MAX` / `HAVING MIN` |
-| `APPROX_COUNT_DISTINCT` | `implemented` | Approximate distinct count |
+| `APPROX_COUNT_DISTINCT` | `implemented` | Estimate of BigQuery; exact for types without sketches, such as `BOOL` |
 | `APPROX_QUANTILES` | `implemented` | Approximate quantile array (`NULL` on empty input) |
 | `APPROX_TOP_COUNT` | `implemented` | Most frequent values with their count; ties: highest value first without `GROUP BY`, first seen with it |
 | `APPROX_TOP_SUM` | `implemented` | Values with the largest sum of weights |
@@ -277,7 +277,7 @@ Every function listed as `implemented` in a table below must exist in the corres
 | `COVAR_POP` | `implemented` | Population covariance |
 | `COVAR_SAMP` | `implemented` | Sample covariance |
 | `HLL_COUNT.EXTRACT` | `implemented` | Scalar: estimate of one sketch |
-| `HLL_COUNT.INIT` | `implemented` | Sketch in a `bq-lite` format, not readable by BigQuery |
+| `HLL_COUNT.INIT` | `implemented` | Sketch with the bytes of BigQuery (`ZetaSketch`) |
 | `HLL_COUNT.MERGE` | `implemented` | Estimate of merged sketches |
 | `HLL_COUNT.MERGE_PARTIAL` | `implemented` | Merges sketches into one |
 | `LOGICAL_AND` | `implemented` | Boolean AND aggregate |

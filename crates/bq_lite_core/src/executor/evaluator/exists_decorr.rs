@@ -9,8 +9,9 @@ use crate::executor::query::{eval_from_clause_with_schema_public, eval_with_clau
 use crate::types::BqValue;
 
 use super::exists_scope::{split_where_predicates, unwrap_grouped};
+use super::in_index::value_to_in_key;
 use super::ops::{self, to_opt_bool};
-use super::subquery_cache::{value_to_in_key, InHashKey};
+use super::subquery_cache::InHashKey;
 use super::{eval_expr, eval_node};
 
 #[derive(Debug)]
@@ -128,29 +129,41 @@ pub(super) fn try_build_correlated_exists(
 }
 
 impl CorrelatedExistsPlan {
-    pub(super) fn probe(&self, outer_row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<bool> {
+    /// `None` when the index cannot answer: it holds exact text and a key has a collation.
+    pub(super) fn probe(
+        &self,
+        outer_row: RowRef<'_>,
+        ctx: &ExecContext<'_>,
+    ) -> BqResult<Option<bool>> {
         if matches!(self.index, ExistsKeyIndex::Empty) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         for pred in &self.outer_filters {
             let val = eval_node(pred, outer_row, ctx)?;
             if !matches!(to_opt_bool(&val)?, Some(true)) {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
         if let [only_key] = self.outer_key_exprs.as_slice() {
             let val = eval_node(only_key, outer_row, ctx)?;
-            return probe_single_key(&val, &self.index, &self.residual_filters, outer_row, ctx);
+            if matches!(val, BqValue::StringCi(_)) {
+                return Ok(None);
+            }
+            return probe_single_key(&val, &self.index, &self.residual_filters, outer_row, ctx)
+                .map(Some);
         }
         let mut keys = Vec::with_capacity(self.outer_key_exprs.len());
         for expr in &self.outer_key_exprs {
             let val = eval_node(expr, outer_row, ctx)?;
             if val.is_null() {
-                return Ok(false);
+                return Ok(Some(false));
+            }
+            if matches!(val, BqValue::StringCi(_)) {
+                return Ok(None);
             }
             keys.push(val);
         }
-        probe_multi_keys(&keys, &self.index, &self.residual_filters, outer_row, ctx)
+        probe_multi_keys(&keys, &self.index, &self.residual_filters, outer_row, ctx).map(Some)
     }
 }
 

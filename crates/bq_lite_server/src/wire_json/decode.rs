@@ -25,6 +25,7 @@ pub fn decode_wire_fv_value(val: &JsonValue, ty: &BqType) -> BqResult<BqValue> {
         BqType::Numeric => decode_numeric(val),
         BqType::BigNumeric => decode_bignumeric(val),
         BqType::String => Ok(BqValue::String(decode_str(val, "STRING")?)),
+        BqType::StringCi => Ok(BqValue::StringCi(decode_str(val, "STRING")?)),
         BqType::Geography => Ok(BqValue::Geography(decode_str(val, "GEOGRAPHY")?)),
         BqType::Bytes => {
             let s = decode_str(val, "BYTES")?;
@@ -202,6 +203,9 @@ fn decode_single_field_schema(val: &JsonValue) -> BqResult<ColumnSchema> {
         .unwrap_or("NULLABLE");
 
     let base_ty = match type_str.to_ascii_uppercase().as_str() {
+        "STRING" if obj.get("collation").and_then(JsonValue::as_str) == Some("und:ci") => {
+            BqType::StringCi
+        }
         "STRING" => BqType::String,
         "BYTES" => BqType::Bytes,
         "INTEGER" | "INT64" => BqType::Int64,

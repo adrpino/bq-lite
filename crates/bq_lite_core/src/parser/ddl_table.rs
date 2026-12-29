@@ -1,6 +1,6 @@
 use crate::ast::{
-    AlterTableAction, AlterTableStmt, ColumnDef, CreateTableKind, CreateTableStmt, Ident,
-    TableConstraint,
+    AlterTableAction, AlterTableStmt, Collation, ColumnDef, CreateTableKind, CreateTableStmt,
+    Ident, TableConstraint,
 };
 use crate::error::{BqError, BqResult};
 
@@ -10,7 +10,7 @@ use super::query::parse_query;
 use super::query_from::parse_optional_system_time;
 use super::site::SiteKind;
 use super::token::TokenKind;
-use super::types::parse_data_type;
+use super::types::{parse_collation, parse_column_type, parse_data_type};
 
 pub(super) fn parse_create_table_kind(
     p: &mut Parser,
@@ -28,7 +28,7 @@ pub(super) fn parse_create_table_kind(
     p.expect_kw("TABLE")?;
     let if_not_exists = parse_if_not_exists(p)?;
     let name = p.parse_object_name()?;
-    let (columns, constraints) = if p.eat(&TokenKind::LParen) {
+    let (mut columns, constraints) = if p.eat(&TokenKind::LParen) {
         parse_table_elements(p)?
     } else {
         (Vec::new(), Vec::new())
@@ -39,6 +39,17 @@ pub(super) fn parse_create_table_kind(
     } else {
         parsed_kind
     };
+    let default_collation = if p.eat_kw("DEFAULT") {
+        p.expect_kw("COLLATE")?;
+        parse_collation(p)?
+    } else {
+        Collation::Unset
+    };
+    if default_collation == Collation::UndCi {
+        for column in &mut columns {
+            column.ty.set_default_collation();
+        }
+    }
     let partition_by = if p.eat_kw("PARTITION") {
         p.expect_kw("BY")?;
         Some(parse_expr(p)?)
@@ -68,6 +79,7 @@ pub(super) fn parse_create_table_kind(
         constraints,
         source_table,
         system_time,
+        default_collation,
         partition_by,
         cluster_by,
         options,
@@ -128,7 +140,7 @@ fn parse_table_elements(p: &mut Parser) -> BqResult<(Vec<ColumnDef>, Vec<TableCo
 
 pub(super) fn parse_column_def(p: &mut Parser) -> BqResult<ColumnDef> {
     let name = p.parse_unreserved_ident()?;
-    let ty = parse_data_type(p)?;
+    let ty = parse_column_type(p)?;
     let mut not_null = false;
     let mut default_expr = None;
     let mut options = Vec::new();

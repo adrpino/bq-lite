@@ -252,7 +252,9 @@ fn bq_to_ndjson_cell(val: &BqValue) -> JsonValue {
         BqValue::Float64(f) => {
             serde_json::Number::from_f64(*f).map_or(JsonValue::Null, JsonValue::Number)
         }
-        BqValue::String(s) | BqValue::Geography(s) => JsonValue::String(s.clone()),
+        BqValue::String(s) | BqValue::StringCi(s) | BqValue::Geography(s) => {
+            JsonValue::String(s.clone())
+        }
         BqValue::Bytes(b) => JsonValue::String(BASE64.encode(b)),
         BqValue::Json(j) => (**j).clone(),
         BqValue::Array(items) => JsonValue::Array(items.iter().map(bq_to_ndjson_cell).collect()),

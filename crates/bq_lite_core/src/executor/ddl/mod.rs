@@ -1,3 +1,4 @@
+mod ctas_columns;
 mod export;
 mod external_load;
 mod table;

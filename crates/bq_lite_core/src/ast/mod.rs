@@ -8,8 +8,8 @@ pub mod query;
 pub mod script;
 
 pub use common::{
-    DataTypeAst, Ident, NamedWindowDef, ObjectName, OptionEntry, OrderByExpr, StructFieldAst,
-    WindowFrame, WindowFrameBound, WindowFrameUnit, WindowSpec,
+    Collation, DataTypeAst, Ident, NamedWindowDef, ObjectName, OptionEntry, OrderByExpr,
+    StructFieldAst, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowSpec,
 };
 pub use ddl::{
     AlterSchemaStmt, AlterTableAction, AlterTableStmt, AlterViewStmt, ColumnDef,

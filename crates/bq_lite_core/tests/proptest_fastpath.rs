@@ -165,6 +165,7 @@ fn canonical_val(v: &BqValue) -> String {
         | BqValue::Numeric(_)
         | BqValue::BigNumeric(_)
         | BqValue::String(_)
+        | BqValue::StringCi(_)
         | BqValue::Bytes(_)
         | BqValue::Date(_)
         | BqValue::Datetime(_)

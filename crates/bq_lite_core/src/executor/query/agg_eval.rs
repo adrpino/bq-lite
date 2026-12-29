@@ -3,7 +3,7 @@ use crate::error::{BqError, BqResult};
 use crate::executor::context::{EvalRow, ExecContext};
 use crate::executor::evaluator::{
     access_struct_field, combine_logical, eval_binary, eval_expr, eval_extract_value,
-    eval_in_values, eval_is_test, eval_subscript_values, like_match_values, to_opt_bool,
+    eval_in_values, eval_is_test, eval_subscript_values, like_values, to_opt_bool,
 };
 use crate::executor::query::execute_query;
 use crate::types::{BqStructFieldValue, BqValue};
@@ -387,10 +387,9 @@ fn eval_grouped_like(
     if lv.is_null() || pv.is_null() {
         return Ok(BqValue::Null);
     }
-    let (BqValue::String(s), BqValue::String(p)) = (lv, pv) else {
+    let Some(matched) = like_values(&lv, &pv) else {
         return Err(BqError::query("LIKE operands must be STRING"));
     };
-    let matched = like_match_values(&s, &p);
     Ok(BqValue::Bool(if negated { !matched } else { matched }))
 }
 

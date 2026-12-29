@@ -1,6 +1,7 @@
 mod bq_type;
 mod bq_value;
 pub mod coercion;
+pub mod collation;
 mod datetime_parse;
 mod interval_parse;
 mod json_conv;

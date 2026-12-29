@@ -396,7 +396,7 @@ fn dummy_value(ty: &BqType) -> BqValue {
         BqType::Float64 => BqValue::Float64(1.0),
         BqType::Numeric => BqValue::Numeric(BqNumeric::from_i64(1)),
         BqType::BigNumeric => BqValue::BigNumeric(Box::new(BqBigNumeric::from_i64(1))),
-        BqType::String => BqValue::String("a".to_owned()),
+        BqType::String | BqType::StringCi => BqValue::String("a".to_owned()),
         BqType::Bytes => BqValue::Bytes(b"a".to_vec()),
         BqType::Date => {
             BqValue::Date(NaiveDate::from_ymd_opt(2020, 1, 1).unwrap_or(NaiveDate::MIN))

@@ -55,6 +55,18 @@ impl ObjectName {
     }
 }
 
+/// `COLLATE` of a `STRING` column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Collation {
+    /// The column has no `COLLATE`, so it takes the default of the table.
+    #[default]
+    Unset,
+    /// `COLLATE ''`
+    Binary,
+    /// `COLLATE 'und:ci'`
+    UndCi,
+}
+
 /// Parsed `GoogleSQL` data type annotation (preserving optional length/precision constraints).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataTypeAst {
@@ -71,6 +83,8 @@ pub enum DataTypeAst {
     },
     String {
         max_len: Option<u64>,
+        #[serde(default)]
+        collation: Collation,
     },
     Bytes {
         max_len: Option<u64>,
@@ -97,7 +111,7 @@ impl DataTypeAst {
             Self::Numeric { precision, .. } | Self::BigNumeric { precision, .. } => {
                 precision.is_some()
             }
-            Self::String { max_len } | Self::Bytes { max_len } => max_len.is_some(),
+            Self::String { max_len, .. } | Self::Bytes { max_len } => max_len.is_some(),
             Self::Array(inner) | Self::Range(inner) => inner.has_type_params(),
             Self::Struct(fields) | Self::Table(fields) => {
                 fields.iter().any(|field| field.ty.has_type_params())
@@ -116,6 +130,21 @@ impl DataTypeAst {
         }
     }
 
+    /// Gives every `STRING` without `COLLATE` the collation `und:ci`.
+    pub fn set_default_collation(&mut self) {
+        if let Self::String { collation, .. } = self {
+            if *collation == Collation::Unset {
+                *collation = Collation::UndCi;
+            }
+        } else if let Self::Array(inner) = self {
+            inner.set_default_collation();
+        } else if let Self::Struct(fields) = self {
+            for field in fields {
+                field.ty.set_default_collation();
+            }
+        }
+    }
+
     /// Converts AST type annotation into runtime [`BqType`].
     pub fn to_bq_type(&self) -> crate::error::BqResult<BqType> {
         match self {
@@ -124,6 +153,10 @@ impl DataTypeAst {
             Self::Float64 => Ok(BqType::Float64),
             Self::Numeric { .. } => Ok(BqType::Numeric),
             Self::BigNumeric { .. } => Ok(BqType::BigNumeric),
+            Self::String {
+                collation: Collation::UndCi,
+                ..
+            } => Ok(BqType::StringCi),
             Self::String { .. } => Ok(BqType::String),
             Self::Bytes { .. } => Ok(BqType::Bytes),
             Self::Date => Ok(BqType::Date),

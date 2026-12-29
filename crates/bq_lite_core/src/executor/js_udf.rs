@@ -293,7 +293,9 @@ fn bq_to_js(val: &BqValue, ctx: &mut Context) -> BqResult<JsValue> {
                 _ => JsValue::new(JsString::from(text)),
             })
         }
-        BqValue::String(s) | BqValue::Geography(s) => Ok(JsValue::new(JsString::from(s.as_str()))),
+        BqValue::String(s) | BqValue::StringCi(s) | BqValue::Geography(s) => {
+            Ok(JsValue::new(JsString::from(s.as_str())))
+        }
         BqValue::Bytes(bytes) => {
             let arr = js_err(
                 "Failed to convert BYTES to Uint8Array",
@@ -394,6 +396,7 @@ fn js_to_bq_typed(
         | BqType::Numeric
         | BqType::BigNumeric
         | BqType::String
+        | BqType::StringCi
         | BqType::Datetime
         | BqType::Time
         | BqType::Interval

@@ -95,7 +95,9 @@ fn bq_type_to_avro_schema(ty: &BqType, rec_counter: &mut usize) -> JsonValue {
                 "fields": sfields,
             })
         }
-        BqType::UntypedNull | BqType::String | BqType::Interval => json!("string"),
+        BqType::UntypedNull | BqType::String | BqType::StringCi | BqType::Interval => {
+            json!("string")
+        }
     }
 }
 

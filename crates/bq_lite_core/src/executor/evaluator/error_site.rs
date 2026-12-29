@@ -42,6 +42,9 @@ const LOCATED: &[(&str, Option<usize>)] = &[
     ("Cannot use array subquery with column of type ", None),
     ("Invalid interval literal. ", Some(0)),
     ("Interval value must be coercible to INT64 type", Some(0)),
+    ("Collation is not allowed on argument ", None),
+    ("No matching signature for function COLLATE", None),
+    ("The second argument of COLLATE() ", None),
 ];
 
 /// Errors of literals, which `BigQuery` also reads before it runs the query. The same messages have

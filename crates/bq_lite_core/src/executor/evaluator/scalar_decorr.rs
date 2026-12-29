@@ -239,18 +239,26 @@ pub(super) fn try_build_correlated_scalar(
 }
 
 impl CorrelatedScalarPlan {
-    pub(super) fn probe(&self, outer_row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
+    /// `None` when the index cannot answer: it holds exact text and a key has a collation.
+    pub(super) fn probe(
+        &self,
+        outer_row: RowRef<'_>,
+        ctx: &ExecContext<'_>,
+    ) -> BqResult<Option<BqValue>> {
         for pred in &self.outer_filters {
             let val = eval_node(pred, outer_row, ctx)?;
             if !matches!(to_opt_bool(&val)?, Some(true)) {
-                return Ok(self.empty_result.clone());
+                return Ok(Some(self.empty_result.clone()));
             }
         }
         if matches!(self.index, ScalarKeyIndex::Empty) {
-            return Ok(self.empty_result.clone());
+            return Ok(Some(self.empty_result.clone()));
         }
         if let [only_key] = self.outer_key_exprs.as_slice() {
             let val = eval_node(only_key, outer_row, ctx)?;
+            if matches!(val, BqValue::StringCi(_)) {
+                return Ok(None);
+            }
             return probe_single_key(
                 &val,
                 &self.index,
@@ -258,13 +266,17 @@ impl CorrelatedScalarPlan {
                 &self.residual_filters,
                 outer_row,
                 ctx,
-            );
+            )
+            .map(Some);
         }
         let mut keys = Vec::with_capacity(self.outer_key_exprs.len());
         for expr in &self.outer_key_exprs {
             let val = eval_node(expr, outer_row, ctx)?;
             if val.is_null() {
-                return Ok(self.empty_result.clone());
+                return Ok(Some(self.empty_result.clone()));
+            }
+            if matches!(val, BqValue::StringCi(_)) {
+                return Ok(None);
             }
             keys.push(val);
         }
@@ -276,6 +288,7 @@ impl CorrelatedScalarPlan {
             outer_row,
             ctx,
         )
+        .map(Some)
     }
 }
 

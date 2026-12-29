@@ -33,6 +33,8 @@ const TAG_ARRAY: u8 = 16;
 const TAG_STRUCT: u8 = 17;
 /// `TAG_INTERVAL` followed by the nanoseconds after the last whole microsecond.
 const TAG_INTERVAL_NANOS: u8 = 18;
+/// `STRING` with the collation `und:ci`.
+const TAG_STRING_CI: u8 = 19;
 
 pub(super) fn encode_row_chunk_bin(chunk: &RowChunk) -> BqResult<Vec<u8>> {
     let est_cap = chunk.rows.len().saturating_mul(64).clamp(64, 512 * 1024);
@@ -118,6 +120,10 @@ fn encode_value(buf: &mut Vec<u8>, val: &BqValue, depth: usize) -> BqResult<()> 
         }
         BqValue::String(s) => {
             buf.push(TAG_STRING);
+            write_bytes(buf, s.as_bytes())?;
+        }
+        BqValue::StringCi(s) => {
+            buf.push(TAG_STRING_CI);
             write_bytes(buf, s.as_bytes())?;
         }
         BqValue::Bytes(b) => {
@@ -346,6 +352,7 @@ fn decode_value(r: &mut Reader<'_>, depth: usize) -> BqResult<BqValue> {
             Ok(BqValue::BigNumeric(Box::new(bn)))
         }
         TAG_STRING => Ok(BqValue::String(r.read_string()?)),
+        TAG_STRING_CI => Ok(BqValue::StringCi(r.read_string()?)),
         TAG_BYTES => {
             let len = r.read_len()?;
             Ok(BqValue::Bytes(r.read_bytes(len)?.to_vec()))

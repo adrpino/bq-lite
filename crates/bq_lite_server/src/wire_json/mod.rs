@@ -69,6 +69,9 @@ fn encode_field_schema(name: &str, ty: &BqType, nullable: bool) -> JsonValue {
     obj.insert("name".to_owned(), json!(name));
     obj.insert("type".to_owned(), json!(inner_ty.rest_type_name()));
     obj.insert("mode".to_owned(), json!(mode));
+    if *inner_ty == BqType::StringCi {
+        obj.insert("collation".to_owned(), json!("und:ci"));
+    }
     if let BqType::Struct(subfields) = inner_ty {
         let children: Vec<JsonValue> = subfields
             .iter()
@@ -156,7 +159,7 @@ pub fn encode_wire_value_with_options(
         BqValue::Float64(f) => json!(float64_text(*f)),
         BqValue::Numeric(n) => json!(n.to_string()),
         BqValue::BigNumeric(bn) => json!(bn.to_string()),
-        BqValue::String(s) | BqValue::Geography(s) => json!(s),
+        BqValue::String(s) | BqValue::StringCi(s) | BqValue::Geography(s) => json!(s),
         BqValue::Bytes(b) => json!(BASE64.encode(b)),
         BqValue::Date(d) => json!(d.format("%Y-%m-%d").to_string()),
         BqValue::Datetime(dt) => json!(datetime_text(dt)),

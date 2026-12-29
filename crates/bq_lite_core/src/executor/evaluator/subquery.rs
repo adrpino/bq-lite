@@ -54,10 +54,6 @@ pub(super) fn eval_like_quantified_expr(
     eval_like_quantified_values(&lhs, negated, quantifier, &patterns)
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "LIKE requires Null or String operands; all other types are rejected"
-)]
 pub(in crate::executor) fn eval_like_quantified_values(
     lhs: &BqValue,
     negated: bool,
@@ -67,24 +63,15 @@ pub(in crate::executor) fn eval_like_quantified_values(
     if patterns.is_empty() {
         return Ok(BqValue::Bool(matches!(quantifier, LikeQuantifier::All)));
     }
-    let lhs_str = match lhs {
-        BqValue::Null => None,
-        BqValue::String(s) => Some(s.as_str()),
-        _ => return Err(BqError::query("LIKE requires STRING operands")),
-    };
     let mut saw_null = false;
     for pat in patterns {
-        let pat_str = match pat {
-            BqValue::Null => None,
-            BqValue::String(p) => Some(p.as_str()),
-            _ => return Err(BqError::query("LIKE requires STRING operands")),
-        };
-        let item_res = match (lhs_str, pat_str) {
-            (Some(s), Some(p)) => {
-                let m = literals::eval_like(s, p);
-                Some(if negated { !m } else { m })
-            }
-            _ => None,
+        let item_res = if lhs.is_null() || pat.is_null() {
+            None
+        } else {
+            let Some(matched) = literals::like_values(lhs, pat) else {
+                return Err(BqError::query("LIKE requires STRING operands"));
+            };
+            Some(matched != negated)
         };
         match (quantifier, item_res) {
             (LikeQuantifier::Any, Some(true)) => return Ok(BqValue::Bool(true)),

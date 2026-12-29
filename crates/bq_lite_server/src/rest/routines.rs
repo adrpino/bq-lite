@@ -206,7 +206,7 @@ const fn standard_sql_type_kind(ty: &bq_lite_core::BqType) -> &'static str {
         BqType::Range(_) => "RANGE",
         BqType::Array(_) => "ARRAY",
         BqType::Struct(_) => "STRUCT",
-        BqType::String | BqType::UntypedNull => "STRING",
+        BqType::String | BqType::StringCi | BqType::UntypedNull => "STRING",
     }
 }
 

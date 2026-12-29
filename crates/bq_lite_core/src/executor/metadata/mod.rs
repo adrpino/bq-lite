@@ -1,3 +1,4 @@
+mod collation;
 mod extra;
 mod tables_meta;
 
@@ -37,7 +38,10 @@ pub(in crate::executor) fn try_eval_information_schema(
         .get(idx + 1)
         .ok_or_else(|| BqError::query("Missing INFORMATION_SCHEMA view name"))?;
     let prefix = parts.get(..idx).unwrap_or(&[]);
-    let (project, scope_dataset) = resolve_scope(prefix, catalog);
+    let (project, mut scope_dataset) = resolve_scope(prefix, catalog);
+    if prefix.is_empty() && DATASET_VIEWS.contains(&view_name.to_ascii_uppercase().as_str()) {
+        scope_dataset = Some(default_dataset(view_name, catalog)?);
+    }
     let qual = alias.unwrap_or(view_name.as_str());
 
     let rows = match view_name.to_ascii_uppercase().as_str() {
@@ -69,6 +73,31 @@ pub(in crate::executor) fn try_eval_information_schema(
         }
     };
     Ok(Some(rows))
+}
+
+/// Views of one dataset. Without a dataset or a region they need a default dataset.
+const DATASET_VIEWS: &[&str] = &[
+    "TABLES",
+    "TABLE_OPTIONS",
+    "COLUMNS",
+    "COLUMN_FIELD_PATHS",
+    "VIEWS",
+    "ROUTINES",
+    "ROUTINE_OPTIONS",
+    "PARAMETERS",
+    "PARTITIONS",
+    "ROW_ACCESS_POLICIES",
+];
+
+fn default_dataset(view_name: &str, catalog: &Catalog) -> BqResult<String> {
+    catalog
+        .default_dataset()
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            BqError::query(format!(
+                "Table \"INFORMATION_SCHEMA.{view_name}\" must be qualified with a dataset (e.g. dataset.table)."
+            ))
+        })
 }
 
 fn resolve_scope(prefix: &[String], catalog: &Catalog) -> (String, Option<String>) {
@@ -289,6 +318,7 @@ fn build_column_row(
             BqType::Int64,
             cluster_ord,
         ),
+        collation::name_binding(qual, &col.ty),
         binding(qual, "column_default", BqType::String, col_def),
     ])
 }
@@ -410,7 +440,7 @@ fn format_table_ddl(ds: &str, tbl: &crate::catalog::TableMeta) -> String {
         .iter()
         .map(|c| {
             let nn = if c.nullable { "" } else { " NOT NULL" };
-            format!("{} {}{nn}", c.name, c.ty)
+            format!("{} {}{nn}", c.name, collation::ddl_type(&c.ty))
         })
         .collect();
     format!("CREATE TABLE `{ds}`.`{}` ({});", tbl.name, cols.join(", "))

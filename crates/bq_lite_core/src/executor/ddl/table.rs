@@ -13,10 +13,12 @@ use crate::executor::context::{EvalRow, ExecContext, ScriptBindings};
 use crate::executor::evaluator::eval_expr;
 use crate::executor::output::{fit_column, reject_null_elements};
 use crate::executor::query::{execute_query, try_stream_query_rows};
-use crate::executor::result::{QueryColumn, QueryResult};
+use crate::executor::result::QueryResult;
 use crate::storage::{StorageEngine, TableSnapshot};
 use crate::types::coercion::coerce_value;
 use crate::types::BqValue;
+
+use super::ctas_columns::{inferred_columns, with_default_collation};
 
 pub(super) fn exec_create_table(
     stmt: &CreateTableStmt,
@@ -93,7 +95,8 @@ pub(in crate::executor) fn prepare_ctas_table(
     let Some(ref query) = stmt.as_query else {
         return Err(BqError::internal("CTAS missing query"));
     };
-    let snapshot = materialize_ctas_snapshot(query, &mut columns, now, catalog, storage, bindings)?;
+    let snapshot =
+        materialize_ctas_snapshot(stmt, query, &mut columns, now, catalog, storage, bindings)?;
     let options = eval_options(&stmt.options, catalog, storage, bindings)?;
     let primary_key = extract_enforced_pk(&stmt.constraints);
     let meta = build_table_meta(tref.table.clone(), columns, now, options, primary_key, stmt);
@@ -196,7 +199,8 @@ fn exec_standard_create_table(
     let mut columns = build_columns(&stmt.columns)?;
     let now = Utc::now();
     let initial_snapshot = if let Some(ref query) = stmt.as_query {
-        let res = materialize_ctas_snapshot(query, &mut columns, now, catalog, storage, bindings);
+        let res =
+            materialize_ctas_snapshot(stmt, query, &mut columns, now, catalog, storage, bindings);
         match res {
             Ok(snap) => Some(snap),
             Err(err) => {
@@ -224,24 +228,12 @@ fn exec_standard_create_table(
     Ok(QueryResult::empty())
 }
 
-fn inferred_columns(query_columns: &[QueryColumn]) -> BqResult<Vec<ColumnSchema>> {
-    let mut seen = std::collections::HashSet::new();
-    query_columns
-        .iter()
-        .map(|c| {
-            if seen.insert(c.name.to_ascii_lowercase()) {
-                Ok(ColumnSchema::new(&c.name, c.ty.clone()))
-            } else {
-                Err(BqError::query(format!(
-                    "CREATE TABLE has columns with duplicate name {}",
-                    c.name
-                )))
-            }
-        })
-        .collect()
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CTAS needs the statement, its query, the columns and the engine state"
+)]
 fn materialize_ctas_snapshot(
+    stmt: &CreateTableStmt,
     query: &crate::ast::Query,
     columns: &mut Vec<ColumnSchema>,
     now: chrono::DateTime<Utc>,
@@ -252,6 +244,7 @@ fn materialize_ctas_snapshot(
     let ctx = ExecContext::with_bindings(catalog, storage, bindings);
     let mut writer = storage.begin_chunk_writer(now);
     let explicit_cols = columns.clone();
+    let collated = stmt.default_collation == crate::ast::Collation::UndCi;
     // The column names are known only after the last row.
     let mut null_element: Option<(usize, BqValue)> = None;
     let streamed_cols = try_stream_query_rows(query, &ctx, |row| {
@@ -263,7 +256,7 @@ fn materialize_ctas_snapshot(
                     .find(|(_, val)| reject_null_elements(val, "").is_err())
                     .map(|(idx, val)| (idx, val.clone()));
             }
-            writer.push_row(row)
+            writer.push_row(with_default_collation(row, collated)?)
         } else {
             if explicit_cols.len() != row.len() {
                 return Err(BqError::query("CTAS column count mismatch"));
@@ -278,7 +271,7 @@ fn materialize_ctas_snapshot(
     })?;
     if let Some(q_cols) = streamed_cols {
         if columns.is_empty() {
-            *columns = inferred_columns(&q_cols)?;
+            *columns = inferred_columns(&q_cols, collated)?;
             if let Some((idx, val)) = &null_element {
                 let name = q_cols.get(*idx).map_or("", |c| c.name.as_str());
                 reject_null_elements(val, name)?;
@@ -290,12 +283,12 @@ fn materialize_ctas_snapshot(
     }
     let qr = execute_query(query, &ctx)?;
     if columns.is_empty() {
-        *columns = inferred_columns(&qr.columns)?;
+        *columns = inferred_columns(&qr.columns, collated)?;
         for row in qr.rows {
             for (val, col) in row.iter().zip(columns.iter()) {
                 reject_null_elements(val, &col.name)?;
             }
-            writer.push_row(row)?;
+            writer.push_row(with_default_collation(row, collated)?)?;
         }
     } else {
         if columns.len() != qr.columns.len() {

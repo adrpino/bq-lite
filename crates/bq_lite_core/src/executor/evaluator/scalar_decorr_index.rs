@@ -7,9 +7,10 @@ use crate::executor::context::{EvalRow, ExecContext, RowRef};
 use crate::types::BqValue;
 
 use super::eval_expr;
+use super::in_index::value_to_in_key;
 use super::ops::{self, to_opt_bool};
 use super::scalar_decorr::{BucketEvalSpec, BucketVal};
-use super::subquery_cache::{value_to_in_key, InHashKey};
+use super::subquery_cache::InHashKey;
 
 type SingleHashedMap = HashMap<InHashKey, Vec<(BqValue, BucketVal)>>;
 type MultiHashedMap = HashMap<Vec<InHashKey>, Vec<(Vec<BqValue>, BucketVal)>>;

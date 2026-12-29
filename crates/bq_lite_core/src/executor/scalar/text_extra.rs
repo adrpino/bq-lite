@@ -198,6 +198,7 @@ fn contains(value: &BqValue, needle: &str, scope: JsonScope) -> BqResult<Option<
         | BqValue::Numeric(_)
         | BqValue::BigNumeric(_)
         | BqValue::String(_)
+        | BqValue::StringCi(_)
         | BqValue::Date(_)
         | BqValue::Datetime(_)
         | BqValue::Time(_)

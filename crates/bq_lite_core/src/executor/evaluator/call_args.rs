@@ -4,6 +4,8 @@ use crate::ast::{Expr, FunctionCall};
 use crate::error::{BqError, BqResult};
 use crate::executor::context::{ExecContext, RowRef};
 use crate::executor::query::infer_expr_type_public;
+use crate::executor::scalar::has_collation;
+use crate::types::coercion::common_supertype;
 use crate::types::{BqType, BqValue};
 
 /// Parameters that can be passed by name: position and default value.
@@ -134,6 +136,7 @@ pub(in crate::executor) fn eval_static_call(
                 &ty,
             ))))
         }
+        ("COLLATE", _) => eval_collate(call, row, ctx).map(Some),
         ("HLL_COUNT.EXTRACT", [arg]) => {
             let sketch = super::eval_node(&arg.expr, row, ctx)?;
             crate::executor::query::eval_hll_extract(&sketch).map(Some)
@@ -218,4 +221,96 @@ pub(super) fn format_arg_types(
             }
         })
         .collect()
+}
+
+/// `COLLATE(text, 'und:ci')` adds the collation and `COLLATE(text, '')` removes it.
+fn eval_collate(call: &FunctionCall, row: RowRef<'_>, ctx: &ExecContext<'_>) -> BqResult<BqValue> {
+    let row_values = row.as_eval_row();
+    let types: Vec<BqType> = call
+        .args
+        .iter()
+        .map(|arg| infer_expr_type_public(&arg.expr, row_values.as_ref(), ctx))
+        .collect();
+    let is_text =
+        |ty: &BqType| matches!(ty, BqType::String | BqType::StringCi | BqType::UntypedNull);
+    let [text, collation] = call.args.as_slice() else {
+        return Err(no_collate_signature(&types));
+    };
+    if !types.iter().all(is_text) {
+        return Err(no_collate_signature(&types));
+    }
+    let Expr::Literal(crate::ast::Literal::String(name)) = &collation.expr else {
+        return Err(BqError::query(
+            "The second argument of COLLATE() must be a string literal",
+        ));
+    };
+    let value = super::eval_node(&text.expr, row, ctx)?;
+    match name.as_str() {
+        "" => Ok(value.without_collation()),
+        crate::types::collation::UND_CI => Ok(value.with_und_ci()),
+        _ => Err(BqError::query(format!(
+            "Collation '{name}' in collate function is not supported."
+        ))),
+    }
+}
+
+#[expect(
+    clippy::unnecessary_box_returns,
+    reason = "BqResult uses Box<BqError> directly"
+)]
+fn no_collate_signature(types: &[BqType]) -> Box<BqError> {
+    let names: Vec<String> = types.iter().map(ToString::to_string).collect();
+    BqError::query(format!(
+        "No matching signature for function COLLATE\n  Argument types: {}\n  Signature: COLLATE(STRING, STRING)",
+        names.join(", ")
+    ))
+}
+
+pub(super) fn reject_collated_args(
+    function: &crate::ast::CreateFunctionStmt,
+    call: &FunctionCall,
+    args: &[BqValue],
+) -> BqResult<()> {
+    let Some(index) = args.iter().position(has_collation) else {
+        return Ok(());
+    };
+    let Some((param, arg)) = function.params.get(index).zip(call.args.get(index)) else {
+        return Ok(());
+    };
+    let error = BqError::query(format!(
+        "Annotations on arguments of SQL functions are not supported, \
+         but found annotations on argument {}",
+        param.name.value
+    ));
+    Err(super::error_at(&arg.expr, error))
+}
+
+pub(super) fn infer_array_elem_type(types: &mut [BqType], elements: &[Expr]) -> BqResult<BqType> {
+    super::adapt_literal_types(elements.iter(), types);
+    if let Ok(t) = common_supertype(types) {
+        return Ok(t);
+    }
+    let temporal = types.iter().find(|t| {
+        matches!(
+            t,
+            BqType::Date | BqType::Datetime | BqType::Time | BqType::Timestamp
+        )
+    });
+    if let Some(temp_ty) = temporal {
+        let adjusted: Vec<BqType> = types
+            .iter()
+            .zip(elements.iter())
+            .map(|(t, el)| {
+                if *t == BqType::String
+                    && matches!(el, Expr::Literal(crate::ast::Literal::String(_)))
+                {
+                    temp_ty.clone()
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        return common_supertype(&adjusted);
+    }
+    common_supertype(types)
 }
