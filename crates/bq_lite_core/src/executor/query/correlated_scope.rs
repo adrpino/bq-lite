@@ -11,24 +11,32 @@ pub(super) struct SourceFeatures(u8);
 
 impl SourceFeatures {
     const BASE_TABLE: u8 = 1 << 0;
-    const UNNEST: u8 = 1 << 1;
-    const UNNEST_TABLE_JOIN: u8 = 1 << 2;
-    const AGG_OVER_UNNEST_TABLE_JOIN: u8 = 1 << 3;
+    /// An array that is not read for each row of a table.
+    const ARRAY: u8 = 1 << 1;
+    /// A table joined with any array.
+    const ARRAY_JOIN: u8 = 1 << 2;
+    /// A table joined to an `ARRAY`, as in `UNNEST([1, 2]) x JOIN s`.
+    const TABLE_JOINED_TO_ARRAY: u8 = 1 << 3;
+    const GROUPED_TABLE_JOINED_TO_ARRAY: u8 = 1 << 4;
 
     const fn base_table() -> Self {
         Self(Self::BASE_TABLE)
     }
 
-    const fn unnest() -> Self {
-        Self(Self::UNNEST)
+    const fn array() -> Self {
+        Self(Self::ARRAY)
     }
 
     const fn has(self, flag: u8) -> bool {
         (self.0 & flag) != 0
     }
 
-    pub(super) const fn has_agg_over_unnest_table_join(self) -> bool {
-        self.has(Self::AGG_OVER_UNNEST_TABLE_JOIN)
+    pub(super) const fn has_array_join(self) -> bool {
+        self.has(Self::ARRAY_JOIN)
+    }
+
+    pub(super) const fn has_grouped_table_joined_to_array(self) -> bool {
+        self.has(Self::GROUPED_TABLE_JOINED_TO_ARRAY)
     }
 
     const fn merge(self, other: Self) -> Self {
@@ -36,15 +44,28 @@ impl SourceFeatures {
     }
 
     const fn join_with(self, other: Self) -> Self {
-        let joined = (self.has(Self::UNNEST) && other.has(Self::BASE_TABLE))
-            || (self.has(Self::BASE_TABLE) && other.has(Self::UNNEST));
-        let bits = self.0 | other.0 | if joined { Self::UNNEST_TABLE_JOIN } else { 0 };
-        Self(bits)
+        let joined = (self.has(Self::ARRAY) && other.has(Self::BASE_TABLE))
+            || (self.has(Self::BASE_TABLE) && other.has(Self::ARRAY));
+        let bits = if joined {
+            Self::ARRAY_JOIN | Self::TABLE_JOINED_TO_ARRAY
+        } else {
+            0
+        };
+        Self(self.0 | other.0 | bits)
     }
 
-    const fn with_agg(self) -> Self {
-        if self.has(Self::UNNEST_TABLE_JOIN) {
-            Self(self.0 | Self::AGG_OVER_UNNEST_TABLE_JOIN)
+    /// `UNNEST` after a table is read for each of its rows, also when it does not use them.
+    const fn unnest_after(self) -> Self {
+        if self.has(Self::BASE_TABLE) {
+            Self(self.0 | Self::ARRAY_JOIN)
+        } else {
+            Self(self.0 | Self::ARRAY)
+        }
+    }
+
+    pub(super) const fn grouped(self) -> Self {
+        if self.has(Self::TABLE_JOINED_TO_ARRAY) {
+            Self(self.0 | Self::GROUPED_TABLE_JOINED_TO_ARRAY)
         } else {
             self
         }
@@ -56,13 +77,17 @@ pub(super) fn analyze_query_sources<'a>(
     parent_ctes: &CteMap<'a>,
     visiting: &mut BTreeSet<String>,
 ) -> SourceFeatures {
+    analyze_set_expr_sources(&query.body, &visible_ctes(query, parent_ctes), visiting)
+}
+
+pub(super) fn visible_ctes<'a>(query: &'a Query, parent_ctes: &CteMap<'a>) -> CteMap<'a> {
     let mut ctes = parent_ctes.clone();
     if let Some(ref with) = query.with {
         for cte in &with.ctes {
             ctes.insert(cte.name.value.to_ascii_lowercase(), &cte.query);
         }
     }
-    analyze_set_expr_sources(&query.body, &ctes, visiting)
+    ctes
 }
 
 fn analyze_set_expr_sources<'a>(
@@ -71,7 +96,14 @@ fn analyze_set_expr_sources<'a>(
     visiting: &mut BTreeSet<String>,
 ) -> SourceFeatures {
     match expr {
-        SetExpr::Select(sel) => analyze_select_sources(sel, ctes, visiting),
+        SetExpr::Select(sel) => {
+            let features = analyze_from_sources(&sel.from, ctes, visiting);
+            if sel.distinct || select_uses_grouping(sel) {
+                features.grouped()
+            } else {
+                features
+            }
+        }
         SetExpr::Query(q) => analyze_query_sources(q, ctes, visiting),
         SetExpr::SetOperation { left, right, .. } => {
             let l = analyze_set_expr_sources(left, ctes, visiting);
@@ -82,35 +114,21 @@ fn analyze_set_expr_sources<'a>(
     }
 }
 
-fn analyze_select_sources<'a>(
-    sel: &'a Select,
+pub(super) fn analyze_from_sources<'a>(
+    from: &'a [TableWithJoins],
     ctes: &CteMap<'a>,
     visiting: &mut BTreeSet<String>,
 ) -> SourceFeatures {
-    let mut acc: Option<SourceFeatures> = None;
-    for twj in &sel.from {
-        let f = analyze_table_with_joins(twj, ctes, visiting);
-        acc = Some(acc.map_or(f, |prev| prev.join_with(f)));
-    }
-    let features = acc.unwrap_or_default();
-    if select_uses_grouping(sel) {
-        features.with_agg()
-    } else {
-        features
-    }
-}
-
-fn analyze_table_with_joins<'a>(
-    twj: &'a TableWithJoins,
-    ctes: &CteMap<'a>,
-    visiting: &mut BTreeSet<String>,
-) -> SourceFeatures {
-    let mut acc = analyze_table_factor(&twj.relation, ctes, visiting);
-    for join in &twj.joins {
-        let rhs = analyze_table_factor(&join.relation, ctes, visiting);
-        acc = acc.join_with(rhs);
-    }
-    acc
+    let factors = from.iter().flat_map(|twj| {
+        std::iter::once(&twj.relation).chain(twj.joins.iter().map(|join| &join.relation))
+    });
+    factors.fold(SourceFeatures::default(), |before, factor| {
+        if matches!(factor, TableFactor::Unnest { .. }) {
+            before.unnest_after()
+        } else {
+            before.join_with(analyze_table_factor(factor, ctes, visiting))
+        }
+    })
 }
 
 fn analyze_table_factor<'a>(
@@ -136,11 +154,13 @@ fn analyze_table_factor<'a>(
             SourceFeatures::base_table()
         }
         TableFactor::Derived { query, .. } => analyze_query_sources(query, ctes, visiting),
-        TableFactor::Unnest { .. } => SourceFeatures::unnest(),
+        TableFactor::Unnest { .. } => SourceFeatures::array(),
         TableFactor::Pivot { source, .. }
         | TableFactor::Unpivot { source, .. }
         | TableFactor::TableSample { source, .. } => analyze_table_factor(source, ctes, visiting),
-        TableFactor::NestedJoin(twj) => analyze_table_with_joins(twj, ctes, visiting),
+        TableFactor::NestedJoin(twj) => {
+            analyze_from_sources(std::slice::from_ref(&**twj), ctes, visiting)
+        }
         TableFactor::TableFunction { .. } => SourceFeatures::base_table(),
     }
 }
@@ -190,70 +210,63 @@ fn collect_factor_alias(tf: &TableFactor, out: &mut BTreeSet<String>) {
     }
 }
 
-pub(super) fn query_references_outer<'a>(
+/// Which conditions of a query use names of the outer query.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct OuterFilters {
+    pub rows: bool,
+    pub groups: bool,
+}
+
+impl OuterFilters {
+    const fn and(self, other: Self) -> Self {
+        Self {
+            rows: self.rows || other.rows,
+            groups: self.groups || other.groups,
+        }
+    }
+}
+
+pub(super) fn query_outer_filters<'a>(
     query: &'a Query,
     outer_aliases: &BTreeSet<String>,
     ctes: &CteMap<'a>,
-) -> bool {
-    let mut local_ctes = ctes.clone();
-    if let Some(ref with) = query.with {
-        for cte in &with.ctes {
-            local_ctes.insert(cte.name.value.to_ascii_lowercase(), &cte.query);
-        }
-    }
-    set_expr_references_outer(&query.body, outer_aliases, &local_ctes)
+) -> OuterFilters {
+    set_expr_outer_filters(&query.body, outer_aliases, &visible_ctes(query, ctes))
 }
 
-fn set_expr_references_outer<'a>(
+fn set_expr_outer_filters<'a>(
     expr: &'a SetExpr,
     outer_aliases: &BTreeSet<String>,
     ctes: &CteMap<'a>,
-) -> bool {
+) -> OuterFilters {
     match expr {
-        SetExpr::Select(sel) => select_references_outer(sel, outer_aliases, ctes),
-        SetExpr::Query(q) => query_references_outer(q, outer_aliases, ctes),
+        SetExpr::Select(sel) => select_outer_filters(sel, outer_aliases, ctes),
+        SetExpr::Query(q) => query_outer_filters(q, outer_aliases, ctes),
         SetExpr::SetOperation { left, right, .. } => {
-            set_expr_references_outer(left, outer_aliases, ctes)
-                || set_expr_references_outer(right, outer_aliases, ctes)
+            let left = set_expr_outer_filters(left, outer_aliases, ctes);
+            left.and(set_expr_outer_filters(right, outer_aliases, ctes))
         }
-        SetExpr::Values(rows) => rows.iter().any(|r| {
-            r.iter()
-                .any(|e| expr_references_outer(e, outer_aliases, &BTreeSet::new(), None))
-        }),
+        SetExpr::Values(_) => OuterFilters::default(),
     }
 }
 
-fn select_references_outer<'a>(
+fn select_outer_filters<'a>(
     sel: &'a Select,
     outer_aliases: &BTreeSet<String>,
     ctes: &CteMap<'a>,
-) -> bool {
+) -> OuterFilters {
     let mut inner_aliases = BTreeSet::new();
     collect_from_aliases(&sel.from, &mut inner_aliases);
     let inner_cols = collect_known_inner_columns(&sel.from, ctes);
-    let cols = inner_cols.as_ref();
-
-    let proj_ref = sel.projection.iter().any(|item| match item {
-        SelectItem::Expr { expr, .. } => {
-            expr_references_outer(expr, outer_aliases, &inner_aliases, cols)
-        }
-        SelectItem::Wildcard { replace, .. } => replace
-            .iter()
-            .any(|r| expr_references_outer(&r.expr, outer_aliases, &inner_aliases, cols)),
-    });
-    proj_ref
-        || sel
-            .where_clause
-            .as_ref()
-            .is_some_and(|w| expr_references_outer(w, outer_aliases, &inner_aliases, cols))
-        || sel
-            .having
-            .as_ref()
-            .is_some_and(|h| expr_references_outer(h, outer_aliases, &inner_aliases, cols))
-        || sel
-            .qualify
-            .as_ref()
-            .is_some_and(|q| expr_references_outer(q, outer_aliases, &inner_aliases, cols))
+    let uses_outer = |condition: &Option<Expr>| {
+        condition.as_ref().is_some_and(|expr| {
+            expr_references_outer(expr, outer_aliases, &inner_aliases, inner_cols.as_ref())
+        })
+    };
+    OuterFilters {
+        rows: uses_outer(&sel.where_clause),
+        groups: uses_outer(&sel.having) || uses_outer(&sel.qualify),
+    }
 }
 
 fn collect_known_inner_columns<'a>(
