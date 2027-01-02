@@ -278,3 +278,19 @@ fn issue_121_edge_cases_unqualified_uncorrelated_and_view() -> Result<(), Box<dy
 
     Ok(())
 }
+
+#[test]
+fn issue_165_groups_of_the_subquery_itself_are_accepted() -> Result<(), Box<dyn std::error::Error>>
+{
+    let engine = setup_engine()?;
+    let subquery = "SELECT SUM(s.word_count * n) FROM ds.shakespeare AS s, UNNEST([1, 2]) AS n
+        WHERE s.word = results.word";
+    let totals = format!("SELECT ({subquery}) FROM ds.shakespeare AS results ORDER BY 1");
+    let rows = engine.query(&totals)?.rows;
+    let expected: Vec<Vec<BqValue>> = [3, 6, 15].map(|n| vec![BqValue::Int64(n)]).into();
+    assert_eq!(rows, expected);
+
+    let having = format!("SELECT ({subquery} HAVING COUNT(*) > 1) FROM ds.shakespeare AS results");
+    assert_unsupported_correlated(&engine.query(&having).unwrap_err());
+    Ok(())
+}

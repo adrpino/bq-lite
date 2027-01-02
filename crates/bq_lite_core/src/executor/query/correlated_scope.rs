@@ -65,6 +65,21 @@ pub(super) fn analyze_query_sources<'a>(
     analyze_set_expr_sources(&query.body, &ctes, visiting)
 }
 
+/// The sources of a correlated subquery. Its own groups do not count: the outer names filter the
+/// rows before they are grouped. With `HAVING` they can filter the groups too.
+pub(super) fn analyze_subquery_sources<'a>(
+    query: &'a Query,
+    parent_ctes: &CteMap<'a>,
+    visiting: &mut BTreeSet<String>,
+) -> SourceFeatures {
+    if let SetExpr::Select(select) = &query.body {
+        if query.with.is_none() && select.having.is_none() {
+            return analyze_from_sources(&select.from, parent_ctes, visiting);
+        }
+    }
+    analyze_query_sources(query, parent_ctes, visiting)
+}
+
 fn analyze_set_expr_sources<'a>(
     expr: &'a SetExpr,
     ctes: &CteMap<'a>,
@@ -87,17 +102,23 @@ fn analyze_select_sources<'a>(
     ctes: &CteMap<'a>,
     visiting: &mut BTreeSet<String>,
 ) -> SourceFeatures {
-    let mut acc: Option<SourceFeatures> = None;
-    for twj in &sel.from {
-        let f = analyze_table_with_joins(twj, ctes, visiting);
-        acc = Some(acc.map_or(f, |prev| prev.join_with(f)));
-    }
-    let features = acc.unwrap_or_default();
+    let features = analyze_from_sources(&sel.from, ctes, visiting);
     if select_uses_grouping(sel) {
         features.with_agg()
     } else {
         features
     }
+}
+
+fn analyze_from_sources<'a>(
+    from: &'a [TableWithJoins],
+    ctes: &CteMap<'a>,
+    visiting: &mut BTreeSet<String>,
+) -> SourceFeatures {
+    from.iter()
+        .map(|twj| analyze_table_with_joins(twj, ctes, visiting))
+        .reduce(SourceFeatures::join_with)
+        .unwrap_or_default()
 }
 
 fn analyze_table_with_joins<'a>(

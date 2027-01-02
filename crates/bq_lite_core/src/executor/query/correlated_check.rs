@@ -7,7 +7,7 @@ use crate::ast::{
 use crate::error::{BqError, BqResult};
 
 use super::correlated_scope::{
-    analyze_query_sources, collect_from_aliases, query_references_outer, CteMap,
+    analyze_subquery_sources, collect_from_aliases, query_references_outer, CteMap,
 };
 
 const UNSUPPORTED_CORRELATED_SUBQUERY_MSG: &str = "Correlated subqueries that reference other tables are not supported unless they can be de-correlated, such as by transforming them into an efficient JOIN.";
@@ -335,7 +335,7 @@ fn check_subquery_decorrelation<'a>(
         return Ok(());
     }
     let mut visiting = BTreeSet::new();
-    let features = analyze_query_sources(subq, ctes, &mut visiting);
+    let features = analyze_subquery_sources(subq, ctes, &mut visiting);
     if !features.has_agg_over_unnest_table_join() {
         return Ok(());
     }

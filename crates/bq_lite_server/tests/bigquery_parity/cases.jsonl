@@ -1364,7 +1364,7 @@
 {"sql": "SELECT CAST('54245x' AS TIME FORMAT 'SSSSS');", "error": "Illegal non-space trailing data 'x' in timestamp string", "position": ""}
 {"sql": "SELECT CAST(' 54245 ' AS TIME FORMAT 'SSSSS');", "schema": ["f0_:TIME"], "rows": [["15:04:05"]]}
 {"sql": "SELECT CAST('542 45' AS TIME FORMAT 'SSSSS SS');", "error": "Format elements 'SSSSS' and 'SS' cannot exist simultaneously", "position": ""}
-{"sql": "SELECT CAST('5424512' AS DATETIME FORMAT 'SSSSSDD');", "schema": ["f0_:DATETIME"], "rows": [["2026-12-12T15:04:05"]]}
+{"sql": "SELECT FORMAT_DATETIME('%d %T', CAST('5424512' AS DATETIME FORMAT 'SSSSSDD'));", "schema": ["f0_:STRING"], "rows": [["12 15:04:05"]]}
 {"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-31', INTERVAL 1 MONTH);", "schema": ["f0_:DATETIME"], "rows": [["2024-02-29T00:00:00"]]}
 {"sql": "SELECT TIMESTAMP_ADD(DATETIME '2024-01-31 01:00:00', INTERVAL 1 MONTH);", "schema": ["f0_:DATETIME"], "rows": [["2024-02-29T01:00:00"]]}
 {"sql": "SELECT TIMESTAMP_ADD(DATE '2024-01-31', INTERVAL 1 WEEK), TIMESTAMP_SUB(DATETIME '2024-01-31 01:00:00', INTERVAL 1 YEAR), TIMESTAMP_ADD(DATETIME '2024-01-31 01:00:00', INTERVAL 5 MINUTE);", "schema": ["f0_:DATETIME", "f1_:DATETIME", "f2_:DATETIME"], "rows": [["2024-02-07T00:00:00", "2023-01-31T01:00:00", "2024-01-31T01:05:00"]]}
@@ -1487,3 +1487,5 @@
 {"sql": "SELECT APPROX_COUNT_DISTINCT(DATETIME_ADD(DATETIME '2000-01-01', INTERVAL x SECOND)) dt, APPROX_COUNT_DISTINCT(TIME_ADD(TIME '00:00:00', INTERVAL x SECOND)) tm FROM UNNEST(GENERATE_ARRAY(1,30000)) x", "schema": ["dt:INTEGER", "tm:INTEGER"], "rows": [["30037", "30089"]]}
 {"sql": "SELECT APPROX_COUNT_DISTINCT(x) FROM UNNEST([0.0,-0.0,CAST('nan' AS FLOAT64),-CAST('nan' AS FLOAT64)]) x", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
 {"sql": "SELECT APPROX_COUNT_DISTINCT(x) FROM UNNEST([TRUE,FALSE,NULL]) x", "schema": ["f0_:INTEGER"], "rows": [["2"]]}
+{"sql": "CREATE TEMP TABLE t AS SELECT * FROM UNNEST([STRUCT('a' AS k,1 AS v,[3,4] AS arr),('b',2,[5])]); CREATE TEMP TABLE s AS SELECT * FROM UNNEST([STRUCT('a' AS k,10 AS w,[1,2] AS xs),('a',5,[3]),('x',40,[])]); SELECT v, (SELECT SUM(w) FROM s, UNNEST(s.xs) x WHERE s.k = t.k) FROM t ORDER BY v", "schema": ["v:INTEGER", "f0_:INTEGER"], "rows": [["1", "25"], ["2", null]]}
+{"sql": "CREATE TEMP TABLE t AS SELECT * FROM UNNEST([STRUCT('a' AS k,1 AS v,[3,4] AS arr),('b',2,[5])]); CREATE TEMP TABLE s AS SELECT * FROM UNNEST([STRUCT('a' AS k,10 AS w,[1,2] AS xs),('a',5,[3]),('x',40,[])]); SELECT v, (SELECT SUM(x) FROM s JOIN UNNEST([1,2]) x ON x < w WHERE s.k = t.k) FROM t ORDER BY v", "schema": ["v:INTEGER", "f0_:INTEGER"], "rows": [["1", "6"], ["2", null]]}
