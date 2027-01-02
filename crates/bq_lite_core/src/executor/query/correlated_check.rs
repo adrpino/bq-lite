@@ -7,7 +7,8 @@ use crate::ast::{
 use crate::error::{BqError, BqResult};
 
 use super::correlated_scope::{
-    analyze_subquery_sources, collect_from_aliases, query_references_outer, CteMap,
+    analyze_from_sources, analyze_query_sources, collect_from_aliases, query_outer_filters,
+    visible_ctes, CteMap,
 };
 
 const UNSUPPORTED_CORRELATED_SUBQUERY_MSG: &str = "Correlated subqueries that reference other tables are not supported unless they can be de-correlated, such as by transforming them into an efficient JOIN.";
@@ -326,6 +327,8 @@ fn validate_case_expr<'a>(
     Ok(())
 }
 
+/// `BigQuery` cannot filter the groups of a table that is joined to an array by the outer row. The
+/// groups of the subquery itself are made after the filter in `WHERE`.
 fn check_subquery_decorrelation<'a>(
     subq: &'a Query,
     ctes: &CteMap<'a>,
@@ -334,12 +337,31 @@ fn check_subquery_decorrelation<'a>(
     if outer_aliases.is_empty() {
         return Ok(());
     }
-    let mut visiting = BTreeSet::new();
-    let features = analyze_subquery_sources(subq, ctes, &mut visiting);
-    if !features.has_agg_over_unnest_table_join() {
-        return Ok(());
-    }
-    if query_references_outer(subq, outer_aliases, ctes) {
+    let filters = query_outer_filters(subq, outer_aliases, ctes);
+    let is_refused = match &subq.body {
+        SetExpr::Select(select) => {
+            let sources = analyze_from_sources(
+                &select.from,
+                &visible_ctes(subq, ctes),
+                &mut BTreeSet::new(),
+            );
+            let filters_groups =
+                filters.groups && sources.grouped().has_grouped_table_joined_to_array();
+            // Joined to another table, `BigQuery` runs it in most cases.
+            let is_joined =
+                select.from.len() > 1 || select.from.iter().any(|table| !table.joins.is_empty());
+            let filters_rows = filters.rows
+                && ((!is_joined && sources.has_grouped_table_joined_to_array())
+                    || (select.having.is_some() && sources.has_array_join()));
+            filters_groups || filters_rows
+        }
+        SetExpr::Query(_) | SetExpr::SetOperation { .. } | SetExpr::Values(_) => {
+            (filters.rows || filters.groups)
+                && analyze_query_sources(subq, ctes, &mut BTreeSet::new())
+                    .has_grouped_table_joined_to_array()
+        }
+    };
+    if is_refused {
         return Err(BqError::query(UNSUPPORTED_CORRELATED_SUBQUERY_MSG));
     }
     Ok(())
